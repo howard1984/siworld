@@ -1,9 +1,14 @@
 # SIWORLD
 
-**Private by default. Post-quantum by design. Mined on everyday CPUs.**
+SIWORLD is a data and file protection system built for the post-quantum era.
+SIVault, its desktop app, keeps your data and files in encrypted vaults on your
+own device. The SIWORLD ledger underneath is a private proof-of-work network
+secured with hash-based STARK proofs, ML-KEM-768 and ML-DSA-65.
 
-SIWORLD is a Rust implementation of shielded multi-asset payments. The public
-protocol uses native STARK proofs and RandomX proof of work.
+This repository contains the SIWORLD node, Rust protocol, proof, wallet, and
+miner components, and technical documentation.
+
+Status: public testnet.
 
 [![CI](https://github.com/howard1984/siworld/actions/workflows/ci.yml/badge.svg)](https://github.com/howard1984/siworld/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
