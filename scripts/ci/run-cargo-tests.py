@@ -42,6 +42,8 @@ def main():
     arguments = [a for a in sys.argv[1:] if a not in ('--offline', '--hosted')]
     split = arguments.index('--') if '--' in arguments else len(arguments)
     cargo_args, runtime_args = arguments[:split], arguments[split + 1:]
+    if hosted and (runtime_args != ['--exact'] or '--doc' in cargo_args):
+        raise SystemExit('Hosted tests require one exact, non-ignored test name')
     if '--doc' in cargo_args:
         print(run([os.environ['SIWORLD_REAL_CARGO'], 'test', '--offline', *arguments], 300), end='')
         return
@@ -59,6 +61,8 @@ def main():
             take_value = True
         elif not argument.startswith('-'):
             filters.append(argument)
+    if hosted and (len(filters) != 1 or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_:]*', filters[0])):
+        raise SystemExit('Hosted tests require one exact, non-ignored test name')
     compiled = run([os.environ['SIWORLD_REAL_CARGO'], 'test', '--offline',
                     '--no-run', '--message-format=json', *cargo_args], 3600)
     binaries = {}
@@ -75,7 +79,7 @@ def main():
             binaries[executable] = value
     if not binaries:
         raise SystemExit('No compiled test executable found')
-    count = 0
+    selections = []
     for binary, metadata in binaries.items():
         target = metadata['target']
         source = '/'.join(Path(target['src_path']).parts[-4:])
@@ -87,17 +91,22 @@ def main():
         for name in names:
             if hosted and name in LOCAL_TESTS:
                 continue
-            # Consensus fixtures and PoW-related tests must finish in seconds.
-            pow_test = (metadata.get('target', {}).get('name') == 'pow' or
-                        re.search(r'(^|::|_)(pow|mining|nonce|mine|mined)(::|_|$)', name))
-            deadline = 5 if pow_test else 300
-            print(f'Checking {metadata.get("target", {}).get("name")}: {name} ({deadline}s)', flush=True)
-            output = run([binary, name, '--exact', *[a for a in runtime_args if a != '--exact']], deadline)
-            print(output, end='')
-            count += 1
-    if filters and not count:
+            selections.append((binary, metadata, name))
+    if hosted and len(selections) != 1:
+        raise SystemExit('The hosted selection must resolve to exactly one test')
+    if filters and not selections:
         raise SystemExit('No tests match the requested selection')
-    print(f'Bounded offline test selections: {count}')
+    for binary, metadata, name in selections:
+        # Consensus fixtures and PoW-related tests must finish in seconds.
+        pow_test = (metadata.get('target', {}).get('name') == 'pow' or
+                    re.search(r'(^|::|_)(pow|mining|nonce|mine|mined)(::|_|$)', name))
+        deadline = 5 if pow_test else 300
+        print(f'Checking {metadata.get("target", {}).get("name")}: {name} ({deadline}s)', flush=True)
+        output = run([binary, name, '--exact', *[a for a in runtime_args if a != '--exact']], deadline)
+        print(output, end='')
+        if hosted and not re.search(r'^test result: ok\. 1 passed; 0 failed; 0 ignored;', output, re.M):
+            raise SystemExit('The selected hosted test did not execute')
+    print(f'Bounded offline test selections: {len(selections)}')
 
 
 if __name__ == '__main__':

@@ -1,39 +1,43 @@
-"""Install the WASM target for the repository toolchain, not a runner override."""
-import os
+"""Exercise hosted Cargo selection with a simulated compiler and test binary."""
+import importlib.util
+import json
 from pathlib import Path
-import subprocess
-import tempfile
-import tomllib
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location('runner', ROOT / 'scripts/ci/run-cargo-tests.py')
+RUNNER = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(RUNNER)
 
 
-class ToolchainSetupTests(unittest.TestCase):
-    def test_wasm_setup_passes_explicit_repository_channel(self):
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        block = workflow.split('      - name: Install pinned toolchain and WASM target\n', 1)[1]
-        lines = block.split('      - name:', 1)[0].splitlines()[1:]
-        command = '\n'.join(line[10:] for line in lines)
-        with tempfile.TemporaryDirectory() as directory:
-            temporary = Path(directory)
-            rustup = temporary / 'rustup'
-            rustup.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$RUSTUP_TEST_ARGS"\n')
-            rustup.chmod(0o700)
-            output = temporary / 'args'
-            env = dict(os.environ, PATH=directory + os.pathsep + os.environ['PATH'],
-                       RUSTUP_TOOLCHAIN='unrelated-runner-override', RUSTUP_TEST_ARGS=str(output),
-                       GITHUB_PATH=str(temporary / 'github-path'))
-            subprocess.run(['bash', '-euo', 'pipefail', '-c', command], cwd=ROOT, env=env, check=True)
-            channel = tomllib.loads((ROOT / 'rust-toolchain.toml').read_text())['toolchain']['channel']
-            self.assertEqual(output.read_text().splitlines(),
-                             ['toolchain', 'install', channel, '--target', 'wasm32-unknown-unknown',
-                              'run', channel, 'cargo', 'install', '--locked', '--version', '0.2.120',
-                              'wasm-bindgen-cli', '--bin', 'wasm-bindgen', '--root',
-                              os.environ['HOME'] + '/.local/siworld-wasm-bindgen'])
-            self.assertEqual((temporary / 'github-path').read_text().strip(),
-                             os.environ['HOME'] + '/.local/siworld-wasm-bindgen/bin')
+class HostedCargoTests(unittest.TestCase):
+    def run_hosted(self, flags, outputs):
+        with patch.dict(RUNNER.os.environ, {'SIWORLD_REAL_CARGO': 'cargo'}), \
+                patch.object(RUNNER.sys, 'argv', ['runner.py', '--hosted', *flags]), \
+                patch.object(RUNNER, 'run', side_effect=outputs) as run:
+            RUNNER.main()
+            return run.call_args_list
 
+    def test_hosted_job_rejects_unfiltered_or_ignored_tests(self):
+        for flags in [[], ['--', '--exact'], ['checks::roundtrip', '--', '--ignored']]:
+            with self.subTest(flags=flags), self.assertRaises(SystemExit):
+                self.run_hosted(flags, [])
 
-if __name__ == '__main__':
-    unittest.main()
+    def test_hosted_job_requires_one_executed_test(self):
+        compiled = json.dumps({
+            'reason': 'compiler-artifact',
+            'executable': '/tmp/fixture',
+            'profile': {'test': True},
+            'target': {'name': 'fixture', 'src_path': '/tmp/fixture.rs'},
+        })
+        flags = ['checks::roundtrip', '--', '--exact']
+        listed = 'checks::roundtrip: test\n'
+        with self.assertRaisesRegex(SystemExit, 'did not execute'):
+            self.run_hosted(flags, [
+                compiled, listed, 'test result: ok. 0 passed; 0 failed; 1 ignored;\n',
+            ])
+        calls = self.run_hosted(flags, [
+            compiled, listed, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n',
+        ])
+        self.assertEqual(calls[-1].args[0], ['/tmp/fixture', 'checks::roundtrip', '--exact'])
