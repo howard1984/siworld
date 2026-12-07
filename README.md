@@ -5,8 +5,8 @@ SIVault, its desktop app, keeps your data and files in encrypted vaults on your
 own device. The SIWORLD ledger underneath is a private proof-of-work network
 secured with hash-based STARK proofs, ML-KEM-768 and ML-DSA-65.
 
-This repository contains the SIWORLD node, Rust protocol, proof, wallet, and
-miner components, and technical documentation.
+This repository contains the SIWORLD node, Rust protocol and proof libraries,
+the wallet core and engine, and the protocol and interface documentation.
 
 Status: public testnet.
 
@@ -45,14 +45,13 @@ flowchart LR
 
 Install Rust through rustup and use the pinned
 [toolchain](rust-toolchain.toml). Install a C and C++ toolchain and CMake for
-native dependencies. These commands build the checked-out source revision.
-From the repository root, build the workspace and the native node library
-with its peer and wallet gateway interfaces.
+native dependencies. From the repository root, build the workspace and the
+native node executable from the locked dependencies.
 
 ```sh
 cargo build --workspace --locked
 cargo build --release --locked --manifest-path crates/native-node/Cargo.toml \
-  --features native-p2p,wallet-light-gateway --lib
+  --features eng2-runtime,wallet-light-gateway --bin siworld-eng2-node
 ```
 
 See [Contributing](CONTRIBUTING.md#validation) for test and lint commands.
@@ -61,7 +60,7 @@ See [Contributing](CONTRIBUTING.md#validation) for test and lint commands.
 
 | Path | Contents |
 | --- | --- |
-| [`crates/`](crates/) | Rust protocol, proof, node, wallet, and miner components |
+| [`crates/`](crates/) | Rust protocol, proof, node, and wallet libraries |
 | [`crates/native-node/`](crates/native-node/) | Native transaction and block validation, peer services, and state storage |
 | [`crates/bench-multi-asset/`](crates/bench-multi-asset/) | Native transaction, issuance, and settlement proof relations |
 | [`crates/native-wallet-engine/`](crates/native-wallet-engine/) | Wallet state, transaction construction, and light verification |
@@ -72,13 +71,22 @@ See [Contributing](CONTRIBUTING.md#validation) for test and lint commands.
 
 ## Public network
 
-| Item | Availability |
-| --- | --- |
-| Network ID and address formats | [Protocol parameters](docs/reference/parameters.md) |
-| Genesis ID | Published at network launch |
-| Downloads and installation packages | Published at network launch |
+See [protocol parameters](docs/reference/parameters.md) for the public testnet
+network and genesis identifiers and [Run a node](docs/guides/run-a-node.md)
+for verification and synchronization.
 
-Release information is available at [siworld.io](https://siworld.io/).
+The public wallets support ordinary SIP transfers using full receiving
+addresses. Asset issuance is unavailable in the public wallets.
+
+## Downloads
+
+Download packages from the [official downloads page](https://siworld.io/sivault.html).
+
+| Package | SHA-256 |
+| --- | --- |
+| SIVault 0.1.1 for macOS arm64 | `7d803513237a9bd33e035612c1ff6e2d85b798c0a42c17cc20eea691db1c5228` |
+| SIWORLD Miner 0.1.0 for Linux AArch64 | `1815bacee1d59f390b9c24044d32a499b08091045d181a43b1d4ae139f5ff10a` |
+| SIWORLD Miner 0.1.0 for Linux x86-64 | `70702e938507fba646623a6fc9c19800055f6b09c4b3910daae5734a69af7b2a` |
 
 ## Security and license
 

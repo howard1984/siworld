@@ -6,7 +6,7 @@
 | Status | Active |
 | Version | 1.0.0 |
 | Applies to | Native wallet gateway and SIWORLD read-only chain export |
-| Last updated | 2026-11-25 |
+| Last updated | 2026-12-08 |
 
 ## Abstract
 
@@ -46,14 +46,11 @@ identifier before retrying after an ambiguous response.
 
 ### Read-only export
 
-The explorer client uses `GET /v1/head`, `GET /v1/explorer`, and
-`GET /v1/chain` relative to the selected export base. A chain page is
-requested with `tip`, `from`, and `limit`. Pages MUST match the pinned
-head rather than follow changes to an unpinned tip. Clients MUST bound
-response sizes and validate the network, genesis, heights, and identifiers
-against the selected configuration. Missing data or an incompatible
-head MUST be treated as unavailable. The read-only export does not provide
-custody, signing, or node administration.
+The [public Explorer interface](../interfaces/explorer-data.md) exposes
+tip-bound snapshots, canonical block lookup, and mining statistics. Clients
+MUST validate the network, genesis, heights, and identifiers against their
+selected chain and bound response sizes. Treat missing data or an incompatible
+tip as unavailable. The export provides read-only observations.
 
 ## Rationale
 
@@ -65,6 +62,7 @@ An export is an observation of a node's view. Clients making settlement decision
 
 ## References
 
+- [Wallet API](../interfaces/wallet-api.md)
 - [Node gateway implementation](../../crates/native-node/)
 - [Exchange integration](../guides/exchange-integration.md)
 - [Storage and synchronization](07-storage-and-sync.md)

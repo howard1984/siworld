@@ -1,12 +1,29 @@
 # Mine on Windows
 
-**Public releases**
+## Overview
 
-Genesis ID and installation packages: Published at network launch.
+Windows users can run the Linux miner in a supported WSL 2 distribution.
+Check the [official downloads page](https://siworld.io/sivault.html) for
+currently published SIVault packages and their checksums.
 
-Use the Windows package only on a platform listed in its release manifest.
-Verify the archive checksum and keep the bundled executable and worker
-directory together. Run the package's `--help` and `--check-hardware`
-commands before selecting the verified network bundle. The launcher checks
-local hardware before starting the worker. Keep wallet recovery material
-offline and request a clean stop before moving the data directory.
+## Requirements
+
+Use WSL 2 with Ubuntu 24.04 LTS and enough effective available memory inside
+the Linux environment. Choose the archive for its CPU architecture and check
+the features required by the [Linux miner guide](mine-on-linux.md#requirements).
+
+## Steps
+
+Check the WSL version with `wsl --list --verbose`. In the Linux shell, run
+`uname -m`, verify the archive in the Linux home directory, and follow the
+[Linux miner guide](mine-on-linux.md).
+
+## Verification
+
+Check the package's network verification output before starting and review
+the miner status after synchronization.
+
+## Troubleshooting
+
+Check the WSL distribution's CPU and memory allocation if automatic RandomX
+mode or startup differs from the host's available resources.

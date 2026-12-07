@@ -4,7 +4,9 @@
 
 Use a full node and a compatible wallet to reconcile verified shielded
 deposits and submit withdrawals. Use a release-specific network manifest
-and the [wallet interfaces](../specs/09-addresses-and-wallets.md).
+and the [wallet interfaces](../specs/09-addresses-and-wallets.md). The
+[exchange API](../interfaces/exchange-api.md) describes the pilot service and
+its availability.
 
 ## Requirements
 

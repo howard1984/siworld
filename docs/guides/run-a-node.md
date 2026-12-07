@@ -1,14 +1,10 @@
 # Run a node
 
-**Public releases**
-
-Genesis ID and installation packages: Published at network launch.
-
 ## Overview
 
 A SIWORLD full node checks work, proofs, and state transitions. This guide
-covers a validating node with an existing release package and the network
-materials for the chain it will join.
+covers a validating node built from this repository or obtained through a
+trusted distribution channel, with the network materials for its chain.
 
 ## Requirements
 
@@ -29,7 +25,8 @@ materials for the chain it will join.
    directory and matching peer manifest.
 2. Check that the trusted release manifest lists the public network ID
    `d38a665e4751c7cb6153ad56df86426303121524edca5158b8d60b4fc53b638f`.
-   Take `GENESIS_ID` separately from that manifest. Verify the packaged
+   Take `GENESIS_ID` separately from that manifest and compare it with the
+   [public testnet parameter](../reference/parameters.md). Verify the packaged
    `genesis.bin` checksum and place the file in `NODE_DIR`. Compare the
    executable's computed genesis ID with the pinned value before
    initializing anything.

@@ -1,14 +1,21 @@
 # Use a wallet
 
-**Public releases**
-
-Genesis ID and installation packages: Published at network launch.
-
 ## Overview
 
 Use a SIWORLD wallet to receive and send private transfers. The wallet
 discovers its notes by decrypting the authenticated outputs locally and
 uses the chosen network and genesis to verify payment status.
+
+SIVault Desktop independently verifies block work and checkpoints on the
+device. The web wallet checks continuity, difficulty and receipts using its
+configured service. It relies on that service for work validation. Use
+SIVault Desktop for larger transfers or longer-term custody.
+
+Use the full `sivf1…` address for transfers between SIVault Desktop and
+the web wallet. The [short-address directory](../interfaces/short-address-directory.md)
+documents a protocol interface for compatible integrations. Sending in the
+web wallet requires a desktop browser. Asset issuance is unavailable in the
+public wallets.
 
 ## Requirements
 
@@ -16,8 +23,7 @@ uses the chosen network and genesis to verify payment status.
   configuration. Start from [siworld.io](https://siworld.io/).
 - A secure device and an offline place to record recovery words. If
   recovering, use the original phrase and its matching network.
-- For a short receiving address, obtain the corresponding full contact
-  through a trusted channel before creating a transfer.
+- The recipient's full receiving address when sending a transfer.
 
 ## Steps
 
@@ -26,10 +32,11 @@ uses the chosen network and genesis to verify payment status.
 2. **Create or restore the wallet.** Use its recovery flow. Protect the
    recovery words offline and keep signing material on the wallet device.
    Synchronize until authenticated history covers the account's activity.
-3. **Receive.** Share the full `sivf1…` receiving address first. If you use
-   a secondary `si1p…` address, verify its descriptor against the pinned
-   genesis and the matching full address on the pinned network. Inspect
-   incoming notes in the wallet.
+   SIVault Desktop verifies the header history on first sync. Progress is
+   visible and can resume after interruption. Later sessions verify new
+   headers from the saved verified state.
+3. **Receive.** Share the full `sivf1…` receiving address and inspect incoming
+   notes in the wallet. The full address can be created before synchronization.
 4. **Send.** Verify the recipient, asset, amount, and fee tier. Review the
    selected inputs and change, then authorize the payment on your device.
 5. **Check payment status.** Treat admission as pending and inclusion in the

@@ -1,140 +1,90 @@
 # Mine on Linux
 
-**Public releases**
-
-Genesis ID and installation packages: Published at network launch.
-
 ## Overview
 
-The `siworld-miner` command runs outbound RandomX mining and its validating
-node in the same process. It synchronizes the selected chain and independently
-validates work and blocks before producing new blocks. The miner uses local
-node state and a receiving address.
+SIWORLD Miner runs RandomX and an outbound-only validating node on the same
+host. It synchronizes verified chain state before producing work. The miner
+uses a receiving address for its protocol rewards. Keep wallet credentials
+inside your wallet.
 
 ## Requirements
 
-- The Linux release for the installed architecture. The package source
-  targets Ubuntu 24.04 on x86-64 and AArch64. The x86-64 build uses x86-64-v3.
-  Check the package's platform and memory admission requirements.
-- `tar`, `sha256sum`, `install`, the system C and C++ runtime libraries, and
-  space for local chain state, retained blocks, and temporary synchronization
-  data. A user service also needs an active systemd user manager.
-- The archive and trusted checksum from [siworld.io](https://siworld.io/),
-  the matching genesis and peer manifest, and a full receiving address or a
-  short address with its verified full contact.
+- Ubuntu 24.04 LTS on an x86-64-v3 or AArch64 CPU. The public package
+  uses the Debian 12 system library build baseline. On x86-64 with glibc, run
+  `/lib64/ld-linux-x86-64.so.2 --help` and check for
+  `x86-64-v3 (supported, searched)`.
+- A matching package and checksum from the
+  [official downloads page](https://siworld.io/sivault.html), plus `tar`,
+  `sha256sum`, and `install`.
+- Sufficient memory for the embedded node, the RandomX working set, and
+  the proofs created during block production.
+
+| RandomX mode | Minimum effective available memory | Recommended installed RAM |
+| --- | --- | --- |
+| Fast | 12 GiB | 16 GiB |
+| Light | 10 GiB | 12 GiB |
+
+Automatic mode selects Fast when enough memory is available and Light
+otherwise. A mode still requires its minimum memory. A separately running
+node increases the total memory needed.
 
 ## Steps
 
-### Install and verify the package
+1. Create or open your wallet and copy its complete `sivf1` receiving address.
+2. Download the matching Linux archive and its `.sha256` file into the same
+   directory. Set `ARCHIVE` to the archive's filename.
+3. Verify the download and the archive's internal checksums before installation.
 
-Set `ARCHIVE` to the downloaded tar archive filename. Keep its checksum file
-alongside it and run the commands from the download directory.
+   ```sh
+   sha256sum -c "$ARCHIVE.sha256" &&
+   tar -xzf "$ARCHIVE" &&
+   cd "${ARCHIVE%.tar.gz}" &&
+   sha256sum -c SHA256SUMS &&
+   install -Dm755 bin/siworld-miner "$HOME/.local/bin/siworld-miner" &&
+   "$HOME/.local/bin/siworld-miner" config verify-network
+   ```
 
-```sh
-sha256sum -c "$ARCHIVE.sha256" &&
-tar -xzf "$ARCHIVE" &&
-cd "${ARCHIVE%.tar.gz}" &&
-install -Dm755 bin/siworld-miner "$HOME/.local/bin/siworld-miner" &&
-"$HOME/.local/bin/siworld-miner" --version
-```
+4. Run `"$HOME/.local/bin/siworld-miner" start`. Explicitly select Voyager
+   or Holder, enter the receiving address, and confirm the configuration.
+   Holder requires an additional acknowledgement of its lock schedule.
+5. Wait for the embedded node to synchronize over its authenticated bootstrap
+   connections. Use `siworld-miner status` once the command is on your path.
 
-Add `$HOME/.local/bin` to your command path. Keep the release notes,
-checksums, and bundled notices available for later upgrades.
+To select a RandomX mode manually, stop the miner and use
+`siworld-miner config randomx-mode fast` or
+`siworld-miner config randomx-mode light`. A saved change applies to the
+next run. See [monetary policy](../specs/06-monetary-policy.md#allocation-and-miner-modes)
+for mode-specific lock rules.
 
-### Recommended memory
+### Optional user service
 
-| Deployment | RandomX fast mode, installed RAM | RandomX light mode, installed RAM |
-| --- | ---: | ---: |
-| Miner with its embedded node | 16 GiB | 12 GiB |
-| Miner plus a separately running node | 24 GiB | 16 GiB |
-
-These installed-memory recommendations come from measured workloads.
-Checkpoint import and larger workloads can change memory use. The
-fast-mode selection threshold is configured separately.
-
-### Configure the network and receiving address
-
-Set `GENESIS_ID` to the expected ID from the trusted manifest and
-`FULL_ADDRESS` to your validated `sivf1…` full receiving address. Use the release's
-`genesis.bin` and `peers.json` in your working directory.
+After configuring the miner, install the bundled `systemd/siworld-miner.service`
+under `~/.config/systemd/user/`. Reload and enable the user service.
 
 ```sh
-siworld-miner config init ./genesis.bin "$GENESIS_ID" ./peers.json "$FULL_ADDRESS"
-siworld-miner config
+systemctl --user daemon-reload
+systemctl --user enable --now siworld-miner.service
+journalctl --user -u siworld-miner.service
 ```
 
-For a supported `si1p…` short address, verify its version 2 descriptor
-against the selected genesis and supply its matching full contact with
-`--contact ./contact.txt`. Use the full address directly if that
-verification is unavailable. Keep the instance directory for the chain it
-was initialized against. For checkpoint bootstrap on a new instance,
-initialize with `--chain-source checkpoint`, then run
-`siworld-miner config bootstrap ./bootstrap-policy.json` using the trusted
-import policy. The miner validates the checkpoint and catches up on subsequent
-blocks before producing work.
-
-### Select Voyager or Holder
-
-The saved configuration field `reward_mode` accepts `voyager` or `holder`.
-Voyager is the default. When the field is unset, an interactive start
-offers Voyager as the default choice and a background start uses Voyager
-for that run. Holder requires confirmation that its locked notes cannot
-be spent early.
-
-Set a mode while the miner is stopped.
-
-```sh
-siworld-miner config reward-mode voyager
-# To select Holder instead, explicitly acknowledge the lock.
-siworld-miner config reward-mode holder --confirm-holder
-```
-
-The two commands are alternatives. At initialization, the equivalent
-options are `--reward-mode voyager` or
-`--reward-mode holder --confirm-holder`.
-
-| Mode | First miner subsidy note | Other effects |
-| --- | --- | --- |
-| Voyager | Base less the 5% burn and 20% additional Holder pool credit | Both deductions round down. |
-| Holder | Base less four locked notes, plus the draw from the opening Holder pool | Each locked note is one-tenth of the base, rounded down. |
-
-The miner base is the residual of the nominal 85% / 12% / 3% subsidy
-allocation. Holder unlocks its four additional notes after 52,560, 105,120,
-157,680, and 210,240 blocks. The first note in either mode matures after
-24 blocks and includes the transfer fees. See the
-[monetary policy](../specs/06-monetary-policy.md#allocation-and-miner-modes)
-for rounding and the pre-block pool draw.
-
-### Start, view, and stop
-
-```sh
-siworld-miner start
-```
-
-Use Ctrl+C in the foreground miner for a clean stop. For background
-operation, use `siworld-miner start --background`, then
-`siworld-miner status --watch` to open the status panel or
-`siworld-miner stop` to stop the process. The package's user service can
-manage the same commands under systemd. Use a single owner for one instance.
-Wait for a clean stop before replacing the executable or changing the address.
+Starting before login requires an enabled lingering user manager and a running
+Linux system or WSL distribution. In WSL, check PID 1 with
+`ps -p 1 -o comm=`.
 
 ## Verification
 
-```sh
-siworld-miner status
-```
-
-Check the network, verified height, synchronization status, and selected
-mode before treating the miner as ready. The panel distinguishes accepted
-blocks from detached blocks and immature or locked notes from spendable
-notes. Local production totals describe notes recorded for the miner and
-are separate from a wallet's unspent balance.
+Compare the network verification output with the
+[public testnet parameters](../reference/parameters.md). Confirm synchronization,
+then inspect `siworld-miner status` or `siworld-miner status --watch`. The panel
+shows current search rate and active-search averages over one minute and ten
+minutes in H/s. It indicates when samples are still being collected or the
+latest value is stale.
 
 ## Troubleshooting
 
-| Symptom | Check | Action |
-| --- | --- | --- |
-| Hardware admission fails | Architecture, instruction set, and available memory | Use the supported package and satisfy its hardware requirements. |
-| Synchronization does not advance | Package network, genesis, trusted peers, and disk space | Verify the chosen inputs before changing the instance. |
-| Short address cannot be resolved | Full contact, network, and genesis binding | Import the verified matching full address. |
-| Shutdown is pending | Status of local proof or database work | Leave the process running until it releases its store. |
+| Symptom | Check |
+| --- | --- |
+| Architecture admission fails | Match the archive to the CPU architecture and check x86-64-v3 support. |
+| Automatic mode or startup differs from expectations | Inspect effective available memory, including the WSL limit if applicable. |
+| No search rates appear | Check synchronization and sample collection. |
+| The chain or genesis check fails | Use the matching release and a separate state directory for the selected chain. |
