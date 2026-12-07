@@ -65,7 +65,6 @@ An export is an observation of a node's view. Clients making settlement decision
 
 ## References
 
-- [Explorer client](../../tools/explorer/chain-client.mjs)
 - [Node gateway implementation](../../crates/native-node/)
 - [Exchange integration](../guides/exchange-integration.md)
 - [Storage and synchronization](07-storage-and-sync.md)

@@ -30,7 +30,6 @@ const HEAD_BYTES: usize = 72;
 const FINGERPRINT_BYTES: usize = 32;
 mod checkpoint;
 pub mod checkpoint_bootstrap;
-#[path = "store/compatibility_checkpoint.rs"]
 pub mod engineering_checkpoint;
 mod miner_view;
 pub(super) mod protected_history;
@@ -1002,6 +1001,7 @@ fn public_record(
 
 /// Verify bounded idle history without initialization, repair or writes.
 /// These limits protect a local wallet scan and are not consensus limits.
+#[cfg(test)]
 pub(crate) fn read_only_history(
     path: &Path,
     config: Config,

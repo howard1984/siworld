@@ -2856,7 +2856,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "siworld-native-proof"
+name = "siworld-d8-checkpoint-experiment"
 version = "0.0.0"
 dependencies = [
  "blake3",
@@ -2928,7 +2928,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "siworld-native-proof",
+ "siworld-d8-checkpoint-experiment",
  "zeroize",
 ]
 
@@ -2949,11 +2949,19 @@ dependencies = [
  "getrandom 0.4.3",
  "libcrux-ml-dsa",
  "libcrux-ml-kem",
+ "libcrux-sha3",
  "libp2p-core",
+ "num-bigint 0.4.8",
  "p3-air",
+ "p3-batch-stark",
+ "p3-challenger",
  "p3-commit",
+ "p3-dft",
  "p3-field",
  "p3-fri",
+ "p3-keccak-air",
+ "p3-koala-bear",
+ "p3-lookup",
  "p3-matrix",
  "p3-merkle-tree",
  "p3-poseidon2-air",
@@ -2961,19 +2969,30 @@ dependencies = [
  "p3-symmetric",
  "p3-uni-stark",
  "postcard",
+ "rand",
  "rayon",
  "rcgen",
  "redb",
  "rpassword",
  "rustix",
  "rustls",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "siworld-core",
  "siworld-miner-platform",
  "siworld-multi-asset-experiment",
+ "siworld-randomx-pow",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "siworld-randomx-pow"
+version = "0.1.0"
+dependencies = [
+ "cmake",
+ "siworld-core",
 ]
 
 [[package]]

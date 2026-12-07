@@ -16,20 +16,18 @@ repository_spec.loader.exec_module(repository)
 
 
 class RepositoryManifestTests(unittest.TestCase):
-    def test_explorer_publication_is_exactly_scoped(self):
-        names = (
-            "README.md", "chain-client.mjs", "explorer-config.example.json",
-            "explorer.css", "explorer.mjs", "index.html", "projection.mjs",
-            "proxy-location.example.conf", "tests/fixture-server.mjs",
-            "tests/frontend.test.mjs", "tests/projection.test.mjs",
-        )
-        for name in names:
-            self.assertTrue(repository.allowed(Path("tools/explorer") / name))
+    def test_client_and_operations_trees_are_excluded(self):
         for name in (
-            "private.json", "screenshot.png", "other.mjs", "index.html.bak",
-            "tests/other.mjs", "runtime/explorer.json", "brand.svg",
+            "tools/explorer/README.md",
+            "tools/explorer/index.html",
+            "crates/native-wallet-web/src/lib.rs",
+            "crates/native-node/src/web_wallet/mod.rs",
+            "crates/miner-cli/src/main.rs",
+            "crates/miner-launcher/src/main.rs",
+            "crates/fund-keytool/src/main.rs",
         ):
-            self.assertFalse(repository.allowed(Path("tools/explorer") / name))
+            with self.subTest(path=name):
+                self.assertFalse(repository.allowed(Path(name)))
 
     def test_local_links_check_images_fragments_and_index_membership(self):
         path = ROOT / "README.md"
@@ -50,11 +48,11 @@ class RepositoryManifestTests(unittest.TestCase):
             "Missing publication target in README.md: missing.png",
         ])
 
-    def test_wallet_text_assets_are_exactly_scoped(self):
-        for name in repository.PUBLIC_TEXT_ASSETS:
-            self.assertTrue(repository.allowed(Path(name)))
-        for name in ("private.json", "screenshot.png", "other.js", "startup.js.bak"):
-            self.assertFalse(repository.allowed(Path("crates/native-node/src/web_wallet/assets") / name))
+    def test_randomx_build_inputs_are_scoped(self):
+        base = Path("crates/randomx-pow/vendor/randomx")
+        self.assertTrue(repository.allowed(base / "CMakeLists.txt"))
+        self.assertTrue(repository.allowed(base / "src" / "virtual_memory.c"))
+        self.assertFalse(repository.allowed(base / "private.json"))
 
     def test_removed_sp1_workspace_is_outside_publication_boundary(self):
         for name in (

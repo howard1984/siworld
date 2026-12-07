@@ -154,7 +154,14 @@ pub struct NativeTlsChannel {
 }
 impl NativeTlsChannel {
     fn check(&self) -> io::Result<()> {
-        if self.cancellation.is_cancelled() || self.started.elapsed() >= MAX_CONNECTION_AGE {
+        let cancelled = self.cancellation.is_cancelled();
+        if cancelled || self.started.elapsed() >= MAX_CONNECTION_AGE {
+            #[cfg(all(test, unix, feature = "eng2-runtime", feature = "eng2-rehearsal"))]
+            crate::p2p::fetch_trace::local_edge(if cancelled {
+                "connection_cancelled"
+            } else {
+                "connection_lifetime"
+            });
             let _ = self
                 .stream
                 .get_ref()
@@ -273,6 +280,8 @@ impl SocketIo {
     }
     fn check(&self) -> io::Result<()> {
         if self.cancellation.is_cancelled() {
+            #[cfg(all(test, unix, feature = "eng2-runtime", feature = "eng2-rehearsal"))]
+            crate::p2p::fetch_trace::local_edge("socket_cancelled");
             let _ = self.socket.shutdown(std::net::Shutdown::Both);
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,

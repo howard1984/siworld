@@ -582,3 +582,49 @@ fn governed_issuance_preflight_requires_the_paid_output_and_keeps_parent_unchang
     assert_eq!(state.fingerprint(), before);
     assert!(state.assets.is_empty());
 }
+
+#[test]
+fn fixed_public_issuance_accepts_only_payment_to_the_sealed_recipient() {
+    use crate::eng2_governance::{GovernanceState, IssuanceFeeParameters};
+    use native::encryption::RecipientViewKey;
+
+    let mut config = config();
+    let address = RecipientViewKey::generate([F::from_u32(925); 12])
+        .unwrap()
+        .address();
+    let miner = RecipientViewKey::generate([F::from_u32(926); 12])
+        .unwrap()
+        .address();
+    config.issuance.as_mut().unwrap().fee_owner = encode_digest(&address.owner());
+    let governance = GovernanceState::new_with_issuance_fee(
+        config.network,
+        [1; 1952],
+        [2; 1952],
+        [[3; 1952], [4; 1952], [5; 1952]],
+        address.clone(),
+        Vec::new(),
+        IssuanceFeeParameters::fixed_public(),
+    )
+    .unwrap();
+    let policy = ActiveIssuancePolicy::new(
+        governance.active_fee_destination(),
+        governance.issuance_fee_atoms(),
+    )
+    .unwrap();
+    let mut record = sample(&config);
+    assert_eq!(policy.fee_atoms(), TESTNET_ISSUANCE_FEE_ATOMS);
+    let payment = record.public_fee_note(&policy).unwrap();
+    record.fee_commitment = encode_digest(&Hasher::new().note_cm(&payment));
+    record.validate_with_policy(&config, &policy).unwrap();
+    assert_eq!(payment.owner, address.owner());
+    assert_ne!(payment.owner, miner.owner());
+    assert_eq!(payment.value, 50 * 100_000_000);
+
+    let to_miner = ActiveIssuancePolicy::new(&miner, payment.value).unwrap();
+    let miner_output = record.public_fee_note(&to_miner).unwrap();
+    record.fee_commitment = encode_digest(&Hasher::new().note_cm(&miner_output));
+    assert!(record.validate_with_policy(&config, &policy).is_err());
+    record.signed.declaration.issuance_fee_atoms -= 1;
+    resign(&mut record);
+    assert!(record.validate_with_policy(&config, &policy).is_err());
+}

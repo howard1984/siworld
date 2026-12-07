@@ -17,6 +17,9 @@ pub struct CommitmentHistory {
 }
 impl CommitmentHistory {
     pub fn new(config: Config) -> Result<Self, String> {
+        if config.pow_algorithm() != pow::Algorithm::SequentialBlake3 {
+            return Err("RandomX requires the engineering-v2 wallet".into());
+        }
         Ok(Self {
             state: State::new(config)?,
         })
@@ -192,7 +195,10 @@ fn array<const N: usize>(value: &Value) -> Result<[u8; N], String> {
         return Err("Local tree cache byte width.".into());
     }
     let mut bytes = [0; N];
-    for (out, chunk) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+    for (out, chunk) in bytes
+        .iter_mut()
+        .zip(text.as_bytes().as_chunks::<2>().0.iter())
+    {
         let d = |b: u8| match b {
             b'0'..=b'9' => Ok(b - b'0'),
             b'a'..=b'f' => Ok(b - b'a' + 10),

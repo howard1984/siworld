@@ -22,6 +22,10 @@ DOCUMENTS = {
     "guides/mine-on-windows.md",
     "guides/run-a-node.md",
     "guides/wallet.md",
+    "interfaces/exchange-api.md",
+    "interfaces/explorer-data.md",
+    "interfaces/short-address-directory.md",
+    "interfaces/wallet-api.md",
     "reference/glossary.md",
     "reference/parameters.md",
     "security/security-model.md",
@@ -54,77 +58,8 @@ PUBLIC_ARTIFACTS = {
 }
 CRATES = {
     "core", "crypto", "poseidon2", "state", "circuits", "consensus",
-    "storage", "prover", "node", "native-node", "bench-stark", "native-proof", "bench-multi-asset", "fund-keytool",
-    "native-wallet-core", "native-wallet-web", "native-wallet-engine", "randomx-pow",
-    "miner-cli", "miner-launcher", "miner-platform",
-}
-EXPLORER_FILES = {
-    "tools/explorer/README.md",
-    "tools/explorer/chain-client.mjs",
-    "tools/explorer/explorer-config.example.json",
-    "tools/explorer/explorer.css",
-    "tools/explorer/explorer.mjs",
-    "tools/explorer/index.html",
-    "tools/explorer/projection.mjs",
-    "tools/explorer/proxy-location.example.conf",
-    "tools/explorer/tests/fixture-server.mjs",
-    "tools/explorer/tests/frontend.test.mjs",
-    "tools/explorer/tests/projection.test.mjs",
-}
-PUBLIC_TEXT_ASSETS = {
-    "crates/native-wallet-web/offline-receive/app.mjs",
-    "crates/native-wallet-web/offline-receive/context.mjs",
-    "crates/native-wallet-web/offline-receive/core.test.mjs",
-    "crates/native-wallet-web/offline-receive/index.html",
-    "crates/native-wallet-web/offline-receive/protocol.mjs",
-    "crates/native-wallet-web/offline-receive/protocol.test.mjs",
-    "crates/native-wallet-web/offline-receive/session.mjs",
-    "crates/native-wallet-web/offline-receive/style.css",
-    "crates/native-wallet-web/offline-receive/ui.test.mjs",
-    "crates/native-wallet-web/offline-receive/worker.mjs",
-    "crates/native-wallet-web/tests/chain-session.test.mjs",
-    "crates/native-wallet-web/web/sdk/chain-context.js",
-    "crates/native-wallet-web/web/sdk/chain-session.js",
-    "crates/native-wallet-web/web/sdk/chain-storage.js",
-    "crates/miner-cli/help.txt",
-    "crates/native-wallet-web/web/sdk/commitment-session.js",
-    "crates/native-wallet-web/tests/commitment-session.test.mjs",
-    "crates/native-wallet-web/tests/shared-history.browser.mjs",
-    "crates/native-wallet-web/web/sdk/wallet-accounts.js",
-    "crates/native-wallet-web/web/assets/wallet-list.js",
-    "crates/native-wallet-web/web/assets/wallet-history.js",
-    "crates/native-wallet-web/tests/wallet-accounts.test.mjs",
-    "crates/native-wallet-web/tests/storage-selection.test.mjs",
-    "crates/native-wallet-web/tests/wallet-lifecycle.browser.mjs",
-    "crates/native-wallet-web/tests/light-history.test.mjs",
-    "crates/native-wallet-web/tests/online-storage.test.mjs",
-    "crates/native-wallet-web/web/sdk/proof-progress.js",
-    "crates/native-wallet-web/tests/proof-progress.test.mjs",
-    "crates/native-wallet-web/web/vault.html",
-    "crates/native-wallet-web/web/sdk/online-storage.js",
-    "crates/native-wallet-web/web/sdk/light-session.js",
-    "crates/native-wallet-web/web/sdk/cloud-session.js",
-    "crates/native-wallet-web/web/sdk/cloud-worker.js",
-    "crates/native-wallet-web/web/sdk/vault-network.js",
-    "crates/native-wallet-web/web/assets/vault-application.js",
-    "crates/native-wallet-web/web/assets/cloud-vault.js",
-
-    "crates/native-wallet-web/web/assets/native-vault.js",
-    "crates/native-wallet-web/web/sdk/content-worker.js",
-    "crates/native-wallet-web/web/sdk/content-storage.js",
-    "crates/native-wallet-web/tests/content-vault.test.mjs",
-    "crates/native-wallet-web/web/wallet.html",
-    "crates/native-wallet-web/web/assets/native-wallet.css",
-    "crates/native-wallet-web/web/assets/native-wallet.js",
-    "crates/native-wallet-web/web/sdk/network.js",
-    "crates/native-wallet-web/web/sdk/storage.js",
-    "crates/native-wallet-web/web/sdk/worker.js",
-    "crates/native-wallet-web/tests/browser-core.test.mjs",
-    "crates/native-node/src/web_wallet/assets/index.html",
-    "crates/native-node/src/web_wallet/assets/startup.css",
-    "crates/native-node/src/web_wallet/assets/startup.js",
-    "crates/native-node/src/web_wallet/assets/wallet.css",
-    "crates/native-node/src/web_wallet/assets/wallet.js",
+    "storage", "prover", "node", "native-node", "bench-stark", "native-proof", "bench-d8", "bench-multi-asset",
+    "native-wallet-core", "native-wallet-engine", "randomx-pow", "miner-platform",
 }
 NON_ENGLISH = re.compile(
     "[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
@@ -149,15 +84,21 @@ def allowed(path):
         return name in PROVENANCE_FIXTURES
     if path.parts[0] == "scripts":
         return path.suffix == ".py" and len(path.parts) == 3 and path.parts[1] in {"ci", "bench", "tests"}
-    if path.parts[0] == "tools":
-        return name in EXPLORER_FILES
     if name in {".github/audit-registry.json", ".github/repository-profile.json"}:
         return True
     if path.parts[0] == ".github":
         return path.suffix in {".yml", ".yaml", ".md"} or path.name == "CODEOWNERS"
+    if path.parts[:4] == ("crates", "randomx-pow", "vendor", "randomx"):
+        subpath = path.parts[4:]
+        return subpath in {("CMakeLists.txt",), ("LICENSE",), ("PROVENANCE.md",)} or (
+            len(subpath) > 1 and subpath[0] == "src"
+            and path.suffix in {".S", ".asm", ".c", ".cpp", ".h", ".hpp", ".inc", ".s"}
+        )
+    if path.parts[:4] == ("crates", "native-node", "src", "web_wallet"):
+        return False
     if path.parts[0] == "crates" and path.parts[1] in CRATES:
         return (
-            name in PUBLIC_ARTIFACTS or name in PUBLIC_TEXT_ASSETS
+            name in PUBLIC_ARTIFACTS
             or path.suffix in {".rs", ".toml", ".lock", ".py"}
             or path.name == "README.md"
         )

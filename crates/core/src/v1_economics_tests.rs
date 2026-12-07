@@ -82,37 +82,42 @@ fn exact_initial_mode_allocations_and_note_unlocks() {
 
 #[test]
 fn rounding_residuals_are_conserved_at_every_split() {
-    for subsidy in [0, 1, 19, 20, 99, 101, INITIAL_REWARD, u64::MAX] {
-        for mode in [RewardMode::Voyager, RewardMode::Holder] {
-            let a = allocate_reward(
-                &EconomicsParams::production(),
-                &allocation(),
-                1,
-                mode,
-                subsidy,
-                4_031,
-            )
-            .unwrap();
-            let credited: u128 = a.reward_notes.iter().map(|n| u128::from(n.amount)).sum();
-            assert_eq!(
-                u128::from(subsidy) + 4_031,
-                credited
-                    + a.pool_after
-                    + u128::from(a.burn)
-                    + a.fund_credit.iter().map(|x| u128::from(*x)).sum::<u128>()
-            );
-            assert_eq!(
-                a.fund_credit,
-                [subsidy / 10 / 2, subsidy / 10 - subsidy / 10 / 2]
-            );
-            assert_eq!(
-                a.protocol_pool_credit,
-                (u128::from(subsidy) * 3 / 100) as u64
-            );
-            if mode == RewardMode::Holder {
-                assert!(a.reward_notes[1..]
-                    .iter()
-                    .all(|n| n.amount == a.miner_base / 10));
+    for (split, percentage) in [
+        (SubsidySplit::Fund10Percent, 10),
+        (SubsidySplit::Fund12Percent, 12),
+    ] {
+        let funds = allocation().with_subsidy_split(split);
+        for subsidy in [0, 1, 19, 20, 99, 101, INITIAL_REWARD, u64::MAX] {
+            for mode in [RewardMode::Voyager, RewardMode::Holder] {
+                let a = allocate_reward(
+                    &EconomicsParams::production(),
+                    &funds,
+                    1,
+                    mode,
+                    subsidy,
+                    4_031,
+                )
+                .unwrap();
+                let credited: u128 = a.reward_notes.iter().map(|n| u128::from(n.amount)).sum();
+                assert_eq!(
+                    u128::from(subsidy) + 4_031,
+                    credited
+                        + a.pool_after
+                        + u128::from(a.burn)
+                        + a.fund_credit.iter().map(|x| u128::from(*x)).sum::<u128>()
+                );
+                let fund = (u128::from(subsidy) * percentage / 100) as u64;
+                assert_eq!(a.fund_credit, [fund / 2, fund - fund / 2]);
+                assert_eq!(a.miner_base, subsidy - fund - a.protocol_pool_credit);
+                assert_eq!(
+                    a.protocol_pool_credit,
+                    (u128::from(subsidy) * 3 / 100) as u64
+                );
+                if mode == RewardMode::Holder {
+                    assert!(a.reward_notes[1..]
+                        .iter()
+                        .all(|n| n.amount == a.miner_base / 10));
+                }
             }
         }
     }

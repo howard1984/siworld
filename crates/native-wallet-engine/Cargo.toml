@@ -11,6 +11,14 @@ license = "GPL-3.0-only"
 native = { package = "siworld-multi-asset-experiment", path = "../bench-multi-asset", default-features = false }
 siworld-core = { path = "../core" }
 p3-air = "=0.9.0-rc.2"
+p3-batch-stark = "=0.9.0-rc.2"
+p3-lookup = "=0.9.0-rc.2"
+p3-keccak-air = "=0.9.0-rc.2"
+p3-challenger = "=0.9.0-rc.2"
+p3-dft = "=0.9.0-rc.2"
+p3-koala-bear = "=0.9.0-rc.2"
+p3-poseidon2-air = "=0.9.0-rc.2"
+rand = { version = "0.10.3", default-features = false, features = ["std_rng", "sys_rng"] }
 p3-field = "=0.9.0-rc.2"
 p3-uni-stark = "=0.9.0-rc.2"
 p3-commit = "=0.9.0-rc.2"
@@ -24,6 +32,8 @@ serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
 blake3 = { version = "1.8.3", features = ["zeroize"] }
 libcrux-ml-dsa = { version = "=0.0.11", default-features = false, features = ["mldsa65"] }
 libcrux-ml-kem = { version = "=0.0.11", default-features = false, features = ["mlkem768"] }
+libcrux-sha3 = "=0.0.11"
+num-bigint = "=0.4.8"
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
 sha2 = "=0.10.9"
 getrandom = "0.4"
@@ -31,6 +41,9 @@ zeroize = "1.9.1"
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"] }
 bip39 = { version = "=2.2.2", default-features = false, features = ["std", "zeroize"] }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(target_os = "linux", target_os = "macos", all(target_os = "windows", target_env = "msvc"))))'.dependencies]
+siworld-randomx-pow = { path = "../randomx-pow" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.5", features = ["fs", "process"] }
@@ -46,3 +59,6 @@ crate-type = ["rlib"]
 # Reused native module unit harnesses run in native-node; adapter tests are integration tests.
 test = false
 doctest = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(siworld_native_node)', 'cfg(feature, values("eng2-runtime", "eng2-rehearsal", "receipt-scan-synthetic"))'] }

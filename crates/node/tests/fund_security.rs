@@ -426,52 +426,16 @@ fn rpc_fund_capability_needs_password_and_grant_and_expires_without_activity() {
     let mut short = g.clone();
     short.seconds = 1;
     short.approval_id = request_id().to_string();
-    let files = Temp::new();
-    let auth = files.0.join("auth");
-    let pw = files.0.join("password");
-    let grant_file = files.0.join("grant.json");
-    siworld_node::secrets::write_secret(&auth, &"03".repeat(32)).unwrap();
-    siworld_node::secrets::write_secret(&pw, PASSWORD).unwrap();
-    siworld_node::secrets::write_secret(&grant_file, &serde_json::to_string(&short).unwrap())
-        .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_siworld-cli"))
-        .args([
-            "--rpc",
-            &rpc,
-            "--auth-file",
-            auth.to_str().unwrap(),
-            "--password-file",
-            pw.to_str().unwrap(),
-            "fundunlock",
-            grant_file.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["locked"],
+        call(
+            3,
+            json!({"method":"fundunlock","grant":short,"password":PASSWORD})
+        )["locked"],
         false
     );
     std::thread::sleep(Duration::from_millis(1100));
     assert_eq!(call(3, json!({"method":"fundstatus"}))["locked"], true);
-    let listed = std::process::Command::new(env!("CARGO_BIN_EXE_siworld-cli"))
-        .args([
-            "--rpc",
-            &rpc,
-            "--auth-file",
-            auth.to_str().unwrap(),
-            "fundapprovals",
-            "0",
-            "1",
-        ])
-        .output()
-        .unwrap();
-    assert!(listed.status.success());
-    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let listed = call(3, json!({"method":"fundapprovals","offset":0,"limit":1}));
     assert_eq!(listed["approval_count"], 2);
     assert_eq!(listed["next_offset"], 1);
     assert_eq!(
@@ -479,40 +443,13 @@ fn rpc_fund_capability_needs_password_and_grant_and_expires_without_activity() {
         "0"
     );
     assert!(call(3, json!({"method":"balance"})).get("error").is_some());
-    let order = files.0.join("fund-order.json");
-    let id = "01".repeat(32);
-    let address = encode_address(&recipient(3));
-    for _ in 0..2 {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_siworld-cli"))
-            .args([
-                "--rpc",
-                &rpc,
-                "--auth-file",
-                auth.to_str().unwrap(),
-                "--fund-order",
-                order.to_str().unwrap(),
-                "devfund",
-                &id,
-                "direct",
-                &address,
-                "0.0002",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
-            receipt
-        );
-    }
-    let retained: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(order).unwrap()).unwrap();
-    assert_eq!(retained["payout_id"], id);
-    assert_eq!(retained["genesis"], g.genesis);
+    assert_eq!(
+        call(
+            3,
+            json!({"method":"fundpayoutstatus","payout_id":"01".repeat(32)})
+        ),
+        receipt
+    );
 }
 
 #[test]

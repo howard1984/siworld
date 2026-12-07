@@ -11,6 +11,9 @@ use libcrux_ml_dsa::ml_dsa_65::{
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 pub mod checkpoint_authority;
+#[cfg(feature = "native-p2p")]
+#[cfg_attr(not(feature = "eng2-runtime"), allow(dead_code))]
+pub(crate) mod endpoint;
 pub(crate) mod storage_checkpoint;
 
 // Reserved for a reviewed transport provider; never admits a channel itself.

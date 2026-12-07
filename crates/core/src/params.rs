@@ -57,7 +57,7 @@ pub const CONTAINER_SIZE_INIT: u32 = 32;
 pub const CONTAINER_SIZE_STEPS: [u32; 4] = [16, 32, 64, 128];
 
 /// The two development-fund accounts' ML-DSA-65 verifying keys, fixed at
-/// genesis. Each key authorizes payouts from its corresponding account.
+/// genesis (docs/protocol.md, Economics). Each signs that account's payouts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DevFundKeys {
     pub direct: [u8; VERIFYING_KEY_LEN],
@@ -108,14 +108,16 @@ pub struct ChainParams {
     pub proofs: ProofSystemKind,
     /// Names the chain in everything signed off chain for it (development-fund
     /// payouts), so that a signature for one network is not valid on another
-    /// that happens to share a key. The chain configuration fixes this identifier.
+    /// that happens to share a key. A testnet uses its genesis id; the
+    /// mainnet value is fixed at launch (docs/development.md, release criteria).
     pub chain_id: crate::types::Digest,
-    /// Fixed slots per block in this container format. Must be a power of two.
+    /// Slots per block, N; must be a power of two. The per-epoch demand
+    /// metric for adjusting it is open (docs/security-model.md); fixed for now.
     pub container_size: u32,
-    /// Commitment-tree depth; the default chain profile uses depth 40.
+    /// Commitment-tree depth D (40 on mainnet, docs/protocol.md).
     pub commitment_tree_depth: u8,
     /// Recent-roots window W, a power of two: the number of blocks whose
-    /// commitment-tree roots 𝒜 keeps.
+    /// commitment-tree roots 𝒜 keeps (RECENT_ROOTS_WINDOW in docs/protocol.md).
     pub anchor_window: u32,
     /// Sequential BLAKE3 hashes per nonce.
     pub pow_iterations: u64,
@@ -128,10 +130,11 @@ pub struct ChainParams {
     /// [`ChainParams::mainnet`] leaves it at 0, a placeholder: ASERT measures
     /// every block against it, so a chain launched with 0 is decades behind
     /// schedule and its target is the ceiling from block 2 (no work at all).
-    /// A network configuration must supply its genesis timestamp.
+    /// Setting it is a mainnet launch item (docs/development.md, release criteria).
     pub genesis_timestamp: u64,
     /// The development-fund accounts' verifying keys. `None` means the fund
-    /// cannot pay out: every payout is invalid.
+    /// cannot pay out: every payout is invalid. Setting them is a mainnet
+    /// launch item (docs/development.md, release criteria).
     pub dev_fund_keys: Option<DevFundKeys>,
 }
 

@@ -1,7 +1,7 @@
 //! Deterministic native engineering-chain transition shared by production and replay.
 //! No peer-supplied verifier key, private fee opening, or local clock enters this transition.
 use crate::proofs::NativeVerifier;
-use crate::wire::{Block, DigestBytes, GROUP, Hash, MAX_SLOTS, MIN_SLOTS, Snapshot};
+use crate::wire::{Block, DigestBytes, Hash, MAX_SLOTS, SlotRule, Snapshot};
 use native::codec::{ProofContext, PublicTransaction, decode_digest, encode_digest};
 use native::confidential_fees::{FeeOpening, SettlementSlot};
 use native::multi_asset::{Digest, F, Hasher, RecentRoots, TREE_DEPTH};
@@ -25,6 +25,8 @@ const FUND_WALLET_BYTES: usize = 2 + crate::fund_spend::VERIFYING_KEY_BYTES;
 const ISSUANCE_CONFIG_OFFSET: usize = FUND_CONFIG_OFFSET + 2 + MAX_FUND_WALLETS * FUND_WALLET_BYTES;
 const CONFIG_REVISION_OFFSET: usize = ISSUANCE_CONFIG_OFFSET + 52;
 const CONFIG_REVISION: u32 = 5;
+const ONE_HOUR_CONFIG_REVISION: u32 = 6;
+const RANDOMX_CONFIG_REVISION: u32 = 7;
 pub const CONFIG_RULE_BYTES: usize = CONFIG_REVISION_OFFSET + 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +38,8 @@ pub struct Config {
     pub genesis_target: Hash,
     pub target_interval: u64,
     pub pow_iterations: u64,
+    pub(crate) asert_half_life: pow::AsertHalfLife,
+    pub(crate) pow_algorithm: pow::Algorithm,
     pub fixture: bool,
     pub economics: EconomicsParams,
     pub fund_allocation: Option<FundAllocation>,
@@ -57,6 +61,8 @@ impl Config {
             genesis_timestamp: 1,
             genesis_target: target[32..].try_into().expect("256-bit target"),
             target_interval: TARGET_INTERVAL,
+            asert_half_life: pow::AsertHalfLife::FourHours,
+            pow_algorithm: pow::Algorithm::SequentialBlake3,
             pow_iterations: 0,
             fixture: true,
             economics: EconomicsParams::production(),
@@ -88,6 +94,8 @@ impl Config {
             genesis_timestamp,
             genesis_target,
             target_interval: TARGET_INTERVAL,
+            asert_half_life: pow::AsertHalfLife::FourHours,
+            pow_algorithm: pow::Algorithm::SequentialBlake3,
             pow_iterations,
             fixture: false,
             economics: EconomicsParams::production(),
@@ -95,6 +103,26 @@ impl Config {
             fund_verifying_keys: Vec::new(),
             issuance: None,
         })
+    }
+    /// Select the one-hour schedule before sealing a new genesis.
+    pub fn with_one_hour_asert(mut self) -> Result<Self, String> {
+        self.asert_half_life = pow::AsertHalfLife::OneHour;
+        self.validate()?;
+        Ok(self)
+    }
+    /// Select the fixed RandomX profile. It cannot be used by the V1 engine.
+    pub fn with_siworld_randomx(mut self) -> Result<Self, String> {
+        self.pow_algorithm = pow::Algorithm::SiworldRandomX;
+        self.asert_half_life = pow::AsertHalfLife::OneHour;
+        self.pow_iterations = 0;
+        self.validate()?;
+        Ok(self)
+    }
+    pub fn pow_algorithm(&self) -> pow::Algorithm {
+        self.pow_algorithm
+    }
+    pub fn asert_half_life(&self) -> pow::AsertHalfLife {
+        self.asert_half_life
     }
     /// Compressed timings are confined to explicit disposable fixture networks.
     pub fn with_economics(mut self, params: EconomicsParams) -> Result<Self, String> {
@@ -167,6 +195,17 @@ impl Config {
         if !self.fixture && self.economics != EconomicsParams::production() {
             return Err("compressed economic timings require an engineering fixture".into());
         }
+        let randomx = self.pow_algorithm == pow::Algorithm::SiworldRandomX;
+        if self.subsidy_split() == economics::SubsidySplit::Fund12Percent && !randomx {
+            return Err("revised subsidy split requires a RandomX genesis".into());
+        }
+        if randomx
+            && (self.fixture
+                || self.pow_iterations != 0
+                || self.asert_half_life != pow::AsertHalfLife::OneHour)
+        {
+            return Err("noncanonical RandomX engineering rules".into());
+        }
         let mut expected = if self.fixture {
             Self::development(self.network, self.work_bits)?
         } else {
@@ -174,9 +213,14 @@ impl Config {
                 self.network,
                 self.genesis_timestamp,
                 self.genesis_target,
-                self.pow_iterations,
+                if randomx { 1 } else { self.pow_iterations },
             )?
         };
+        expected.asert_half_life = self.asert_half_life;
+        if randomx {
+            expected.pow_iterations = 0;
+            expected.pow_algorithm = pow::Algorithm::SiworldRandomX;
+        }
         expected.economics = self.economics.clone();
         expected.fund_allocation = self.fund_allocation.clone();
         expected.fund_verifying_keys = self.fund_verifying_keys.clone();
@@ -185,6 +229,12 @@ impl Config {
             return Err("noncanonical engineering network rules".into());
         }
         Ok(())
+    }
+    pub fn subsidy_split(&self) -> economics::SubsidySplit {
+        self.fund_allocation.as_ref().map_or_else(
+            economics::SubsidySplit::default,
+            FundAllocation::subsidy_split,
+        )
     }
     /// Fixed-width canonical engineering rules, also used by local and DB metadata.
     pub fn encode_rules(&self) -> [u8; CONFIG_RULE_BYTES] {
@@ -219,27 +269,42 @@ impl Config {
                 .copy_from_slice(&policy.max_metadata_bytes.to_le_bytes());
             bytes[offset + 51] = policy.max_per_block;
         }
+        let revision = match (self.pow_algorithm, self.asert_half_life) {
+            (pow::Algorithm::SiworldRandomX, _) => RANDOMX_CONFIG_REVISION,
+            (_, pow::AsertHalfLife::FourHours) => CONFIG_REVISION,
+            (_, pow::AsertHalfLife::OneHour) => ONE_HOUR_CONFIG_REVISION,
+        };
         bytes[CONFIG_REVISION_OFFSET..CONFIG_REVISION_OFFSET + 4]
-            .copy_from_slice(&CONFIG_REVISION.to_le_bytes());
+            .copy_from_slice(&revision.to_le_bytes());
         bytes[CONFIG_REVISION_OFFSET + 4..]
-            .copy_from_slice(&u32::from(economics::ECONOMICS_RULE_VERSION).to_le_bytes());
+            .copy_from_slice(&u32::from(self.subsidy_split().rule_version()).to_le_bytes());
         bytes
     }
     pub fn decode_rules(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() != CONFIG_RULE_BYTES
-            || bytes[33] > 1
-            || bytes[CONFIG_REVISION_OFFSET..CONFIG_REVISION_OFFSET + 4]
-                != CONFIG_REVISION.to_le_bytes()
-            || bytes[CONFIG_REVISION_OFFSET + 4..]
-                != u32::from(economics::ECONOMICS_RULE_VERSION).to_le_bytes()
-        {
+        if bytes.len() != CONFIG_RULE_BYTES || bytes[33] > 1 {
             return Err("invalid engineering rule encoding".into());
         }
+        let subsidy_split = economics::SubsidySplit::from_rule_version(u32::from_le_bytes(
+            bytes[CONFIG_REVISION_OFFSET + 4..]
+                .try_into()
+                .expect("fixed economic rules version"),
+        ))
+        .ok_or("invalid economic rules version")?;
+        let revision = u32::from_le_bytes(
+            bytes[CONFIG_REVISION_OFFSET..CONFIG_REVISION_OFFSET + 4]
+                .try_into()
+                .expect("fixed rules revision"),
+        );
+        let asert_half_life = match revision {
+            CONFIG_REVISION => pow::AsertHalfLife::FourHours,
+            ONE_HOUR_CONFIG_REVISION | RANDOMX_CONFIG_REVISION => pow::AsertHalfLife::OneHour,
+            _ => return Err("invalid engineering rule revision".into()),
+        };
         let count = usize::from(bytes[FUND_CONFIG_OFFSET]);
         let team = usize::from(bytes[FUND_CONFIG_OFFSET + 1]);
         let policy_offset = ISSUANCE_CONFIG_OFFSET;
         if count > MAX_FUND_WALLETS
-            || (count == 0 && team != 0)
+            || (count == 0 && (team != 0 || subsidy_split != economics::SubsidySplit::default()))
             || bytes[FUND_CONFIG_OFFSET + 2 + count * FUND_WALLET_BYTES..policy_offset]
                 .iter()
                 .any(|value| *value != 0)
@@ -274,10 +339,20 @@ impl Config {
             genesis_target: bytes[42..74].try_into().expect("fixed target"),
             target_interval: u64::from_le_bytes(bytes[74..82].try_into().expect("fixed interval")),
             pow_iterations: u64::from_le_bytes(bytes[82..90].try_into().expect("fixed iterations")),
+            asert_half_life,
+            pow_algorithm: if revision == RANDOMX_CONFIG_REVISION {
+                pow::Algorithm::SiworldRandomX
+            } else {
+                pow::Algorithm::SequentialBlake3
+            },
             fund_allocation: if count == 0 {
                 None
             } else {
-                Some(FundAllocation::new_bps(basis_points, team).map_err(|e| e.to_string())?)
+                Some(
+                    FundAllocation::new_bps(basis_points, team)
+                        .map_err(|e| e.to_string())?
+                        .with_subsidy_split(subsidy_split),
+                )
             },
             fund_verifying_keys,
             issuance: if bytes[policy_offset] == 0 {
@@ -322,6 +397,7 @@ impl Config {
         let mut h = blake3::Hasher::new_derive_key("siworld native engineering genesis v2");
         h.update(&self.encode_rules());
         h.update(b"asert:14400;mtp:11;sequential-blake3");
+        h.update(ORDINARY_FEE_RULES);
         h.update(native::codec::SUITE_ID);
         h.update(profile);
         *h.finalize().as_bytes()
@@ -361,6 +437,9 @@ fn verify_bounded<T: Sync>(
     // Bound simultaneous proof decoders independently of the pool size. Keep
     // errors in canonical input order and stop before starting another batch.
     for batch in values.chunks(4) {
+        #[cfg(siworld_native_node)]
+        let results = crate::verification_executor::map(batch, &verify);
+        #[cfg(not(siworld_native_node))]
         let results = crate::transaction_proof_results(batch, &verify);
         for result in results {
             result?;
@@ -419,6 +498,8 @@ impl BlockVerifier for NativeVerifier {
         })
     }
     fn issuance(&self, record: &crate::issuance::IssuanceRecord) -> Result<(), String> {
+        #[cfg(siworld_native_node)]
+        let _permit = crate::verification_executor::acquire();
         self.verify_issuance(record)
     }
     fn transaction(
@@ -429,6 +510,8 @@ impl BlockVerifier for NativeVerifier {
         root: &Digest,
         proof: &[u8],
     ) -> Result<(), String> {
+        #[cfg(siworld_native_node)]
+        let _permit = crate::verification_executor::acquire();
         self.verify_transaction(public, context, fee, root, proof)
     }
     fn settlement(
@@ -440,6 +523,8 @@ impl BlockVerifier for NativeVerifier {
         rewards: &[Digest],
         proof: &[u8],
     ) -> Result<(), String> {
+        #[cfg(siworld_native_node)]
+        let _permit = crate::verification_executor::acquire();
         self.verify_settlement(fees, plan, network, list_hash, rewards, proof)
     }
 }
@@ -633,26 +718,37 @@ impl State {
         pow::median_time_past(&timestamps).expect("genesis timestamp retained")
     }
     pub fn next_target(&self) -> Hash {
-        pow::asert_target(
+        pow::asert_target_with_half_life(
             &self.config.genesis_target,
             self.config.genesis_timestamp,
             self.config.target_interval,
             self.height,
             self.timestamp(),
+            self.config.asert_half_life(),
         )
     }
     pub fn tip_snapshot(&self) -> &CanonicalSnapshot {
         self.snapshots.back().expect("genesis snapshot retained")
     }
     pub fn snapshot(&self, selector: Snapshot) -> Result<&CanonicalSnapshot, String> {
+        self.snapshot_checked(selector)
+            .map_err(|error| match error {
+                SnapshotError::OutOfRange => "expired or future canonical snapshot".into(),
+                SnapshotError::NotCanonical => "unknown or removed canonical snapshot".into(),
+            })
+    }
+    pub(crate) fn snapshot_checked(
+        &self,
+        selector: Snapshot,
+    ) -> Result<&CanonicalSnapshot, SnapshotError> {
         if selector.height > self.height || self.height - selector.height >= SNAPSHOT_WINDOW as u64
         {
-            return Err("expired or future canonical snapshot".into());
+            return Err(SnapshotError::OutOfRange);
         }
         self.snapshots
             .iter()
             .find(|s| s.selector == selector)
-            .ok_or_else(|| "unknown or removed canonical snapshot".into())
+            .ok_or(SnapshotError::NotCanonical)
     }
     pub fn recent_roots(&self) -> Result<RecentRoots, String> {
         let h = Hasher::new();
@@ -671,6 +767,9 @@ impl State {
     /// before any accepted-state field changes. Durable callers commit the block
     /// and resulting fingerprint together before exposing this state.
     pub fn apply(&mut self, block: &Block, verifier: &impl BlockVerifier) -> Result<(), String> {
+        if self.config.pow_algorithm() != pow::Algorithm::SequentialBlake3 {
+            return Err("RandomX requires the engineering-v2 execution engine".into());
+        }
         block.validate_shape()?;
         if block.network != self.config.network {
             return Err("block network mismatch".into());
@@ -788,15 +887,25 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SnapshotError {
+    OutOfRange,
+    NotCanonical,
+}
+
+/// Immutable fee encoding bound by native and engineering genesis identifiers.
+pub const ORDINARY_FEE_RULES: &[u8] =
+    b"ordinary-fee:v2;standard:floor(v1-base/10);priority:4x-standard;recipient:miner-note-zero";
+
 pub fn base_fee(height: u64) -> u64 {
     // The genesis snapshot has no subsidy but selects the first paid-block tier.
-    economics::fee_base(height.max(1)).expect("positive bounded subsidy schedule")
+    economics::fee_base(height.max(1)).expect("positive bounded subsidy schedule") / 10
 }
 /// Top-level miner base and independently rounded wallet credits.
 pub fn subsidy_split(height: u64, funds: &FundAllocation) -> (u64, Vec<u64>) {
     let reward = economics::subsidy(height.max(1)).expect("positive subsidy height");
     let credits = funds.credits(reward);
-    let pool = (u128::from(reward) * 3 / 100) as u64;
+    let pool = (u128::from(reward) * u128::from(economics::HOLDER_POOL_PERCENT) / 100) as u64;
     (reward - credits.iter().sum::<u64>() - pool, credits)
 }
 pub(crate) fn plan_from_allocation(allocation: &RewardAllocation) -> RewardPlan {
@@ -837,7 +946,15 @@ pub fn satisfies_work(id: &Hash, bits: u8) -> bool {
 /// Public, deterministic zero-fee rows of the fixed-576 relation. These are
 /// internal settlement rows, never additional transactions or chain flags.
 pub fn tail_slots(network: Hash, height: u64, count: usize) -> Result<Vec<SettlementSlot>, String> {
-    if !(MIN_SLOTS..=MAX_SLOTS).contains(&count) || !count.is_multiple_of(GROUP) {
+    tail_slots_for(network, height, count, SlotRule::Legacy)
+}
+pub(crate) fn tail_slots_for(
+    network: Hash,
+    height: u64,
+    count: usize,
+    rule: SlotRule,
+) -> Result<Vec<SettlementSlot>, String> {
+    if !rule.permits(count) {
         return Err("invalid settlement position count".into());
     }
     let h = Hasher::new();
@@ -863,12 +980,51 @@ pub fn tail_slots(network: Hash, height: u64, count: usize) -> Result<Vec<Settle
     Ok(slots)
 }
 
-#[cfg(test)]
+#[cfg(all(test, siworld_native_node))]
+#[path = "state/tests.rs"]
 mod tests;
 
 #[cfg(test)]
 mod proof_profile_tests {
     use super::*;
+
+    #[test]
+    fn reduced_ordinary_fees_preserve_tiers_across_subsidy_boundaries() {
+        let tail = economics::tail_entry_height();
+        for (height, standard) in [
+            (0, 339_452),
+            (1, 339_452),
+            (economics::EPOCH_BLOCKS, 339_452),
+            (tail, 10_000),
+            (tail + 1, 10_000),
+            (u64::MAX, 10_000),
+        ] {
+            assert_eq!(base_fee(height), standard);
+            assert_eq!(crate::eng2_economics::fee_base(height).unwrap(), standard);
+            assert_eq!(
+                crate::eng2_economics::fee_priority(height).unwrap(),
+                standard * 4
+            );
+        }
+        for height in [economics::EPOCH_BLOCKS + 1, tail - 1] {
+            assert_eq!(
+                base_fee(height),
+                economics::subsidy(height).unwrap() / 10_000
+            );
+        }
+        assert_eq!(economics::INITIAL_REWARD, 3_394_524_515);
+    }
+
+    #[test]
+    fn reduced_fee_genesis_cannot_reuse_the_full_fee_identity() {
+        let config = Config::development([93; 32], 0).unwrap();
+        let mut old = blake3::Hasher::new_derive_key("siworld native engineering genesis v2");
+        old.update(&config.encode_rules());
+        old.update(b"asert:14400;mtp:11;sequential-blake3");
+        old.update(native::codec::SUITE_ID);
+        old.update(&crate::proofs::protocol_profile_fingerprint());
+        assert_ne!(config.genesis_id(), *old.finalize().as_bytes());
+    }
 
     #[test]
     fn genesis_authenticates_the_selected_proof_profile() {

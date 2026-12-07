@@ -38,14 +38,20 @@ pub mod local {
 }
 pub mod commitment;
 pub mod compact;
-#[path = "chain_history.rs"]
 pub mod eng2_history;
-#[path = "chain_light.rs"]
 pub mod eng2_light;
 pub mod history;
 pub mod light;
 pub mod ranges;
-#[path = "../../native-node/src/chain_runtime/header.rs"]
+#[path = "../../native-node/src/eng2/header.rs"]
 mod wallet_eng2_header;
 
 pub mod paths;
+
+/// Complete immutable engineering receipt scans with explicit trust boundaries.
+pub mod receipt_scan;
+
+#[path = "../../native-node/src/eng2/certificate_wire.rs"]
+pub mod eng2_certificate;
+#[path = "../../native-node/src/eng2_governance.rs"]
+pub mod eng2_governance;

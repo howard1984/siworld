@@ -19,10 +19,12 @@ pub const BLOCKS_PER_YEAR: u64 = 365 * BLOCKS_PER_DAY;
 pub const FUND_VESTING_DAYS: u64 = 1_461;
 pub const HOLDER_UNLOCK_OFFSETS: [u64; 4] = [52_560, 105_120, 157_680, 210_240];
 pub const POOL_PAYOUT_DIVISOR: u128 = 4_032;
+pub const HOLDER_POOL_PERCENT: u64 = 3;
 pub const MAX_FUND_WALLETS: usize = 32;
 pub const FUND_BASIS_POINTS: u16 = 10_000;
 /// Version 3 claims the pre-block Holder balance before adding block credits.
 pub const ECONOMICS_RULE_VERSION: u16 = 3;
+const REVISED_SUBSIDY_RULE_VERSION: u16 = 4;
 const DECAY_Q32: u64 = crate::params::DECAY_Q32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +127,39 @@ impl EconomicsParams {
     }
 }
 
-/// Exact wallet shares within the ten-percent subsidy fund allocation.
+/// Additional immutable rule commitment for the public 85/12/3 genesis.
+pub const FIXED_ISSUANCE_RULES: &[u8] = b";issuance-fee:fixed-genesis-amount-and-destination-v1";
+
+/// Genesis-bound split of the block subsidy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubsidySplit {
+    #[default]
+    Fund10Percent,
+    Fund12Percent,
+}
+impl SubsidySplit {
+    pub const fn from_rule_version(version: u32) -> Option<Self> {
+        match version {
+            version if version == ECONOMICS_RULE_VERSION as u32 => Some(Self::Fund10Percent),
+            version if version == REVISED_SUBSIDY_RULE_VERSION as u32 => Some(Self::Fund12Percent),
+            _ => None,
+        }
+    }
+    pub const fn rule_version(self) -> u16 {
+        match self {
+            Self::Fund10Percent => ECONOMICS_RULE_VERSION,
+            Self::Fund12Percent => REVISED_SUBSIDY_RULE_VERSION,
+        }
+    }
+    pub const fn fund_percent(self) -> u64 {
+        match self {
+            Self::Fund10Percent => 10,
+            Self::Fund12Percent => 12,
+        }
+    }
+}
+
+/// Exact wallet shares within the development fund subsidy allocation.
 /// There is no default count, ratio, key or address. Every wallet has an
 /// independent entitlement and expenditure budget. Key authentication belongs
 /// to the network configuration, outside this arithmetic interface.
@@ -133,6 +167,7 @@ impl EconomicsParams {
 pub struct FundAllocation {
     basis_points: Vec<u16>,
     team_index: usize,
+    subsidy_split: SubsidySplit,
 }
 impl FundAllocation {
     pub fn new_bps(basis_points: Vec<u16>, team_index: usize) -> Result<Self> {
@@ -153,7 +188,15 @@ impl FundAllocation {
         Ok(Self {
             basis_points,
             team_index,
+            subsidy_split: SubsidySplit::default(),
         })
+    }
+    pub fn with_subsidy_split(mut self, split: SubsidySplit) -> Self {
+        self.subsidy_split = split;
+        self
+    }
+    pub fn subsidy_split(&self) -> SubsidySplit {
+        self.subsidy_split
     }
     pub fn basis_points(&self) -> &[u16] {
         &self.basis_points
@@ -168,7 +211,7 @@ impl FundAllocation {
             .checked_mul(std::mem::size_of::<u16>())
     }
     pub fn credits(&self, subsidy: u64) -> Vec<u64> {
-        let total_fund = subsidy / 10;
+        let total_fund = percent(subsidy, self.subsidy_split.fund_percent());
         let mut credits: Vec<_> = self
             .basis_points
             .iter()
@@ -323,8 +366,8 @@ fn percent(amount: u64, numerator: u64) -> u64 {
 }
 
 /// Allocate one subsidy by claiming the pre-block pool before crediting it.
-/// The fund receives floor(subsidy / 10), with wallet split residuals assigned
-/// to its configured team wallet. Other splits round down to the miner note.
+/// The genesis fund share and Holder pool share each round down, leaving the
+/// remainder to the miner. Fund member rounding leaves its remainder to the team.
 pub fn allocate_reward(
     params: &EconomicsParams,
     funds: &FundAllocation,
@@ -339,7 +382,7 @@ pub fn allocate_reward(
     }
     let fund_credit = funds.credits(subsidy);
     let total_fund: u64 = fund_credit.iter().sum();
-    let protocol_pool_credit = percent(subsidy, 3);
+    let protocol_pool_credit = percent(subsidy, HOLDER_POOL_PERCENT);
     let miner_base = subsidy - total_fund - protocol_pool_credit;
     let mut pool_after = pool_before;
     let mut mode_pool_credit = 0;
@@ -565,7 +608,11 @@ impl EconomicsLedger {
     /// Stream every field, including future release schedules, into a caller's
     /// authenticated state encoding without allocating a second schedule copy.
     pub fn visit_encoding(&self, emit: &mut impl FnMut(&[u8])) {
-        emit(&ECONOMICS_RULE_VERSION.to_le_bytes());
+        let split = self
+            .fund_allocation
+            .as_ref()
+            .map_or_else(SubsidySplit::default, FundAllocation::subsidy_split);
+        emit(&split.rule_version().to_le_bytes());
         emit(&self.params.canonical_bytes());
         emit(&self.height.to_le_bytes());
         emit(&self.current_subsidy.to_le_bytes());

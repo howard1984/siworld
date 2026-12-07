@@ -69,7 +69,6 @@ See [Contributing](CONTRIBUTING.md#validation) for test and lint commands.
 | [`crates/native-proof/`](crates/native-proof/) | Native proof building blocks and recursive proof benchmarks |
 | [`scripts/ci/`](scripts/ci/) | Offline validation and check selection |
 | [`scripts/bench/`](scripts/bench/) | Benchmark and proof reproduction tools |
-| [`tools/explorer/`](tools/explorer/) | Read-only chain explorer |
 
 ## Public network
 

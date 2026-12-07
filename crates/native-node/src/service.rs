@@ -38,11 +38,6 @@ pub mod network;
 #[cfg(feature = "native-p2p")]
 pub use checkpoint_control::{request_checkpoint_qualification, request_checkpoint_signing};
 
-#[cfg(all(feature = "native-p2p", feature = "checkpoint-stale-acceptance", unix))]
-mod stale_acceptance;
-#[cfg(all(feature = "native-p2p", feature = "checkpoint-stale-acceptance", unix))]
-pub use stale_acceptance::request as request_checkpoint_stale_probe;
-
 pub const LEASE_FILE: &str = "service.lock";
 pub const STATUS_FILE: &str = "service-status.json";
 pub const OBSERVATION_TARGET_MS: u64 = 86_400_000;
@@ -452,9 +447,16 @@ fn remove_owned_temporary(path: &Path, identity: &fs::Metadata) {
 /// Replace only a private regular destination, using a unique owned temporary.
 /// Failure removes that temporary only and preserves pre-existing evidence.
 pub fn atomic_json(destination: &Path, value: &Value) -> Result<(), String> {
+    atomic_bytes(destination, &json_bytes(value)?)
+}
+
+pub(crate) fn atomic_bytes(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    publish_service_bytes(destination, bytes, true)
+}
+
+fn publish_service_bytes(destination: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
     // Charge the entire temporary file while the old export still exists.
-    let _budget =
-        crate::storage_budget::auxiliary_write(destination, json_bytes(value)?.len() as u64, true)?;
+    let _budget = crate::storage_budget::auxiliary_write(destination, bytes.len() as u64, true)?;
     #[cfg(windows)]
     {
         let parent = destination.parent().ok_or("export parent required")?;
@@ -462,7 +464,12 @@ pub fn atomic_json(destination: &Path, value: &Value) -> Result<(), String> {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or("export filename required")?;
-        return siworld_miner_platform::Directory::open(parent)?.replace(name, &json_bytes(value)?);
+        let directory = siworld_miner_platform::Directory::open(parent)?;
+        return if replace {
+            directory.replace(name, bytes)
+        } else {
+            directory.publish(name, bytes, || Ok(()))
+        };
     }
     #[cfg(not(windows))]
     {
@@ -478,7 +485,6 @@ pub fn atomic_json(destination: &Path, value: &Value) -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return Err("service export metadata unavailable".into()),
         };
-        let bytes = json_bytes(value)?;
         let mut entropy = [0; 16];
         getrandom::fill(&mut entropy).map_err(|_| "OS entropy unavailable for atomic export")?;
         let temporary = parent.join(format!(".native-status-{}.tmp", local::hex(&entropy)));
@@ -487,7 +493,7 @@ pub fn atomic_json(destination: &Path, value: &Value) -> Result<(), String> {
             .metadata()
             .map_err(|_| "atomic export temporary metadata failed")?;
         let result = (|| {
-            file.write_all(&bytes)
+            file.write_all(bytes)
                 .and_then(|_| file.sync_all())
                 .map_err(|_| "atomic service export durability failed")?;
             match (previous.as_ref(), fs::symlink_metadata(destination)) {
@@ -506,8 +512,15 @@ pub fn atomic_json(destination: &Path, value: &Value) -> Result<(), String> {
             {
                 return Err("atomic export temporary changed".into());
             }
-            fs::rename(&temporary, destination)
-                .map_err(|_| "atomic service export replacement failed")?;
+            if replace {
+                fs::rename(&temporary, destination)
+                    .map_err(|_| "atomic service export replacement failed")?;
+            } else {
+                // Install the complete, synced file without replacing a competing writer's entry.
+                fs::hard_link(&temporary, destination)
+                    .map_err(|_| "immutable service export installation failed")?;
+                fs::remove_file(&temporary).map_err(|_| "immutable temporary cleanup failed")?;
+            }
             sync_directory(parent)
         })();
         if result.is_err() {
@@ -536,13 +549,13 @@ pub fn write_stop_request(directory: &Path, run_id: &str) -> Result<(), String> 
     check_directory(directory)?;
     let value = json!({"schema_version":1,"run_id":run_id,"operation":"stop"});
     let path = stop_path(directory, run_id)?;
-    if path.exists() {
-        if read_json(&path)? == value {
-            return Ok(());
-        }
-        return Err("existing stop request is inconsistent".into());
+    if stop_requested(directory, run_id)? {
+        return sync_directory(directory);
     }
-    write_once(&path, &value)
+    match publish_service_bytes(&path, &json_bytes(&value)?, false) {
+        Err(_) if stop_requested(directory, run_id)? => sync_directory(directory),
+        result => result,
+    }
 }
 pub fn stop_requested(directory: &Path, run_id: &str) -> Result<bool, String> {
     let path = stop_path(directory, run_id)?;
@@ -1242,8 +1255,9 @@ fn active_run(status: &Value) -> Result<&str, String> {
         .get("run_id")
         .and_then(Value::as_str)
         .ok_or("service status has no run identity")?;
-    if !matches!(
-        status.get("phase").and_then(Value::as_str),
+    let phase = status.get("phase").and_then(Value::as_str);
+    let active = matches!(
+        phase,
         Some(
             "starting"
                 | "replaying"
@@ -1254,7 +1268,11 @@ fn active_run(status: &Value) -> Result<&str, String> {
                 | "networking"
                 | "stopping"
         )
-    ) {
+    );
+    // Only the explicitly enabled production fixture exports this pause.
+    #[cfg(feature = "eng2-rehearsal")]
+    let active = active || phase == Some("rehearsal_paused");
+    if !active {
         return Err("no active service run is exported".into());
     }
     Ok(run)

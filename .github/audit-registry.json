@@ -64,10 +64,9 @@
         "crates/native-proof/src/encryption.rs",
         "crates/bench-multi-asset/src/encryption.rs",
         "crates/bench-multi-asset/src/issuance.rs",
-        "crates/fund-keytool",
         "crates/native-node/src/wallet_vault.rs",
         "crates/native-node/src/wallet_vault",
-        "crates/native-node/src/wallet_cli.rs",
+        "crates/native-wallet-core",
         "docs/specs/02-transactions.md",
         "docs/specs/09-addresses-and-wallets.md",
         "docs/security/security-model.md"

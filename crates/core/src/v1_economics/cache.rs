@@ -32,7 +32,10 @@ impl EconomicsLedger {
         }
         params.validate()?;
         let mut r = Reader(bytes);
-        if r.u16()? != ECONOMICS_RULE_VERSION || r.take::<56>()? != params.canonical_bytes() {
+        let split = allocation
+            .as_ref()
+            .map_or_else(SubsidySplit::default, FundAllocation::subsidy_split);
+        if r.u16()? != split.rule_version() || r.take::<56>()? != params.canonical_bytes() {
             return Err(EconomicsError::InvalidParameters);
         }
         let height = r.u64()?;
@@ -143,7 +146,15 @@ mod tests {
     use super::*;
     #[test]
     fn authenticated_cache_preserves_future_holder_rewards_and_fund_balances() {
-        let allocation = FundAllocation::new_bps(vec![7000, 3000], 1).unwrap();
+        let legacy = FundAllocation::new_bps(vec![7000, 3000], 1).unwrap();
+        let revised = legacy
+            .clone()
+            .with_subsidy_split(SubsidySplit::Fund12Percent);
+        assert_cache_round_trip(legacy.clone(), revised.clone());
+        assert_cache_round_trip(revised, legacy);
+    }
+
+    fn assert_cache_round_trip(allocation: FundAllocation, wrong_allocation: FundAllocation) {
         let mut original = EconomicsLedger::new(EconomicsParams::production())
             .unwrap()
             .with_fund_allocation(allocation.clone())
@@ -162,6 +173,12 @@ mod tests {
         }
         let mut encoded = Vec::new();
         original.visit_encoding(&mut |part| encoded.extend_from_slice(part));
+        assert!(EconomicsLedger::from_authenticated_encoding(
+            &encoded,
+            original.params().clone(),
+            Some(wrong_allocation),
+        )
+        .is_err());
         let mut restored = EconomicsLedger::from_authenticated_encoding(
             &encoded,
             original.params().clone(),
