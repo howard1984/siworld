@@ -170,9 +170,13 @@ mod tests {
 
     #[test]
     fn endpoint_records_bind_address_timestamp_identity_and_network() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
         let identity = NativeIdentity::from_seeds(BINDING, &[1; 32], &[2; 32]);
-        for address in ["11.24.4.8:8243", "[2600::17]:8243"] {
-            let address = address.parse().unwrap();
+        for address in [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 8243)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 8243)),
+        ] {
             let record = SignedEndpoint::issue(&identity, address, NOW).unwrap();
             let bytes = record.encode().unwrap();
             let decoded = SignedEndpoint::decode(&bytes, &BINDING, NOW).unwrap();

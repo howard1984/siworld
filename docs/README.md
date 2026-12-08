@@ -30,7 +30,7 @@ network and genesis identifiers.
 | --- | --- |
 | [Run a node](guides/run-a-node.md) | Verify a release, initialize a node, and synchronize the selected chain |
 | [Mine on Linux](guides/mine-on-linux.md) | Install, configure, and operate the RandomX miner |
-| [Mine on Windows](guides/mine-on-windows.md) | Check Linux miner requirements for WSL 2 |
+| [Mine on Windows](guides/mine-on-windows.md) | Windows mining status and Linux miner requirements for WSL 2 |
 | [Exchange integration](guides/exchange-integration.md) | Verify deposits, submit withdrawals, and reconcile state |
 | [Wallet](guides/wallet.md) | Create or restore a wallet and verify payment status |
 

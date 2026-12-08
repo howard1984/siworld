@@ -64,10 +64,9 @@ use crate::wire::{decode_tx, encode_tx};
 use crate::worker_transport::{WorkerConfig, WorkerListener};
 
 pub struct Config {
-    /// Addresses to accept peers on, e.g. `/ip4/0.0.0.0/tcp/30333`.
+    /// Local transport addresses on which to accept peers.
     pub listen: Vec<Multiaddr>,
-    /// Peers to dial and redial while disconnected, e.g.
-    /// `/ip4/203.0.113.7/tcp/30333`.
+    /// Configured peers to dial and redial while disconnected.
     pub peers: Vec<Multiaddr>,
     /// Authenticated JSON-lines RPC, restricted to loopback.
     pub rpc: Option<RpcConfig>,

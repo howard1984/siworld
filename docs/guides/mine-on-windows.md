@@ -1,5 +1,7 @@
 # Mine on Windows
 
+Windows mining is coming soon. The guide below covers the Linux miner in WSL 2.
+
 ## Overview
 
 Windows users can run the Linux miner in a supported WSL 2 distribution.
