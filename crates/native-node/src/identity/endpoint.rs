@@ -157,6 +157,15 @@ pub(crate) fn public_endpoint(address: SocketAddr) -> bool {
     }
 }
 
+// A routable-shaped positive case for in-memory tests only.
+#[cfg(test)]
+pub(crate) fn fixture_public_ipv4() -> std::net::Ipv4Addr {
+    let mut octets = [0; 4];
+    getrandom::fill(&mut octets).unwrap();
+    octets[0] = 11 + octets[0] % 10;
+    std::net::Ipv4Addr::from(octets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,21 +221,38 @@ mod tests {
 
     #[test]
     fn public_dial_filter_excludes_internal_and_special_purpose_networks() {
-        for address in [
-            "127.0.0.1:80",
-            "10.1.0.1:80",
-            "100.64.0.1:80",
-            "169.254.169.254:80",
-            "192.0.2.1:80",
-            "198.18.0.1:80",
-            "[::1]:80",
-            "[::ffff:10.1.0.1]:80",
-            "[fe80::1]:80",
-            "[2001:db8::1]:80",
-        ] {
-            assert!(!public_endpoint(address.parse().unwrap()));
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let rejected = [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 80)),
+            "10.0.0.1:80".parse().unwrap(),
+            "100.64.0.1:80".parse().unwrap(),
+            "100.127.255.254:80".parse().unwrap(),
+            "169.254.0.1:80".parse().unwrap(),
+            "172.16.0.1:80".parse().unwrap(),
+            "172.31.255.254:80".parse().unwrap(),
+            "192.168.0.1:80".parse().unwrap(),
+            "192.0.2.1:80".parse().unwrap(),
+            "198.18.0.1:80".parse().unwrap(),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 80)),
+            "[::ffff:10.0.0.1]:80".parse().unwrap(),
+            "[fe80::1]:80".parse().unwrap(),
+            "[2001:db8::1]:80".parse().unwrap(),
+        ];
+        for address in rejected {
+            assert!(!public_endpoint(address));
         }
-        assert!(public_endpoint("11.24.4.8:8243".parse().unwrap()));
-        assert!(public_endpoint("[2600::17]:8243".parse().unwrap()));
+
+        let mut octets = [0; 16];
+        getrandom::fill(&mut octets).unwrap();
+        octets[0] = 0x26;
+        assert!(public_endpoint(SocketAddr::from((
+            fixture_public_ipv4(),
+            8243
+        ))));
+        assert!(public_endpoint(SocketAddr::from((
+            Ipv6Addr::from(octets),
+            8243
+        ))));
     }
 }

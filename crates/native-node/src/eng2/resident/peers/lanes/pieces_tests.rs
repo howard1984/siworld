@@ -1,4 +1,6 @@
 use super::*;
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::{os::unix::net::UnixStream, path::PathBuf, thread};
 struct Fixture {
     shared: Arc<Shared>,
@@ -134,7 +136,7 @@ fn fixture_with_profile(
         peers: peers
             .into_iter()
             .map(|expected| config::Destination {
-                endpoint: "127.0.0.1:1".parse().unwrap(),
+                endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
                 dial: false,
                 mesh_seed: false,
                 checkpoint_reference: false,

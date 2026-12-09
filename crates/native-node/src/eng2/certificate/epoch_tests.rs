@@ -11,7 +11,6 @@ use crate::eng2_governance::{
 };
 use libcrux_ml_dsa::ml_dsa_65::{self, MLDSA65KeyPair};
 use siworld_core::pow::Work;
-use std::net::IpAddr;
 
 const LIMIT: usize = 131_072;
 struct Fixture {
@@ -154,7 +153,7 @@ fn fixture(skew_authorization_height: bool) -> Fixture {
     let sources: Vec<_> = (1..=3)
         .map(|id| SourceObservation {
             authenticated_identity: [id; 32],
-            transport_address: IpAddr::from([10, id, 0, 1]),
+            transport_address: crate::eng2::selection::fixture_source_address(id),
             chain: &chain,
         })
         .collect();

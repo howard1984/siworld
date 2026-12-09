@@ -255,7 +255,7 @@ mod tests {
     fn mesh_pcp_reply_matches_mapping_nonce_protocol_and_local_port() {
         let router = Router {
             socket: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
-            client: Ipv4Addr::new(192, 168, 1, 2),
+            client: Ipv4Addr::new(192, 0, 2, 1),
             port: 8243,
             nonce: [11; 12],
         };
@@ -266,7 +266,8 @@ mod tests {
         response[36] = 6;
         response[40..42].copy_from_slice(&router.port.to_be_bytes());
         response[42..44].copy_from_slice(&8244u16.to_be_bytes());
-        response[44..60].copy_from_slice(&Ipv4Addr::new(1, 1, 1, 1).to_ipv6_mapped().octets());
+        let external = crate::identity::endpoint::fixture_public_ipv4();
+        response[44..60].copy_from_slice(&external.to_ipv6_mapped().octets());
         let accepted = router.pcp_response(&response, 600).unwrap();
         assert_eq!(accepted.endpoint.port(), 8244);
         assert!(router.pcp_response(&response, 0).is_none());

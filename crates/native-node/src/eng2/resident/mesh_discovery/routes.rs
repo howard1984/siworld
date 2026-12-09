@@ -1,5 +1,7 @@
 //! Destination admission for public discovery and isolated loopback rehearsals.
 
+#[cfg(test)]
+use crate::eng2::mesh_policy::policy_fixture_alias;
 use crate::identity::endpoint::public_endpoint;
 use std::net::{IpAddr, SocketAddr};
 #[cfg(any(test, feature = "eng2-rehearsal"))]
@@ -90,7 +92,9 @@ impl Routes {
             return routes
                 .iter()
                 .find_map(|(published, dial)| {
-                    (*dial == endpoint && public_endpoint(*published)).then_some(*published)
+                    (*dial == endpoint
+                        && (public_endpoint(*published) || policy_fixture_alias(*published)))
+                    .then_some(*published)
                 })
                 .unwrap_or(endpoint);
         }
@@ -113,5 +117,6 @@ fn simulation_address(address: SocketAddr) -> bool {
         && (matches!(address.ip(), IpAddr::V4(ip) if ip.octets()[0] == 10)
             // In-test aliases exercise actual signed public-endpoint checks.
             // Every such alias still maps to an explicit loopback port.
+            || (cfg!(test) && matches!(address.ip(), IpAddr::V4(ip) if ip.is_documentation()))
             || (cfg!(test) && public_endpoint(address)))
 }

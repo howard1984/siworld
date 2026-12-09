@@ -391,7 +391,7 @@ fn early_exporter_is_unavailable_and_cancelled_attempt_reads_nothing() {
         let config = Config::new(identity(), context, budget.clone()).unwrap();
         let connection = rustls::ClientConnection::new(
             config.client.clone(),
-            rustls::pki_types::ServerName::try_from("unused.invalid").unwrap(),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
         )
         .unwrap();
         assert!(

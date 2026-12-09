@@ -12,6 +12,7 @@ use siworld_node::keystore::WalletFileLock;
 use siworld_node::node::Node;
 use siworld_node::secrets::write_secret_bytes;
 use siworld_node::{hex, PayoutRefused};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -305,7 +306,7 @@ fn rpc_fund_capability_needs_password_and_grant_and_expires_without_activity() {
         FundKeystore::seal(&seed(), PASSWORD).unwrap(),
         PASSWORD,
     );
-    let socket = TcpListener::bind("127.0.0.1:0")
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()
         .unwrap();
@@ -313,7 +314,9 @@ fn rpc_fund_capability_needs_password_and_grant_and_expires_without_activity() {
     let token = |b: u8| RpcToken::from_hex(&format!("{b:02x}").repeat(32)).unwrap();
     let config = Config {
         worker: None,
-        listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+        listen: vec![format!("/ip4/{}/tcp/0", Ipv4Addr::LOCALHOST)
+            .parse()
+            .unwrap()],
         peers: vec![],
         mine: false,
         rpc: Some(RpcConfig {

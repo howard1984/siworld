@@ -3,6 +3,7 @@ use crate::eng2::{
     body::Policy,
     genesis::{FeeMode, Genesis},
 };
+use std::net::Ipv4Addr;
 use std::{
     collections::BTreeMap,
     io::Cursor,
@@ -81,7 +82,7 @@ fn rounds(a: Arc<Mutex<Model>>, b: Arc<Mutex<Model>>, count: usize) {
     // Synthetic payloads test framing/admission ownership only; actual native
     // acceptance is enforced by Driver, not this mock exchange model.
     let genesis = genesis();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let a_socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (b_socket, _) = listener.accept().unwrap();
     drop(listener);
@@ -191,7 +192,7 @@ fn duplicate_oversized_and_wrong_phase_inventories_reject_before_admission_and_r
 #[ignore = "bounded wall-clock owner contention on a local socket"]
 fn mesh_transaction_inventory_waits_for_a_canonical_owner() {
     let g = genesis();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let first = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let second = listener.accept().unwrap().0;
     let make_peer = |socket: TcpStream| {

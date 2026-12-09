@@ -48,6 +48,13 @@ A receiving peer MUST follow the authenticated submission boundary and
 separate that opening from the public transaction record. A transport receipt
 or admission acknowledgment MUST NOT be presented as inclusion or finality.
 
+### Bootstrap peers
+
+The bootstrap peer list is supplied with the official client. A node reads
+bootstrap peers from the external peer manifest supplied at startup. See the
+[peer configuration reader](../../crates/native-node/src/eng2/resident/config.rs)
+and the [node operator guide](../guides/run-a-node.md).
+
 ### Roles and isolation
 
 The selected package and peer manifest define the allowed connection roles

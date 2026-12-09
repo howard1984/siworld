@@ -256,14 +256,15 @@ impl NetworkBehaviour for Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
-    fn address(ip: &str) -> Multiaddr {
+    fn address(ip: impl std::fmt::Display) -> Multiaddr {
         format!("/ip4/{ip}/tcp/4000").parse().unwrap()
     }
 
     fn listener(ip: &str) -> ConnectedPoint {
         ConnectedPoint::Listener {
-            local_addr: address("0.0.0.0"),
+            local_addr: address(Ipv4Addr::UNSPECIFIED),
             send_back_addr: address(ip),
         }
     }
@@ -272,8 +273,13 @@ mod tests {
     fn connect(gate: &mut Gate, id: usize, peer: PeerId, ip: &str) -> Result<(), ConnectionDenied> {
         let id = ConnectionId::new_unchecked(id);
         let remote = address(ip);
-        gate.handle_pending_inbound_connection(id, &address("0.0.0.0"), &remote)?;
-        gate.handle_established_inbound_connection(id, peer, &address("0.0.0.0"), &remote)?;
+        gate.handle_pending_inbound_connection(id, &address(Ipv4Addr::UNSPECIFIED), &remote)?;
+        gate.handle_established_inbound_connection(
+            id,
+            peer,
+            &address(Ipv4Addr::UNSPECIFIED),
+            &remote,
+        )?;
         gate.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
             peer_id: peer,
             connection_id: id,
@@ -315,7 +321,13 @@ mod tests {
         assert!(connect(&mut gate, 10, PeerId::random(), "198.51.100.1").is_err());
         // Loopback has no per-address limit.
         for i in 0..MAX_INBOUND_PER_IP + 1 {
-            connect(&mut gate, 20 + i, PeerId::random(), "127.0.0.1").unwrap();
+            connect(
+                &mut gate,
+                20 + i,
+                PeerId::random(),
+                &Ipv4Addr::LOCALHOST.to_string(),
+            )
+            .unwrap();
         }
         let peer = PeerId::random();
         for i in 0..MAX_PER_PEER {
@@ -349,9 +361,11 @@ mod tests {
         let mut gate = Gate::default();
         let now = Instant::now();
         let peer = PeerId::random();
-        connect(&mut gate, 1, peer, "127.0.0.1").unwrap();
+        connect(&mut gate, 1, peer, &Ipv4Addr::LOCALHOST.to_string()).unwrap();
         gate.ban(peer, now);
-        assert!(gate.admit_pending(&address("127.0.0.1"), now).is_ok());
+        assert!(gate
+            .admit_pending(&address(Ipv4Addr::LOCALHOST), now)
+            .is_ok());
         assert!(gate.admit(peer, None, true, now).is_err());
         assert!(gate.admit(PeerId::random(), None, true, now).is_ok());
     }

@@ -1,6 +1,7 @@
 //! Replace an authenticated mesh transport at a complete exchange boundary.
 
 use super::*;
+use std::net::Ipv4Addr;
 
 const FRAME: u8 = 0x68;
 const REQUEST: u64 = 0;
@@ -396,7 +397,7 @@ mod tests {
         };
         let server = connector(receiver);
         let client = connector(sender);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = listener.local_addr().unwrap();
         let shutdown = p2p::Cancellation::default();

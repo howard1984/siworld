@@ -3,6 +3,7 @@
 
 mod common;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Ipv4Addr;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,7 +45,7 @@ fn unauthenticated_requests_cannot_read_or_spend() {
         let reply = unauthenticated_call(
             &rpc,
             &json!({"method": method, "authorized": true,
-            "X-Forwarded-For": "127.0.0.1"}),
+            "X-Forwarded-For": Ipv4Addr::LOCALHOST.to_string()}),
         )
         .unwrap();
         assert_eq!(reply, json!({"error": "unauthorized"}), "{method}");
@@ -52,7 +53,7 @@ fn unauthenticated_requests_cannot_read_or_spend() {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()
         .unwrap()
@@ -105,11 +106,11 @@ fn start_configured(spend: bool, protected: bool) -> RunningNode {
         }],
     })
     .unwrap();
-    let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let rpc = rpc_listener.local_addr().unwrap().to_string();
     let config = Config {
         worker: None,
-        listen: vec![format!("/ip4/127.0.0.1/tcp/{}", free_port())
+        listen: vec![format!("/ip4/{}/tcp/{}", Ipv4Addr::LOCALHOST, free_port())
             .parse()
             .unwrap()],
         peers: vec![],
@@ -189,12 +190,15 @@ fn exchange(rpc: &str, bytes: &[u8]) -> Vec<String> {
 fn ce5_rpc_ignores_forwarded_headers() {
     let rpc = start();
     let forged = [
-        ("X-Forwarded-For", json!("127.0.0.1")),
-        ("x-real-ip", json!("127.0.0.1")),
-        ("Forwarded", json!("for=127.0.0.1;proto=https")),
-        ("Origin", json!("http://127.0.0.1")),
-        ("Host", json!("127.0.0.1")),
-        ("remote_addr", json!("127.0.0.1")),
+        ("X-Forwarded-For", json!(Ipv4Addr::LOCALHOST.to_string())),
+        ("x-real-ip", json!(Ipv4Addr::LOCALHOST.to_string())),
+        (
+            "Forwarded",
+            json!(format!("for={};proto=https", Ipv4Addr::LOCALHOST)),
+        ),
+        ("Origin", json!(format!("http://{}", Ipv4Addr::LOCALHOST))),
+        ("Host", json!(Ipv4Addr::LOCALHOST.to_string())),
+        ("remote_addr", json!(Ipv4Addr::LOCALHOST.to_string())),
         ("authorized", json!(true)),
     ];
     for method in ["info", "address", "balance", "nonexistent"] {
@@ -207,12 +211,13 @@ fn ce5_rpc_ignores_forwarded_headers() {
     }
 
     // A send smuggled in the body of an HTTP request, as a browser can post
-    // one to 127.0.0.1 from any web page.
+    // one to IPv4 loopback from any web page.
     let to = other_address();
     let body = format!("{}\n", json!({"method": "send", "to": to, "amount": "10"}));
+    let loopback = Ipv4Addr::LOCALHOST;
     let http = format!(
-        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\n\
-         X-Forwarded-For: 127.0.0.1\r\nContent-Type: text/plain\r\n\
+        "POST / HTTP/1.1\r\nHost: {loopback}\r\nOrigin: http://{loopback}\r\n\
+         X-Forwarded-For: {loopback}\r\nContent-Type: text/plain\r\n\
          Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
@@ -269,7 +274,7 @@ fn read_spend_and_fund_capabilities_cannot_cross_boundaries() {
     let rpc = start();
     let to = other_address();
     let send = json!({"method": "send", "to": to, "amount": "10", "permission": "Spend",
-        "authorized": true, "X-Forwarded-For": "127.0.0.1"});
+        "authorized": true, "X-Forwarded-For": Ipv4Addr::LOCALHOST.to_string()});
     for byte in [1, 3] {
         assert_eq!(
             call_authenticated(&rpc, &send, &token(byte)).unwrap(),

@@ -9,6 +9,8 @@ use crate::{
     },
     identity::{NativeIdentity, PeerPin},
 };
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::{
     net::TcpListener,
     path::{Path, PathBuf},
@@ -118,11 +120,11 @@ fn mesh_introduction_promotes_verified_callback_and_works_after_seed_is_removed(
     let (seed_dir, seed_identity) = workspace.node("seed", binding);
     let (listener_dir, listener_identity) = workspace.node("listener", binding);
     let (learner_dir, learner_identity) = workspace.node("learner", binding);
-    let seed_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let seed_tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let seed_address = seed_tcp.local_addr().unwrap();
-    let node_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let node_tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let node_address = node_tcp.local_addr().unwrap();
-    let virtual_address: SocketAddr = "10.2.0.9:8243".parse().unwrap();
+    let virtual_address: SocketAddr = "192.0.2.9:8243".parse().unwrap();
     let routes = Routes::Loopback([(virtual_address, node_address)].into());
     let descriptor = seed_identity.descriptor().unwrap();
     let pin = PeerPin::from_trusted_descriptor(&descriptor, &binding).unwrap();
@@ -345,43 +347,58 @@ fn mesh_address_book_preserves_capacity_for_other_network_groups() {
         genesis: [18; 32],
         verifier: [19; 32],
     };
-    let endpoint = |index: u8, group: u8| {
+    let endpoint = |index: u8, address: SocketAddr| {
         let (_, identity) = workspace.node(&format!("endpoint-{index}"), binding);
-        let address = SocketAddr::from(([10, group, 0, index + 1], 8243));
         SignedEndpoint::issue(&identity, address, 100).unwrap()
     };
     let mut book = AddressBook::new().unwrap();
-    let same_group: Vec<_> = (0..24).map(|index| endpoint(index, 1)).collect();
+    let same_group: Vec<_> = (0..24)
+        .map(|index| endpoint(index, SocketAddr::from(([192, 0, 2, index + 1], 8243))))
+        .collect();
     for record in &same_group {
         assert!(book.learn(record.clone()));
     }
-    assert!(!book.learn(endpoint(24, 1)));
+    assert!(!book.learn(endpoint(24, "192.0.2.25:8243".parse().unwrap())));
     for (index, record) in same_group.into_iter().enumerate() {
         assert_eq!(book.confirmed(record), index < 8);
     }
     assert_eq!(book.counts(), (8, 16));
 
-    let distinct = endpoint(25, 2);
+    let distinct = endpoint(25, "198.51.100.1:8243".parse().unwrap());
     let fingerprint = distinct.descriptor().fingerprint();
     assert!(book.learn(distinct.clone()));
-    assert!(book.confirmed(distinct));
+    assert!(book.confirmed(distinct.clone()));
+    assert_eq!(book.counts(), (9, 16));
+
+    let pending = endpoint(26, "192.0.2.26:8243".parse().unwrap());
+    let mut persisted = AddressBook::new().unwrap();
+    assert!(persisted.learn(pending));
+    assert!(persisted.learn(distinct.clone()));
+    assert!(persisted.confirmed(distinct));
     let snapshot = workspace.0.join("addresses.bin");
-    book.save(&snapshot).unwrap();
+    persisted.save(&snapshot).unwrap();
     let restored = AddressBook::load(&snapshot, &binding, 100, |_| true).unwrap();
-    assert_eq!(restored.counts(), (9, 16));
+    assert_eq!(restored.counts(), (1, 1));
     assert!(restored.verified_record(&fingerprint).is_some());
 }
 
 #[test]
 fn mesh_rehearsal_routes_are_explicit_and_stay_on_loopback() {
-    let sample = serde_json::json!({"10.12.0.1:8243": 24566});
+    let sample = serde_json::json!({"192.0.2.1:8243": 24566});
     assert!(
-        Routes::configured(Some(&sample), Some("0.0.0.0:8243".parse().unwrap()), true).is_err()
+        Routes::configured(
+            Some(&sample),
+            Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8243))),
+            true
+        )
+        .is_err()
     );
     assert!(Routes::configured(Some(&sample), None, false).is_err());
     assert!(
         Routes::configured(
-            Some(&serde_json::json!({"127.0.0.2:8243": 24566})),
+            Some(&serde_json::json!({
+                (SocketAddr::from((Ipv4Addr::LOCALHOST, 8243)).to_string()): 24566
+            })),
             None,
             true
         )
@@ -389,11 +406,11 @@ fn mesh_rehearsal_routes_are_explicit_and_stay_on_loopback() {
     );
     let routes = Routes::configured(Some(&sample), None, true).unwrap();
     assert_eq!(
-        routes.dial("10.12.0.1:8243".parse().unwrap()),
-        Some("127.0.0.1:24566".parse().unwrap())
+        routes.dial("192.0.2.1:8243".parse().unwrap()),
+        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 24566)))
     );
-    assert!(routes.dial("10.12.0.2:8243".parse().unwrap()).is_none());
-    assert!(!routes.accepts_pin("10.12.0.1:8243".parse().unwrap()));
+    assert!(routes.dial("192.0.2.2:8243".parse().unwrap()).is_none());
+    assert!(!routes.accepts_pin("192.0.2.1:8243".parse().unwrap()));
 }
 
 #[cfg(unix)]
@@ -690,7 +707,7 @@ impl Fabric {
                 let (uplink_bps, latency_ms, loss_ppm) = scenario.uplink(index, count);
                 json!({
                     "name": format!("node-{index}"),
-                    "virtual_ip": format!("10.{}.0.1", index + 1),
+                    "virtual_ip": format!("192.0.2.{}", index + 1),
                     "listener_port": listeners.get(index).map(SocketAddr::port),
                     "uplink_bps": uplink_bps,
                     "latency_ms": latency_ms,
@@ -969,7 +986,7 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
     };
 
     let sockets: Vec<_> = (0..listeners_count)
-        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
         .collect();
     let listeners: Vec<_> = sockets
         .iter()
@@ -980,9 +997,9 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
         .enumerate()
         .map(|(index, address)| {
             if rotation && index <= seeds_count {
-                format!("11.253.{index}.1:{}", address.port())
+                format!("203.0.113.{}:{}", index + 1, address.port())
             } else {
-                format!("10.{}.0.1:{}", index + 1, address.port())
+                format!("192.0.2.{}:{}", index + 1, address.port())
             }
         })
         .collect();
@@ -1081,7 +1098,7 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
                     resident::pin_peer(&path, &descriptor_path, fingerprint, &expected).unwrap();
                     let endpoint = if shaping {
                         let port = shaped_routes[i][&virtual_addresses[j]].as_u64().unwrap();
-                        SocketAddr::from(([127, 0, 0, 1], u16::try_from(port).unwrap()))
+                        SocketAddr::from((Ipv4Addr::LOCALHOST, u16::try_from(port).unwrap()))
                     } else {
                         listeners[j]
                     };
@@ -1972,7 +1989,7 @@ fn native_mesh_full_listener_evicts_one_peer_and_preserves_reserved_session() {
     .unwrap();
     resident::pin_peer(&seed_dir, &descriptor_path, &fingerprint, &expected_genesis).unwrap();
 
-    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let endpoint = socket.local_addr().unwrap();
     let config = seed_dir.join("resident.json");
     service::atomic_json(

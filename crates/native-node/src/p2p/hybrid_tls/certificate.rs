@@ -364,7 +364,7 @@ mod tests {
         assert!(verifier.offer_client_auth());
         assert!(verifier.client_auth_mandatory());
         assert!(ClientCertVerifier::root_hint_subjects(&verifier).is_empty());
-        let name = ServerName::try_from("unused.invalid").unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
         verifier
             .verify_server_cert(&cert, &[], &name, &[], now(NOW))
             .unwrap();
@@ -378,7 +378,7 @@ mod tests {
     #[test]
     fn wrong_pin_chains_ocsp_time_and_trailing_der_are_rejected() {
         let (cert, verifier) = fixture();
-        let name = ServerName::try_from("unused.invalid").unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
         assert!(
             Verifier::new([9; 32])
                 .verify_client_cert(&cert, &[], now(NOW))
@@ -478,9 +478,9 @@ mod tests {
         for case in 0..3 {
             let mut params = parameters(NOW).unwrap();
             match case {
-                0 => params.subject_alt_names.push(rcgen::SanType::DnsName(
-                    "unused.invalid".try_into().unwrap(),
-                )),
+                0 => params
+                    .subject_alt_names
+                    .push(rcgen::SanType::DnsName("localhost".try_into().unwrap())),
                 1 => {
                     params.not_after =
                         ASN1Time::from_timestamp((NOW + CERTIFICATE_LIFETIME_SECONDS + 1) as i64)

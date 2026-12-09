@@ -1,5 +1,6 @@
 //! Synthetic two-service measurements at the pinned classical proof parameters.
 //! No telemetry is added to the production service. Never attach real wallets.
+use std::net::Ipv4Addr;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -125,7 +126,7 @@ fn distribution(mut values: Vec<Duration>) -> Value {
 }
 
 fn socket() -> Result<SocketAddr, String> {
-    TcpListener::bind("127.0.0.1:0")
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .and_then(|listener| listener.local_addr())
         .map_err(|e| e.to_string())
 }
@@ -182,7 +183,7 @@ fn start(
     let rpc = socket()?;
     let (server, token) = credentials()?;
     let address = |socket: SocketAddr| {
-        format!("/ip4/127.0.0.1/tcp/{}", socket.port())
+        format!("/ip4/{}/tcp/{}", Ipv4Addr::LOCALHOST, socket.port())
             .parse()
             .unwrap()
     };

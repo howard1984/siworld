@@ -19,7 +19,6 @@ DOCUMENTS = {
     "README.md",
     "guides/exchange-integration.md",
     "guides/mine-on-linux.md",
-    "guides/mine-on-windows.md",
     "guides/run-a-node.md",
     "guides/wallet.md",
     "interfaces/exchange-api.md",

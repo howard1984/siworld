@@ -68,8 +68,7 @@ journalctl --user -u siworld-miner.service
 ```
 
 Starting before login requires an enabled lingering user manager and a running
-Linux system or WSL distribution. In WSL, check PID 1 with
-`ps -p 1 -o comm=`.
+Linux system.
 
 ## Verification
 
@@ -85,6 +84,6 @@ latest value is stale.
 | Symptom | Check |
 | --- | --- |
 | Architecture admission fails | Match the archive to the CPU architecture and check x86-64-v3 support. |
-| Automatic mode or startup differs from expectations | Inspect effective available memory, including the WSL limit if applicable. |
+| Automatic mode or startup differs from expectations | Inspect effective available memory. |
 | No search rates appear | Check synchronization and sample collection. |
 | The chain or genesis check fails | Use the matching release and a separate state directory for the selected chain. |

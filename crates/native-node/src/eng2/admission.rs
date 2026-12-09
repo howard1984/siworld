@@ -240,7 +240,6 @@ mod tests {
     use super::*;
     use crate::state::{CanonicalSnapshot, Config};
     use native::codec::encode_digest;
-    use std::net::IpAddr;
 
     fn chain(count: u64, tag: u8) -> VerifiedHeaders {
         let config = Config::development([71; 32], 0).unwrap();
@@ -277,7 +276,7 @@ mod tests {
         (1..=3)
             .map(|id| SourceObservation {
                 authenticated_identity: [id; 32],
-                transport_address: IpAddr::from([10, id, 0, 1]),
+                transport_address: crate::eng2::selection::fixture_source_address(id),
                 chain,
             })
             .collect()

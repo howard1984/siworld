@@ -1,6 +1,8 @@
 use super::*;
 use crate::identity::PeerPin;
 use std::io::Write;
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 
 #[test]
 fn native_status_publishes_r3_hashrate_windows() {
@@ -197,7 +199,7 @@ fn miner_configuration_is_outbound_only_with_explicit_existing_signer_selection(
     let genesis = genesis();
     let identity = NativeIdentity::initialize(&directory, genesis.peer_binding()).unwrap();
     let configuration = directory.join("peers.json");
-    let mut value = json!({"version":2,"engineering":true,"role":"miner","listen":"127.0.0.1:1","mining":true,"peers":[],"checkpoint_key":null});
+    let mut value = json!({"version":2,"engineering":true,"role":"miner","listen":SocketAddr::from((Ipv4Addr::LOCALHOST, 1)).to_string(),"mining":true,"peers":[],"checkpoint_key":null});
     write(&configuration, &serde_json::to_vec(&value).unwrap());
     assert!(config::Configuration::load(&directory, &configuration, &genesis, &identity).is_err());
     value["listen"] = Value::Null;
@@ -243,7 +245,7 @@ fn pinned_outbound_only_miner_can_be_selected_as_lane_identity_without_checkpoin
     let path = directory.join("peers.json");
     let mut value = json!({"version":2,"engineering":true,"role":"validator","listen":null,
     "mining":false,"checkpoint_key":null,"peers":[{
-        "endpoint":"127.0.0.1:9000","dial":false,"checkpoint_reference":false,
+        "endpoint":SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)).to_string(),"dial":false,"checkpoint_reference":false,
         "fingerprint":crate::local::hex(&descriptor.fingerprint()),
         "descriptor":crate::local::hex(&descriptor.encode())
     }]});
@@ -285,17 +287,29 @@ fn passive_fixed_miner_reference_shares_endpoint_without_becoming_an_outbound_de
         identities.push(NativeIdentity::initialize(&path, genesis.peer_binding()).unwrap());
         identity_directories.push(path);
     }
-    let entry = |index: usize, endpoint: &str, dial: bool| {
+    let entry = |index: usize, endpoint: String, dial: bool| {
         let descriptor = identities[index].descriptor().unwrap();
         json!({"endpoint":endpoint,"dial":dial,
             "fingerprint":crate::local::hex(&descriptor.fingerprint()),
             "descriptor":crate::local::hex(&descriptor.encode())})
     };
-    let old = entry(0, "127.0.0.1:9000", true);
-    let mut miner = entry(1, "127.0.0.1:9000", false);
+    let old = entry(
+        0,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)).to_string(),
+        true,
+    );
+    let mut miner = entry(
+        1,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)).to_string(),
+        false,
+    );
     miner["fixed_relay_role"] = json!("miner");
     miner["checkpoint_reference"] = json!(false);
-    let active = entry(2, "127.0.0.1:9001", true);
+    let active = entry(
+        2,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 9001)).to_string(),
+        true,
+    );
     for index in [0, 2] {
         PeerPin::from_trusted_descriptor(
             &identities[index].descriptor().unwrap(),
@@ -411,7 +425,7 @@ fn mesh_configuration_requires_explicit_legacy_compatibility() {
     let mut value = json!({
         "version":2,"engineering":true,"role":"validator","listen":null,
         "mining":false,"checkpoint_key":null,"mesh_limits":{},"peers":[
-            {"endpoint":"127.0.0.1:9000","dial":false,
+            {"endpoint":SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)).to_string(),"dial":false,
              "fingerprint":crate::local::hex(&descriptor.fingerprint()),
              "descriptor":crate::local::hex(&descriptor.encode())}
         ]
@@ -475,7 +489,7 @@ fn legacy_checkpoint_routing_only_selects_advertisements_without_peer_admission(
     assert!(legacy.peers.is_empty());
     assert_ne!(legacy.digest, current.digest);
     value["peers"] = json!([{
-        "endpoint":"127.0.0.1:9000", "dial":false, "fingerprint":fingerprint,
+        "endpoint":SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)).to_string(), "dial":false, "fingerprint":fingerprint,
         "descriptor":crate::local::hex(&descriptor.encode())
     }]);
     service::atomic_json(&path, &value).unwrap();
@@ -639,8 +653,8 @@ fn three_residents_complete_live_rounds_and_outbound_miner_restarts_without_repl
         descriptor
     });
     let listeners = [
-        TcpListener::bind("127.0.0.1:0").unwrap(),
-        TcpListener::bind("127.0.0.1:0").unwrap(),
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
     ];
     let endpoints = listeners
         .each_ref()
@@ -869,7 +883,7 @@ fn actual_native_block_relays_between_residents_and_restarts_without_replay() {
     let seed_accept_ms = seed_started.elapsed().as_millis().to_string();
     drop(body);
     drop(record);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let endpoint = listener.local_addr().unwrap();
     PeerPin::from_trusted_descriptor(&descriptors[0], &genesis.peer_binding())
         .unwrap()

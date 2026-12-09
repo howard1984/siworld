@@ -345,6 +345,16 @@ enum SourceGroup {
     V6([u8; 4]),
 }
 
+#[cfg(test)]
+pub(super) fn fixture_source_address(id: u8) -> IpAddr {
+    match id {
+        1 => IpAddr::from([192, 0, 2, 1]),
+        2 => IpAddr::from([198, 51, 100, 1]),
+        3 => IpAddr::from([203, 0, 113, 1]),
+        _ => panic!("unsupported fixture source"),
+    }
+}
+
 fn source_group(ip: IpAddr) -> SourceGroup {
     match ip {
         IpAddr::V4(ip) => SourceGroup::V4(ip.octets()[..2].try_into().expect("IPv4 prefix")),
@@ -454,7 +464,7 @@ mod tests {
         (1..=3)
             .map(|i| SourceObservation {
                 authenticated_identity: [i; 32],
-                transport_address: IpAddr::from([10, i, 0, 1]),
+                transport_address: crate::eng2::selection::fixture_source_address(i),
                 chain,
             })
             .collect()
@@ -672,7 +682,7 @@ mod tests {
             select(&s[..2], Work::one()).unwrap_err(),
             SelectionError::Sources
         );
-        s[2].transport_address = IpAddr::from([10, 2, 8, 8]);
+        s[2].transport_address = IpAddr::from([198, 51, 100, 8]);
         assert_eq!(
             select(&s, Work::one()).unwrap_err(),
             SelectionError::Sources
@@ -684,7 +694,7 @@ mod tests {
             SelectionError::Sources
         );
         s = sources(&c);
-        s[2].transport_address = "::ffff:10.2.8.8".parse().unwrap();
+        s[2].transport_address = "::ffff:198.51.100.8".parse().unwrap();
         assert_eq!(
             select(&s, Work::one()).unwrap_err(),
             SelectionError::Sources

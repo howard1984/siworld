@@ -582,7 +582,7 @@ pub(crate) mod tests {
         let sources: Vec<_> = (1..=3)
             .map(|id| SourceObservation {
                 authenticated_identity: [id; 32],
-                transport_address: std::net::IpAddr::from([10, id, 0, 1]),
+                transport_address: crate::eng2::selection::fixture_source_address(id),
                 chain: &verified,
             })
             .collect();

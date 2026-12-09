@@ -1,6 +1,7 @@
 //! Hold the container prover at a barrier; exercise the real service around it.
 mod common;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Ipv4Addr;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -111,7 +112,7 @@ fn token() -> RpcToken {
     RpcToken::from_hex(&"02".repeat(32)).unwrap()
 }
 fn socket() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()
         .unwrap()
@@ -202,7 +203,11 @@ fn start(
 ) -> Running {
     let journal = common::JournalDir::attach(&mut node);
     let rpc = socket();
-    let address = |s: SocketAddr| format!("/ip4/127.0.0.1/tcp/{}", s.port()).parse().unwrap();
+    let address = |s: SocketAddr| {
+        format!("/ip4/{}/tcp/{}", Ipv4Addr::LOCALHOST, s.port())
+            .parse()
+            .unwrap()
+    };
     let config = Config {
         worker: None,
         listen: vec![address(p2p)],

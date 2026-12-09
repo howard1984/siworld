@@ -9,7 +9,7 @@ use crate::{eng2_governance::GovernanceState, state::Config};
 use native::{encryption::PaymentAddress, multi_asset::F};
 use p3_field::PrimeCharacteristicRing;
 use siworld_core::{pow::Work, v1_economics::FundAllocation};
-use std::{net::IpAddr, path::PathBuf};
+use std::path::PathBuf;
 
 // Synthetic public framing and ephemeral governance-signature fixtures only.
 // No wallet custody, identity initialization or native proof generation occurs.
@@ -116,7 +116,7 @@ fn selected_with_governance(
     let sources = (1..=3)
         .map(|id| SourceObservation {
             authenticated_identity: [id; 32],
-            transport_address: IpAddr::from([10, id, 0, 1]),
+            transport_address: crate::eng2::selection::fixture_source_address(id),
             chain: &chain,
         })
         .collect::<Vec<_>>();
@@ -299,7 +299,7 @@ fn signed_selection_keeps_automatic_source_rule_and_rejects_equal_work_forks() {
     assert_eq!(selected.pin().tip_id, long.pin().tip_id);
     let one_source = [SourceObservation {
         authenticated_identity: [1; 32],
-        transport_address: IpAddr::from([10, 1, 0, 1]),
+        transport_address: crate::eng2::selection::fixture_source_address(1),
         chain: long.headers(),
     }];
     assert!(AdmissionPlan::select(&one_source, Work::one()).is_err());

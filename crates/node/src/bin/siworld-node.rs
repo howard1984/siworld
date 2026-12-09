@@ -10,6 +10,7 @@
 //!                      [--rpc ADDR] [--mine] [--dev-fund FILE]
 //! ```
 
+use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -162,8 +163,9 @@ genesis  prints a genesis file. The first block's target is calibrated so that
          a mock network's coins can be forged. --dev-fund puts the fund's
          verifying keys in the file; without it the fund accrues but cannot
          pay out.
-run      starts the node. Defaults: --listen /ip4/0.0.0.0/tcp/30333,
-         --rpc 127.0.0.1:30334. The RPC address must be a loopback
+run      starts the node. By default, peer TCP port 30333 listens on all
+         IPv4 interfaces and RPC port 30334 listens on IPv4 loopback.
+         The RPC address must be a loopback
          address. Every call needs a scoped credential file from init or
          rpc-keygen. Wallet spending is disabled unless --enable-wallet-spend
          is set. With --dev-fund (and --mine), the node signs the payouts
@@ -1496,7 +1498,12 @@ fn run_node(args: &[String]) -> Result<(), String> {
     };
     let mut listen = multiaddrs("--listen")?;
     if listen.is_empty() {
-        listen.push("/ip4/0.0.0.0/tcp/30333".parse().expect("valid multiaddr"));
+        use libp2p::multiaddr::Protocol;
+        listen.push(
+            libp2p::Multiaddr::empty()
+                .with(Protocol::Ip4(Ipv4Addr::UNSPECIFIED))
+                .with(Protocol::Tcp(30333)),
+        );
     }
     let config = Config {
         listen,
@@ -1571,10 +1578,10 @@ fn run_node(args: &[String]) -> Result<(), String> {
 
 /// The `--rpc` address, which must be a loopback address.
 fn parse_rpc(flag: Option<&str>) -> Result<SocketAddr, String> {
-    let address = flag
-        .unwrap_or("127.0.0.1:30334")
-        .parse()
-        .map_err(|e| format!("--rpc: {e}"))?;
+    let address = match flag {
+        Some(value) => value.parse().map_err(|e| format!("--rpc: {e}"))?,
+        None => SocketAddr::from((Ipv4Addr::LOCALHOST, 30334)),
+    };
     check_rpc_address(address).map_err(|e| format!("--rpc: {e}"))
 }
 
@@ -1678,21 +1685,29 @@ mod tests {
 
     #[test]
     fn rpc_must_be_on_a_loopback_address() {
+        use std::net::Ipv6Addr;
         assert_eq!(
             parse_rpc(None),
-            Ok("127.0.0.1:30334".parse().expect("valid address"))
+            Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, 30334)))
         );
-        assert!(parse_rpc(Some("127.0.0.1:31334")).is_ok());
-        assert!(parse_rpc(Some("[::1]:30334")).is_ok());
+        assert!(parse_rpc(Some(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, 31334)).to_string()
+        ))
+        .is_ok());
+        assert!(parse_rpc(Some(
+            &SocketAddr::from((Ipv6Addr::LOCALHOST, 30334)).to_string()
+        ))
+        .is_ok());
         for address in [
-            "0.0.0.0:30334",
-            "[::]:30334",
-            "192.0.2.1:30334",
-            "localhost",
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 30334)).to_string(),
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 30334)).to_string(),
+            "192.0.2.1:30334".into(),
+            "localhost".into(),
         ] {
-            assert!(parse_rpc(Some(address)).is_err(), "{address}");
+            assert!(parse_rpc(Some(&address)).is_err(), "{address}");
         }
-        let args = ["--datadir", "unused", "--rpc", "0.0.0.0:30334"].map(String::from);
+        let wildcard = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 30334)).to_string();
+        let args = ["--datadir", "unused", "--rpc", &wildcard].map(String::from);
         let e = run_node(&args).unwrap_err();
         assert!(e.contains("loopback"), "{e}");
     }

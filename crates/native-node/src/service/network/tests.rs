@@ -6,6 +6,7 @@ use crate::chain::CandidatePolicy;
 use crate::fixtures::{TestVerifier, candidate};
 use crate::state::Config;
 use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -916,7 +917,7 @@ fn unpinned_configuration_is_rejected_even_with_a_valid_signed_descriptor() {
     let descriptor = peer.driver.identity.descriptor().unwrap();
     let file = node.directory.0.join("peers.json");
     let value = json!({
-        "version":1,"engineering":true,"listen":"127.0.0.1:0","mining":false,
+        "version":1,"engineering":true,"listen":SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).to_string(),"mining":false,
         "peers":[{"endpoint":peer.address().to_string(),"fingerprint":local::hex(&descriptor.fingerprint()),"descriptor":local::hex(&descriptor.encode())}]
     });
     write_once(&file, &value).unwrap();
@@ -1153,8 +1154,7 @@ fn cancelled_queued_apply_cannot_import_after_the_caller_has_left() {
 fn configuration_rejects_unknown_fields_missing_keys_and_implicit_engineering_mode() {
     let node = Endpoint::new();
     let binding = p2p::Binding::new(&configuration());
-    let valid =
-        json!({"version":1,"engineering":true,"listen":"127.0.0.1:0","mining":false,"peers":[]});
+    let valid = json!({"version":1,"engineering":true,"listen":SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).to_string(),"mining":false,"peers":[]});
     let mut variants = Vec::new();
     let mut extra = valid.clone();
     extra["unknown"] = json!(true);

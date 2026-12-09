@@ -6,6 +6,7 @@ use crate::eng2::{
     commitment::{self, Component},
     genesis::{FeeMode, Genesis},
 };
+use std::net::Ipv4Addr;
 use std::{
     io::{self, Cursor},
     net::{TcpListener, TcpStream},
@@ -153,7 +154,7 @@ fn mock_loopback_batches_retain_decoded_shared_budget_through_queue_ownership() 
     let network = g.config().network;
     let outgoing = packets(network);
     let expected = outgoing.clone();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let a = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (b, _) = listener.accept().unwrap();
     drop(listener);

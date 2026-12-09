@@ -10,10 +10,11 @@ trusted distribution channel, with the network materials for its chain.
 
 - A platform supported by the chosen node release and sufficient space for
   the chain store, retained history, and staged synchronization data.
-- The node executable, release checksums, genesis material, peer manifest,
-  and expected genesis and network identifiers obtained through a trusted
-  distribution channel. Use [siworld.io](https://siworld.io/) as the package
-  entry point.
+- The node executable, release checksums, genesis material, and expected
+  genesis and network identifiers from the official release.
+- The bootstrap peer list supplied with the official client for your network.
+  The node reads this list from an external peer manifest. See the
+  [peer configuration reader](../../crates/native-node/src/eng2/resident/config.rs).
 - A writable, owner-controlled node directory and the configuration for its
   role. Keep service identity material separate from wallet recovery material.
 
@@ -21,8 +22,8 @@ trusted distribution channel, with the network materials for its chain.
 
 1. Verify the archive checksum and compare its build and network metadata with
    the trusted release. Extract the complete package. Set `SIWORLD_NODE` to
-   its node executable. Set `NODE_DIR` and `PEER_CONFIG` to the node
-   directory and matching peer manifest.
+   its node executable. Set `NODE_DIR` to the node directory and `PEER_CONFIG`
+   to the external peer manifest supplied with the official client.
 2. Check that the trusted release manifest lists the public network ID
    `d38a665e4751c7cb6153ad56df86426303121524edca5158b8d60b4fc53b638f`.
    Take `GENESIS_ID` separately from that manifest and compare it with the

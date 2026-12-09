@@ -3,6 +3,8 @@
 //! configured peers waits until it has synced.
 
 mod common;
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,7 +33,7 @@ fn call(rpc: &str, request: &Value) -> Result<Value, String> {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()
         .unwrap()
@@ -106,13 +108,19 @@ fn start_with_backlog(
     mine: bool,
     backlog: u64,
 ) -> RunningNode {
-    let rpc = format!("127.0.0.1:{}", free_port());
+    let rpc = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port())).to_string();
     let config = Config {
         worker: None,
-        listen: vec![format!("/ip4/127.0.0.1/tcp/{p2p}").parse().unwrap()],
+        listen: vec![format!("/ip4/{}/tcp/{p2p}", Ipv4Addr::LOCALHOST)
+            .parse()
+            .unwrap()],
         peers: peers
             .iter()
-            .map(|p| format!("/ip4/127.0.0.1/tcp/{p}").parse().unwrap())
+            .map(|p| {
+                format!("/ip4/{}/tcp/{p}", Ipv4Addr::LOCALHOST)
+                    .parse()
+                    .unwrap()
+            })
             .collect(),
         rpc: Some(RpcConfig {
             address: rpc.parse().unwrap(),

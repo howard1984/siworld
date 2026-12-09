@@ -448,6 +448,7 @@ impl WorkerClient {
 mod tests {
     use super::*;
     use crate::miner_protocol::{WorkerRole, PROTOCOL_NAME, PROTOCOL_VERSION};
+    use std::net::Ipv4Addr;
 
     #[tokio::test]
     async fn replayed_authenticator_is_rejected_on_a_fresh_challenge() {
@@ -462,7 +463,7 @@ mod tests {
             container_size: 16,
         };
         let listener = WorkerListener::bind(WorkerConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
+            listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             expected: ExpectedPeer {
                 role: hello.role,
                 token_digest: hello.token_digest,

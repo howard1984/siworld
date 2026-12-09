@@ -1,3 +1,4 @@
+use std::net::Ipv4Addr;
 use std::{net::SocketAddr, time::Duration};
 
 use siworld_node::{
@@ -48,7 +49,7 @@ fn client(address: SocketAddr, hello: Handshake, secret: WorkerToken) -> WorkerC
     .unwrap()
 }
 async fn listener() -> WorkerListener {
-    WorkerListener::bind(config("127.0.0.1:0".parse().unwrap()))
+    WorkerListener::bind(config(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
         .await
         .unwrap()
 }
@@ -164,7 +165,9 @@ async fn timeout_and_oversized_frame_release_connection_reservations() {
 
 #[tokio::test]
 async fn refused_connection_retries_until_listener_is_ready() {
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
     let address = probe.local_addr().unwrap();
     drop(probe);
     let server = tokio::spawn(async move {
@@ -185,9 +188,9 @@ async fn refused_connection_retries_until_listener_is_ready() {
 
 #[tokio::test]
 async fn nonlocal_addresses_and_excess_limits_fail_before_binding() {
-    let mut c = config("0.0.0.0:0".parse().unwrap());
+    let mut c = config(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
     assert!(WorkerListener::bind(c).await.is_err());
-    c = config("127.0.0.1:0".parse().unwrap());
+    c = config(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
     c.max_connections = 9;
     assert!(WorkerListener::bind(c).await.is_err());
     assert!(WorkerClient::new(
@@ -229,7 +232,9 @@ async fn node_service_owns_listener_and_closes_active_sessions_on_shutdown() {
         std::sync::Arc::new(MockProver),
     )
     .unwrap();
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
     let address = probe.local_addr().unwrap();
     drop(probe);
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -269,7 +274,9 @@ async fn node_service_owns_listener_and_closes_active_sessions_on_shutdown() {
 
 #[tokio::test]
 async fn stalled_server_handshake_times_out_then_reauthenticates() {
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
     let address = probe.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (mut stalled, _) = probe.accept().await.unwrap();
