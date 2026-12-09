@@ -256,10 +256,12 @@
     clearTimeout(timer);
     try {
       const state = await post("/api/miner-status"); if (!guard.accepts(state)) throw obsolete();
-      const details = $("miner-details"); details.replaceChildren();
+      const details = $("miner-details");
+      const nodes = [];
       for (const [key, value] of [["Phase", state.phase], ["Freshness", state.fresh ? `${state.age_ms} ms old` : "Stale — progress is not confirmed"], ["Failure", state.has_failure ? "Attention required" : "No reported failure"]]) {
-        const term = document.createElement("dt"), item = document.createElement("dd"); term.textContent = key; item.textContent = String(value); details.append(term, item);
+        const term = document.createElement("dt"), item = document.createElement("dd"); term.textContent = key; item.textContent = String(value); nodes.push(term, item);
       }
+      details.replaceChildren(...nodes);
       const stages = {starting: 0, replaying: 1, preparing: 2, refilling: 2, mining: 4, committing: 3, stopping: 3, stopped: 3, error: 0};
       const failed = !state.fresh || state.has_failure || state.phase === "error";
       window.SiworldStartup?.update({stage: stages[state.phase] ?? 0, state: failed ? "error" : state.phase === "mining" ? "ready" : "active", label: failed ? "Mining observation requires attention" : `Observed mining export: ${state.phase}`, detail: state.fresh ? "Export observation only; operating-system process liveness is not established." : "Export is stale; no progress is inferred."});

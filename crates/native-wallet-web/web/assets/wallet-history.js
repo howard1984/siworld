@@ -49,10 +49,14 @@ export class WalletHistory {
     const rows = this.rows.filter(row => this.filter === 'all' || row.direction === this.filter);
     const pages = Math.max(1, Math.ceil(rows.length / 20)); this.page = Math.max(0, Math.min(pages - 1, this.page));
     for (const button of this.root.querySelectorAll('[data-history-filter]')) button.setAttribute('aria-pressed', String(button.dataset.historyFilter === this.filter));
-    const list = this.root.querySelector('[data-history-list]'); list.replaceChildren();
-    if (!rows.length) { const empty = document.createElement('p'); empty.className = 'help'; empty.textContent = 'No transactions in this view. Synchronize this wallet to update its history.'; list.append(empty); }
+    const list = this.root.querySelector('[data-history-list]');
+    const openIds = new Set(Array.from(list.querySelectorAll('details[open][data-tx-id]'), d => d.dataset.txId));
+    const fragment = [];
+    if (!rows.length) { const empty = document.createElement('p'); empty.className = 'help'; empty.textContent = 'No transactions in this view. Synchronize this wallet to update its history.'; fragment.push(empty); }
     for (const row of rows.slice(this.page * 20, (this.page + 1) * 20)) {
       const detail = document.createElement('details'); detail.className = 'transaction-entry';
+      detail.dataset.txId = row.id;
+      if (openIds.has(row.id)) detail.open = true;
       const summary = document.createElement('summary');
       for (const [text, css] of [[row.title, 'transaction-title'], [(row.direction === 'sent' ? '−' : '+') + formatted(row.amount_atoms, row.asset), 'transaction-amount'], [row.status, 'transaction-status'], [date(row.timestamp), 'transaction-date']]) {
         const span = document.createElement('span'); span.className = css; span.textContent = text; summary.append(span);
@@ -65,8 +69,9 @@ export class WalletHistory {
       if (row.direction === 'received') fields.push('Sender identity is private.');
       for (const note of row.notes) fields.push(`${formatted(note.amount_atoms, note.asset)} · unlock height ${note.unlock_height}${note.spent ? ' · spent' : ''} · receipt ${note.id}`);
       for (const text of fields) { const p = document.createElement('p'); p.textContent = text; detail.append(p); }
-      detail.prepend(summary); list.append(detail);
+      detail.prepend(summary); fragment.push(detail);
     }
+    list.replaceChildren(...fragment);
     this.root.querySelector('[data-history-previous]').disabled = this.page === 0;
     this.root.querySelector('[data-history-next]').disabled = this.page + 1 >= pages;
     this.root.querySelector('[data-history-page]').textContent = `Page ${this.page + 1} of ${pages}`;
