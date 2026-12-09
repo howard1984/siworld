@@ -922,6 +922,10 @@ impl Store {
         self.usable = true;
         Ok(result)
     }
+    /// Height up to which full historical proof bodies were omitted on signed checkpoint import.
+    pub fn imported_prefix(&self) -> u64 {
+        self.imported_prefix
+    }
     /// Return canonical public header/body bytes for explicit independent replay.
     pub fn block(&self, height: u64) -> Result<(Header, Body), String> {
         let (expected, length) = self.compact(height)?;

@@ -677,14 +677,14 @@ impl PaymentJournal {
                     .copied();
                 if confirmed_height.is_some() {
                     PaymentState::Confirmed
+                } else if tx.slot.nf.iter().any(|nf| state.nullifiers.contains(nf)) {
+                    PaymentState::Conflicted
                 } else if state.height
                     > r.anchor_height
                         .saturating_add(window)
                         .saturating_add(MAX_REORG_DEPTH)
                 {
                     PaymentState::Expired
-                } else if tx.slot.nf.iter().any(|nf| state.nullifiers.contains(nf)) {
-                    PaymentState::Conflicted
                 } else if state.anchors.height_of(&tx.proof.anchor).is_none() {
                     PaymentState::AnchorUnavailable
                 } else {
@@ -1245,7 +1245,10 @@ impl Node {
                 {
                     return Err(PaymentError::Conflict);
                 }
-                if current.phase == Phase::Ready || incoming.phase == Phase::Preparing {
+                if current.phase == Phase::Ready
+                    || incoming.phase == Phase::Preparing
+                    || (current.phase == Phase::Failed && incoming.phase == Phase::Interrupted)
+                {
                     continue;
                 }
             }
@@ -1673,6 +1676,67 @@ mod tests {
         let mut bad = failed.to_vec();
         bad[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(JournalSnapshot::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn merge_payment_snapshot_does_not_downgrade_failed_to_interrupted() {
+        let dir = Temp::new();
+        let mut n = node();
+        n.enable_payment_journal(&dir.0.join("payments.redb"))
+            .unwrap();
+        n.pay_with_id(id(), &recipient(), 10_000_000, false)
+            .unwrap();
+        let encoded = n.payment_snapshot().unwrap().encode();
+        let recovery = checkpoint(&n);
+
+        let mut failed_snap = JournalSnapshot::decode(&encoded).unwrap();
+        let rec = failed_snap.records.get_mut(&id()).unwrap();
+        rec.phase = Phase::Failed;
+        rec.tx.clear();
+        n.restore_payment_snapshot(failed_snap, recovery.clone())
+            .unwrap();
+
+        let mut interrupted_snap = JournalSnapshot::decode(&encoded).unwrap();
+        let rec = interrupted_snap.records.get_mut(&id()).unwrap();
+        rec.phase = Phase::Interrupted;
+        rec.tx.clear();
+        n.merge_payment_snapshot(interrupted_snap, &recovery)
+            .unwrap();
+
+        assert!(n.payment_snapshot().unwrap().records[&id()].phase == Phase::Failed);
+    }
+
+    #[test]
+    fn conflicted_payment_remains_conflicted_past_expiry_window() {
+        let dir = Temp::new();
+        let mut n = node();
+        n.enable_payment_journal(&dir.0.join("payments.redb"))
+            .unwrap();
+        let first = n
+            .pay_with_id(id(), &recipient(), 10_000_000, false)
+            .unwrap();
+        let snap = n.payment_snapshot().unwrap();
+        let mut rec = snap.records[&id()].clone();
+        // Force a conflicting slot with the same input nullifiers onto chain.
+        let mut b = n.template(1001).unwrap();
+        assert!(siworld_consensus::mine(&mut b.header, 1));
+        n.accept(&b).unwrap();
+        // Point `rec` at a synthetic state where the nullifier is spent AND
+        // height exceeds anchor_height + window + MAX_REORG_DEPTH.
+        let window = u64::from(n.genesis.params.anchor_window);
+        let mut state = n.chain.state.clone();
+        state.height = rec
+            .anchor_height
+            .saturating_add(window)
+            .saturating_add(MAX_REORG_DEPTH)
+            .saturating_add(5);
+        // Remove confirmation record so receipt checks conflict vs expiry.
+        let mut journal = n.payments.take().unwrap();
+        journal.unlocked.as_mut().unwrap().confirmations.clear();
+        rec.anchor_height = 0;
+        let receipt = journal.receipt_unchecked(&rec, &state, window);
+        assert_eq!(first.receipt.id, id());
+        assert_eq!(receipt.state, PaymentState::Conflicted);
     }
     #[test]
     fn recovery_checks_finalized_ancestry_but_allows_nonfinal_tip_reorganization() {

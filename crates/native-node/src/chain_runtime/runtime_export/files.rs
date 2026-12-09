@@ -394,7 +394,10 @@ impl PublicExport {
     ) -> Result<(), String> {
         self.check_store(store)?;
         let state = store.engine().state();
-        let minimum = state.height().saturating_sub(100).max(1);
+        let minimum = state
+            .height()
+            .saturating_sub(100)
+            .max(store.imported_prefix().saturating_add(1));
         let mut blocks = Vec::new();
         let mut next = minimum;
         if let Some((height, id)) = self.cached_head

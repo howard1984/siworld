@@ -437,10 +437,9 @@ pub(super) fn run(
                 {
                     continue;
                 }
-                let charge = shared
-                    .budget
-                    .reserve(WORKER_BYTES)
-                    .map_err(|_| "peer worker byte budget exhausted")?;
+                let Ok(charge) = shared.budget.reserve(WORKER_BYTES) else {
+                    break;
+                };
                 workers.push(spawn(
                     Job::Dial(destination.endpoint, peer),
                     connector.clone(),
@@ -456,10 +455,9 @@ pub(super) fn run(
                 let Some(listener) = &listener else {
                     break;
                 };
-                let charge = shared
-                    .budget
-                    .reserve(WORKER_BYTES)
-                    .map_err(|_| "peer worker byte budget exhausted")?;
+                let Ok(charge) = shared.budget.reserve(WORKER_BYTES) else {
+                    break;
+                };
                 match listener.accept() {
                     Ok((socket, _)) => workers.push(spawn(
                         Job::Accept(socket, Instant::now()),
