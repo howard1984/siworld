@@ -192,6 +192,13 @@ fn continuous(directory: &Path, settings: &MiningSettings, shared: &Shared) -> R
                             }
                             break;
                         }
+                        let block_id = block
+                            .header
+                            .id()
+                            .map_err(|_| "invalid mined block header")?;
+                        // Durably persist the private reward secret before committing the
+                        // block so a crash between steps never strands an unspendable reward.
+                        crate::local::save_reward(directory, &block_id, &block.reward_secret)?;
                         match owner.accept(&block.header, &block.body) {
                             Ok(committed) => committed,
                             Err(error) => {
@@ -210,9 +217,6 @@ fn continuous(directory: &Path, settings: &MiningSettings, shared: &Shared) -> R
                             .map_err(|_| "resident owner lock poisoned")?;
                         submission.committed(&committed, owner.store());
                     }
-                    // This receipt is private. A write failure is an explicit
-                    // production alarm and never relabels the committed block.
-                    crate::local::save_reward(directory, &committed.id(), &block.reward_secret)?;
                     let mut status = shared
                         .production
                         .lock()

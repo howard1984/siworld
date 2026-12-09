@@ -479,7 +479,11 @@ pub fn public_projection(
     if state.height() > 1_000_000 || published > (1u64 << 53) - 1 {
         return Err("public projection exceeds engineering bounds".into());
     }
-    let blocks = (state.height().saturating_sub(100).max(1)..=state.height())
+    let minimum = state
+        .height()
+        .saturating_sub(100)
+        .max(store.imported_prefix().saturating_add(1));
+    let blocks = (minimum..=state.height())
         .map(|height| public_block(store, height))
         .collect::<Result<Vec<_>, _>>()?;
     projection_with_blocks(store, published, checkpoint, blocks)

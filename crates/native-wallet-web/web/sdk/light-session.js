@@ -180,14 +180,18 @@ export class LightSession {
       const prepared=JSON.parse(this.wallet.prepare_sip(recipient,resolved,amount,priority,JSON.stringify(reserved)));
       const payment={...prepared,id:crypto.randomUUID(),recipient,ever_submitted:false,created_at:Math.floor(Date.now()/1000)};
       onProgress('reserving');
-      try{await this.persist({...this.journal,payments:[...this.journal.payments,payment]});}catch(error){this.wallet.cancel_prepared();throw error;}
-      // Proving never begins until input reservations and private opening are durably encrypted.
-      onProgress('proving');
-      const start=performance.now();const packet=this.wallet.prove_sip();const proving_ms=performance.now()-start;
-      onProgress('saving');
-      try{await this.storage('private',`${this.key}:${payment.id}`,this.wallet.protect_local(packet));}finally{packet.fill(0);}
-      await this.persist({...this.journal,payments:this.journal.payments.map(p=>p.id===payment.id?{...p,phase:'finalized'}:p)});
-      this.wallet.cancel_prepared();return {...this.summary(),prepared_id:payment.id,proving_ms};
+      try {
+        await this.persist({...this.journal,payments:[...this.journal.payments,payment]});
+        // Proving never begins until input reservations and private opening are durably encrypted.
+        onProgress('proving');
+        const start=performance.now();const packet=this.wallet.prove_sip();const proving_ms=performance.now()-start;
+        onProgress('saving');
+        try{await this.storage('private',`${this.key}:${payment.id}`,this.wallet.protect_local(packet));}finally{packet.fill(0);}
+        await this.persist({...this.journal,payments:this.journal.payments.map(p=>p.id===payment.id?{...p,phase:'finalized'}:p)});
+        return {...this.summary(),prepared_id:payment.id,proving_ms};
+      } finally {
+        this.wallet.cancel_prepared();
+      }
     });
   }
   async submit(id) {

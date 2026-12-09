@@ -498,13 +498,16 @@ impl Service {
 
     fn on_response(&mut self, peer: PeerId, request: OutboundRequestId, response: Response) {
         let solicited = self.syncing.get(&peer) == Some(&request);
+        if solicited {
+            self.syncing.remove(&peer);
+        }
         let blocks = match response {
             Response::Blocks(blocks) if solicited => blocks,
             Response::Blocks(_) => return self.ban(peer),
+            Response::Ack if solicited => return self.ban(peer),
             Response::Ack => return,
         };
-        self.syncing.remove(&peer);
-        let full = blocks.len() == MAX_BATCH;
+        let empty = blocks.is_empty();
         let mut progressed = false;
         for bytes in blocks {
             let Ok(block) = Block::decode(&bytes) else {
@@ -516,9 +519,9 @@ impl Service {
                 Received::Orphan | Received::Rejected => return,
             }
         }
-        if full && progressed {
+        if !empty && progressed {
             self.request_blocks(peer);
-        } else if !full && !self.synced {
+        } else if empty && !self.synced {
             self.synced = true;
             self.refresh_template();
         }
@@ -611,6 +614,7 @@ impl Service {
         self.ready = Some(Candidate {
             generation,
             original: header,
+            active_timestamp: None,
             block: None,
             mined: None,
         });
@@ -633,7 +637,11 @@ impl Service {
         block.header = candidate.mined.expect("sealed header");
         if block.header.parent == self.node.tip() {
             let bytes = block.encode();
-            self.receive_block(None, &block, Some(bytes));
+            if self.receive_block(None, &block, Some(bytes)) == Received::Rejected {
+                self.refresh_template();
+            }
+        } else {
+            self.refresh_template();
         }
     }
 
@@ -783,12 +791,14 @@ impl Service {
     }
 
     fn refresh_timestamp(&mut self) {
-        if let Some(candidate) = &self.ready {
-            if candidate.mined.is_some() {
+        let next_ts = now().max(median_time_past(&self.node.chain.state) + 1);
+        if let Some(candidate) = &mut self.ready {
+            if candidate.mined.is_some() || candidate.active_timestamp == Some(next_ts) {
                 return;
             }
+            candidate.active_timestamp = Some(next_ts);
             let mut header = candidate.original;
-            header.timestamp = now().max(median_time_past(&self.node.chain.state) + 1);
+            header.timestamp = next_ts;
             header.nonce = 0;
             if let Some(miner) = &self.miner {
                 miner.set(Some(Job {
@@ -1197,6 +1207,7 @@ struct Job {
 struct Candidate {
     generation: u64,
     original: Header,
+    active_timestamp: Option<u64>,
     block: Option<Block>,
     mined: Option<Header>,
 }
@@ -1458,5 +1469,110 @@ mod tests {
         // Keep a failing regression from leaving a stray test thread.
         stopped.store(true, Ordering::Relaxed);
         assert!(was_stopped);
+    }
+
+    #[tokio::test]
+    async fn byte_capped_get_blocks_response_keeps_syncing_until_empty_reply() {
+        let mut peer_node = service().node;
+        let mut svc = service();
+        let mut block = peer_node.template(now() + 1).unwrap();
+        assert!(siworld_consensus::mine(&mut block.header, 1));
+        peer_node.accept(&block).unwrap();
+
+        let peer = PeerId::random();
+        svc.peers.insert(peer);
+        svc.synced = false;
+        let req_id = svc
+            .swarm
+            .behaviour_mut()
+            .messages
+            .send_request(&peer, Request::GetBlocks(svc.node.chain.locator()));
+        svc.syncing.insert(peer, req_id);
+
+        // Partial batch (< MAX_BATCH) that makes progress must continue syncing,
+        // not prematurely flip `synced = true`.
+        svc.on_response(peer, req_id, Response::Blocks(vec![block.encode()]));
+        assert_eq!(svc.node.height(), 1);
+        assert!(!svc.synced);
+        let next_req = *svc
+            .syncing
+            .get(&peer)
+            .expect("follow-up GetBlocks scheduled");
+
+        // Only an empty reply confirms the peer has no further blocks.
+        svc.on_response(peer, next_req, Response::Blocks(vec![]));
+        assert!(svc.synced);
+        assert!(!svc.syncing.contains_key(&peer));
+    }
+
+    #[tokio::test]
+    async fn unexpected_ack_to_get_blocks_clears_syncing_state() {
+        let mut service = service();
+        let peer = PeerId::random();
+        service.peers.insert(peer);
+        let req_id = service
+            .swarm
+            .behaviour_mut()
+            .messages
+            .send_request(&peer, Request::GetBlocks(service.node.chain.locator()));
+        service.syncing.insert(peer, req_id);
+
+        service.on_response(peer, req_id, Response::Ack);
+        assert!(
+            !service.syncing.contains_key(&peer),
+            "unexpected Ack to GetBlocks must clear syncing entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_publish_ready_schedules_fresh_template_instead_of_halting() {
+        let mut service = service();
+        let (send, _receive) = mpsc::channel(1);
+        service.miner = Some(Miner::spawn(1, send));
+        // Build a block whose timestamp exceeds the +15m future limit so
+        // receive_block returns Received::Rejected.
+        let mut block = service.node.template(now() + 3600).unwrap();
+        assert!(siworld_consensus::mine(&mut block.header, 1));
+        service.on_prepared(2, block.header);
+        service.ready.as_mut().unwrap().block = Some(block.clone());
+        service.ready.as_mut().unwrap().mined = Some(block.header);
+        service.needs_template = false;
+
+        service.publish_ready();
+        assert!(service.ready.is_none());
+        assert_eq!(service.node.height(), 0);
+        assert_eq!(service.generation, 3);
+        assert!(
+            service.proving.is_some() || service.needs_template,
+            "rejected local block must restart or schedule template generation"
+        );
+        service.miner.take().unwrap().stop();
+        if let Some(task) = service.proving.take() {
+            task.cancelled.store(true, Ordering::Release);
+            let _ = task.handle.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_timestamp_skips_nonce_reset_when_timestamp_is_unchanged() {
+        let mut service = service();
+        // Advance chain with a timestamp ahead of wall clock so MTP + 1 > now().
+        let future_ts = now() + 300;
+        let mut b = service.node.template(future_ts).unwrap();
+        assert!(siworld_consensus::mine(&mut b.header, 1));
+        service.node.accept(&b).unwrap();
+
+        let (send, _receive) = mpsc::channel(1);
+        service.miner = Some(Miner::spawn(1, send));
+        let next = service.node.template(future_ts + 1).unwrap();
+        service.on_prepared(2, next.header);
+        let gen_after_first = service.miner.as_ref().unwrap().generation.load(Ordering::Acquire);
+
+        // Calling refresh_timestamp again with identical target timestamp must
+        // not bump the miner generation or reset nonce progress.
+        service.refresh_timestamp();
+        let gen_after_second = service.miner.as_ref().unwrap().generation.load(Ordering::Acquire);
+        assert_eq!(gen_after_first, gen_after_second);
+        service.miner.take().unwrap().stop();
     }
 }

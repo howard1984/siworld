@@ -106,11 +106,6 @@ impl LightWallet {
             .chain(staged.iter())
             .map(|r| r.nullifier)
             .collect::<std::collections::BTreeSet<_>>();
-        let owned_outputs = staged
-            .iter()
-            .filter(|r| r.note().value > 0)
-            .map(|r| r.commitment)
-            .collect::<std::collections::BTreeSet<_>>();
         let mut seen_nullifiers = std::collections::BTreeSet::new();
         let mut paths = self.paths.clone();
         let mut outputs = Vec::new();
@@ -129,6 +124,11 @@ impl LightWallet {
             }
             outputs.extend(p.cm);
         }
+        let owned_outputs = staged
+            .iter()
+            .filter(|r| r.note().value > 0 && !trial.spent.contains(&r.nullifier))
+            .map(|r| r.commitment)
+            .collect::<std::collections::BTreeSet<_>>();
         for issuance in &b.issuances {
             outputs.extend(issuance.signed.declaration.note_commitments.iter().copied());
             trial.assets.apply(issuance, b.height)?;

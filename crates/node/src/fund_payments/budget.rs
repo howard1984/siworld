@@ -190,17 +190,20 @@ impl Node {
             .checked_add(1)
             .ok_or("fund journal sequence exhausted")?;
         let mut candidate = j.data.clone();
-        if candidate.custody.is_none() {
-            if canonical.values().any(|(p, _)| {
+        if candidate
+            .custody
+            .as_ref()
+            .is_none_or(|c| c.approvals.is_empty())
+            && canonical.values().any(|(p, _)| {
                 !candidate
                     .records
                     .iter()
                     .any(|r| r.payout().ok().flatten() == Some(*p))
-            }) {
-                return Err(
-                    "canonical fund history missing; cumulative policy not enrolled".into(),
-                );
-            }
+            })
+        {
+            return Err("canonical fund history missing; cumulative policy not enrolled".into());
+        }
+        if candidate.custody.is_none() {
             candidate.version = 2;
             candidate.custody = Some(Custody {
                 policy: grant.budget.clone(),
@@ -440,5 +443,32 @@ mod tests {
             assert_eq!(audit.approval_count, if fault == 1 { 1 } else { 2 });
             assert_eq!(n.unlock_fund(PASSWORD, &grant).is_ok(), fault == 1);
         }
+    }
+
+    #[test]
+    fn pre_enrolled_custody_without_approvals_still_verifies_canonical_history() {
+        let (_t, _g, _store, mut n) = fixture();
+        n.payout(id(), DevAccount::Direct, &recipient(), 10_000)
+            .unwrap();
+        // Mine the canonical payout into the chain.
+        let mut b = n.template(1001).unwrap();
+        assert!(siworld_consensus::mine(&mut b.header, 1));
+        n.accept(&b).unwrap();
+        let mut grant = n.fund_approvals(0, 16).unwrap().approvals.remove(0).grant;
+
+        // Simulate offline governance enrollment on a journal missing the
+        // canonical payout record (`custody: Some(...)` with `approvals: []`).
+        let j = n.fund_journal.as_mut().unwrap();
+        j.data.records.clear();
+        let c = j.data.custody.as_mut().unwrap();
+        c.legacy_ids.clear();
+        c.approvals.clear();
+
+        grant.approval_id = "fd".repeat(32);
+        let err = n.record_fund_approval(&grant).unwrap_err();
+        assert!(
+            err.contains("canonical fund history missing"),
+            "unexpected error: {err}"
+        );
     }
 }

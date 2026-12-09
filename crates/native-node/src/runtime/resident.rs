@@ -375,8 +375,7 @@ impl<V: BlockVerifier> Node<V> {
         let canonical = if ancestor.height == 0 {
             self.state().config.genesis_id()
         } else {
-            let _lookup_guard = self.budget.reserve(BLOCK_LOOKUP_BYTES)?;
-            self.store.block(ancestor.height)?.id()?
+            self.store.canonical_id(ancestor.height)?
         };
         if canonical != ancestor.block_id {
             return Err(invalid());
