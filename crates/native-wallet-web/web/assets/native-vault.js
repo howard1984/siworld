@@ -1,10 +1,12 @@
 import { ENGINEERING } from '../sdk/network.js';
 import { MAX_BACKUP, parseContentBackup, contentBackup, contentBytes, contentRecords, saveContent } from '../sdk/content-storage.js';
+import { normalizeAutoLockMinutes } from '../sdk/storage.js';
 
 export function initVault(walletInfo) {
   const $ = selector => document.querySelector(selector), dialog = $('#vault-flow');
   let worker, ready = false, healthy = false, sequence = 0, epoch = 0, busy = false;
   let mode = '', selected = null, packages = [], idleTimer, revealTimer, unsaved = false;
+  let lockMinutes = normalizeAutoLockMinutes($('#auto-lock')?.value), idleDeadline = 0;
   const requests = new Map();
   const status = (text, error = false) => { $('#vault-status').textContent = text; $('#vault-status').classList.toggle('error', error); };
   function capability() { $('#vault-create').disabled = $('#vault-import').disabled = !ready || !healthy; }
@@ -32,16 +34,25 @@ export function initVault(walletInfo) {
     $('#vault-next').disabled = false; $('#vault-error').textContent = '';
   }
   function close(restart = true) {
-    ++epoch; clearTimeout(idleTimer); clearTimeout(revealTimer);
+    ++epoch; clearTimeout(idleTimer); clearTimeout(revealTimer); idleDeadline = 0;
     worker?.terminate(); ready = false;
     for (const request of requests.values()) request.reject(new Error('Content session closed.'));
     requests.clear(); clear(); dialog.close();
     $('#lock').disabled = !walletInfo() && !$('#flow')?.open;
     if (healthy && restart) startWorker(); capability();
   }
+  function autoLockDelayMs() { return (lockMinutes > 0 ? lockMinutes : 5) * 60000; }
+  function scheduleIdle(remainingMs = autoLockDelayMs()) {
+    clearTimeout(idleTimer);
+    if (!dialog.open || mode === 'reveal') { idleDeadline = 0; return; }
+    if (remainingMs <= 0) { close(); return; }
+    idleTimer = setTimeout(close, remainingMs);
+  }
   function activity() {
     if (!dialog.open || mode === 'reveal') return;
-    clearTimeout(idleTimer); idleTimer = setTimeout(close, 300000);
+    const delay = autoLockDelayMs();
+    idleDeadline = Date.now() + delay;
+    scheduleIdle(delay);
   }
   function stage(next) {
     mode = next;
@@ -138,8 +149,18 @@ export function initVault(walletInfo) {
   }
   window.addEventListener('hashchange', view); view();
   document.addEventListener('vault-collection-changed',()=>render().catch(()=>status('Imported collection could not be read.',true)));
+  document.addEventListener('auto-lock-change', ({ detail }) => {
+    lockMinutes = normalizeAutoLockMinutes(detail?.minutes);
+    if (dialog.open && mode !== 'reveal') activity();
+  });
   for (const event of ['keydown', 'pointerdown']) dialog.addEventListener(event, activity, { passive: true });
-  document.addEventListener('visibilitychange', () => { if (document.hidden && dialog.open) close(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (dialog.open && (mode === 'reveal' || lockMinutes === 0)) close();
+    } else if (dialog.open && mode !== 'reveal' && idleDeadline > 0) {
+      scheduleIdle(idleDeadline - Date.now());
+    }
+  });
   window.addEventListener('pagehide', () => close(false));
   window.addEventListener('pageshow', event => { if (event.persisted && healthy) startWorker(); });
   if (!isSecureContext || window.top !== window || !crypto?.getRandomValues || !navigator.locks || !window.indexedDB || !window.Worker || !window.WebAssembly) {

@@ -19,8 +19,11 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 const HEADER_LIMIT: usize = 8192;
 const BODY_LIMIT: usize = 8192;
-const IDLE_SECONDS: u64 = 600;
+const MIN_IDLE_SECONDS: u64 = 300;
+const IDLE_SECONDS: u64 = 1800;
 const SESSION_SECONDS: u64 = 3600;
+const MAX_IDLE_SECONDS: u64 = 14400;
+const MAX_SESSION_SECONDS: u64 = 14400;
 const COOKIE: &str = "sw_wallet_session";
 const IO_SECONDS: u64 = 5;
 const MAX_BLOCKS: u64 = 64;
@@ -182,10 +185,17 @@ struct Session {
     csrf: blake3::Hash,
     created: Instant,
     touched: Instant,
+    idle_seconds: u64,
+    session_seconds: u64,
     credentials: Option<(String, String)>,
 }
 impl Session {
     fn new(now: Instant) -> Result<Self, String> {
+        Self::with_idle_seconds(now, IDLE_SECONDS)
+    }
+    fn with_idle_seconds(now: Instant, idle_seconds: u64) -> Result<Self, String> {
+        let idle_seconds = idle_seconds.clamp(MIN_IDLE_SECONDS, MAX_IDLE_SECONDS);
+        let session_seconds = SESSION_SECONDS.max(idle_seconds).min(MAX_SESSION_SECONDS);
         let cookie = random_hex()?;
         let csrf = random_hex()?;
         Ok(Self {
@@ -193,12 +203,18 @@ impl Session {
             csrf: digest(&csrf),
             created: now,
             touched: now,
+            idle_seconds,
+            session_seconds,
             credentials: Some((cookie.to_string(), csrf.to_string())),
         })
     }
+    fn deadline(&self) -> Instant {
+        (self.created + Duration::from_secs(self.session_seconds))
+            .min(self.touched + Duration::from_secs(self.idle_seconds))
+    }
     fn alive(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.created) <= Duration::from_secs(SESSION_SECONDS)
-            && now.saturating_duration_since(self.touched) <= Duration::from_secs(IDLE_SECONDS)
+        now.saturating_duration_since(self.created) <= Duration::from_secs(self.session_seconds)
+            && now.saturating_duration_since(self.touched) <= Duration::from_secs(self.idle_seconds)
     }
     fn authorize(&self, cookie: Option<&str>, csrf: Option<&str>, now: Instant) -> bool {
         if !self.alive(now)
@@ -384,12 +400,30 @@ fn fields(value: &Value, allowed: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_idle_seconds(body: &Value) -> Result<Option<u64>, String> {
+    match body.get("idle_seconds") {
+        None => Ok(None),
+        Some(value) => {
+            let seconds = value
+                .as_u64()
+                .ok_or("idle timeout must be an integer number of seconds")?;
+            if !(MIN_IDLE_SECONDS..=MAX_IDLE_SECONDS).contains(&seconds) {
+                return Err(format!(
+                    "idle timeout must be between {MIN_IDLE_SECONDS} and {MAX_IDLE_SECONDS} seconds"
+                ));
+            }
+            Ok(Some(seconds))
+        }
+    }
+}
+
 fn response(
     stream: &mut TcpStream,
     status: u16,
     mime: &str,
     body: &[u8],
     cookie: Option<&str>,
+    cookie_max_age: u64,
 ) -> Result<(), String> {
     let reason = match status {
         200 => "OK",
@@ -399,7 +433,7 @@ fn response(
         429 => "Too Many Requests",
         _ => "Internal Server Error",
     };
-    let extra=Zeroizing::new(cookie.map(|v|format!("Set-Cookie: {COOKIE}={v}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_SECONDS}\r\n")).unwrap_or_default());
+    let extra=Zeroizing::new(cookie.map(|v|format!("Set-Cookie: {COOKIE}={v}; HttpOnly; SameSite=Strict; Path=/; Max-Age={cookie_max_age}\r\n")).unwrap_or_default());
     let header = Zeroizing::new(format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n{extra}\r\n",
         body.len(),
@@ -498,7 +532,8 @@ impl Server {
     }
     fn unlock(&mut self, body: &Value) -> Result<(), String> {
         self.lock();
-        fields(body, &["passphrase"])?;
+        fields(body, &["passphrase", "idle_seconds"])?;
+        let requested_idle = parse_idle_seconds(body)?;
         let passphrase = body["passphrase"]
             .as_str()
             .ok_or("wallet passphrase required")?;
@@ -511,6 +546,9 @@ impl Server {
         bytes.extend_from_slice(address.encapsulation_key());
         self.address_hex = Some(Zeroizing::new(local::hex(&bytes)));
         self.wallet = Some(vault);
+        if let (Some(seconds), Some(session)) = (requested_idle, self.session.as_mut()) {
+            session.idle_seconds = seconds.min(session.session_seconds);
+        }
         Ok(())
     }
     fn status(&self) -> Value {
@@ -549,10 +587,7 @@ impl Server {
                 let deadline = self
                     .session
                     .as_ref()
-                    .map(|s| {
-                        (s.created + Duration::from_secs(SESSION_SECONDS))
-                            .min(s.touched + Duration::from_secs(IDLE_SECONDS))
-                    })
+                    .map(Session::deadline)
                     .unwrap_or_else(|| Instant::now() + Duration::from_secs(IDLE_SECONDS));
                 let _source_lease = crate::service::Lease::acquire(&self.options.chain_dir)?;
                 let native = NativeVerifier::new()?;
@@ -805,7 +840,8 @@ impl Server {
         };
         let mut result = (|| {
             if request.path == "/api/login" {
-                fields(&body, &["token", "expected_process_id"])?;
+                fields(&body, &["token", "expected_process_id", "idle_seconds"])?;
+                let idle_seconds = parse_idle_seconds(&body)?.unwrap_or(IDLE_SECONDS);
                 if now.saturating_duration_since(self.login_window) > Duration::from_secs(30) {
                     self.login_window = now;
                     self.login_attempts = 0;
@@ -828,7 +864,9 @@ impl Server {
                     ));
                 }
                 self.lock();
-                let mut session = Session::new(now)?;
+                let mut session = Session::with_idle_seconds(now, idle_seconds)?;
+                let effective_idle = session.idle_seconds;
+                let effective_session = session.session_seconds;
                 let (cookie, csrf) = session
                     .credentials
                     .take()
@@ -836,7 +874,7 @@ impl Server {
                 self.session = Some(session);
                 return Ok((
                     200,
-                    json!({"csrf":csrf,"process_id":std::process::id(),"instance_id":self.instance}),
+                    json!({"csrf":csrf,"process_id":std::process::id(),"instance_id":self.instance,"idle_seconds":effective_idle,"session_seconds":effective_session}),
                     Some(cookie),
                 ));
             }
@@ -906,7 +944,18 @@ impl Server {
                     match read_request(&mut stream, &host) {
                         Ok(request) => {
                             let (code, mime, mut bytes, cookie) = self.handle(request);
-                            let _ = response(&mut stream, code, mime, &bytes, cookie.as_deref());
+                            let max_age = self
+                                .session
+                                .as_ref()
+                                .map_or(SESSION_SECONDS, |s| s.session_seconds);
+                            let _ = response(
+                                &mut stream,
+                                code,
+                                mime,
+                                &bytes,
+                                cookie.as_deref(),
+                                max_age,
+                            );
                             bytes.zeroize();
                         }
                         Err(_) => {
@@ -916,6 +965,7 @@ impl Server {
                                 "application/json",
                                 b"{\"error\":\"Request rejected\"}",
                                 None,
+                                SESSION_SECONDS,
                             );
                         }
                     }

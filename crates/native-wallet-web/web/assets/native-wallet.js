@@ -2,7 +2,7 @@ import { WalletList } from './wallet-list.js';
 import { WalletHistory } from './wallet-history.js';
 import { MAX_ACCOUNTS } from '../sdk/wallet-accounts.js';
 import { VAULT } from '../sdk/vault-network.js';
-import { backup, bytes, parseBackup, records, save, selectedWallet, savedWalletLabel, MAX_BACKUP } from '../sdk/storage.js';
+import { backup, bytes, parseBackup, records, save, selectedWallet, savedWalletLabel, autoLockMinutes, DEFAULT_AUTO_LOCK_MINUTES, normalizeAutoLockMinutes, MAX_BACKUP } from '../sdk/storage.js';
 import { ENGINEERING } from '../sdk/network.js';
 import { ProofProgress } from '../sdk/proof-progress.js';
 
@@ -11,6 +11,7 @@ const flow = $('#flow');
 let worker, sequence = 0, epoch = 0, ready = false, busy = false, storageHealthy = false;
 let mode = '', stage = '', context, positions, info, encrypted, savedRecords = [], imported, unlockingRecord;
 let timer, pollTimer, onlineBusy=false, onlineReady=false, preparedId=null;
+let lockMinutes = DEFAULT_AUTO_LOCK_MINUTES, lockDeadline = 0;
 const pending = new Map(), contacts = new Map();
 const proofProgress = new ProofProgress({root: $('#send-progress'), label: $('#send-progress-label'), detail: $('#send-progress-detail'), bar: $('#send-progress-bar')});
 const history = new WalletHistory($('#wallet-history'));
@@ -61,7 +62,7 @@ function lock(text = 'Wallet locked. Recovery fields and the local worker sessio
   $('#wallet-count').textContent = `0 / ${MAX_ACCOUNTS}`; $('#wallet-creation-status').textContent = '';
   $('#wallet-name-dialog').close(); $('#wallet-name').value = ''; $('#wallet-name-save').disabled = false; $('#wallet-name-save').textContent = 'Save name'; namingAccount = null;
   proofProgress.reset(); paymentControls();
-  ++epoch; clearTimeout(timer); clearTimeout(pollTimer); onlineReady=false; onlineBusy=false; preparedId=null; worker?.terminate(); ready = false; capability(false);
+  ++epoch; clearTimeout(timer); lockDeadline = 0; clearTimeout(pollTimer); onlineReady=false; onlineBusy=false; preparedId=null; worker?.terminate(); ready = false; capability(false);
   for (const request of pending.values()) request.reject(new Error('Wallet session was closed.'));
   pending.clear(); clearSecrets(); flow.close();
   info = encrypted = imported = unlockingRecord = context = null; busy = false; stage = mode = '';
@@ -76,7 +77,27 @@ function lock(text = 'Wallet locked. Recovery fields and the local worker sessio
   $('#short-address-status').textContent = ''; $('#copy-short-address').textContent = 'Enable short address ↙';
   if (restart) startWorker(); message(text);
 }
-function activity() { if (info || flow.open) { clearTimeout(timer); timer = setTimeout(() => lock('Wallet locked after five minutes of inactivity.'), 300000); } }
+function autoLockDelayMs() { return (lockMinutes > 0 ? lockMinutes : 5) * 60000; }
+function inactivityMessage() {
+  if (lockMinutes === 0) return 'Wallet locked after five minutes of inactivity.';
+  if (lockMinutes === 60) return 'Wallet locked after 1 hour of inactivity.';
+  return lockMinutes % 60 === 0
+    ? `Wallet locked after ${lockMinutes / 60} hours of inactivity.`
+    : `Wallet locked after ${lockMinutes} minutes of inactivity.`;
+}
+function scheduleAutoLock(remainingMs = autoLockDelayMs()) {
+  clearTimeout(timer);
+  if (!(info || flow.open)) { lockDeadline = 0; return; }
+  if (remainingMs <= 0) { lock(inactivityMessage()); return; }
+  timer = setTimeout(() => lock(inactivityMessage()), remainingMs);
+}
+function activity() {
+  if (info || flow.open) {
+    const delay = autoLockDelayMs();
+    lockDeadline = Date.now() + delay;
+    scheduleAutoLock(delay);
+  }
+}
 function showStage(next) {
   stage = next; $('#flow-error').textContent = '';
   for (const id of ['context-fields', 'restore-fields', 'words-view', 'challenge-fields', 'password-fields']) $(`#${id}`).hidden = true;
@@ -271,14 +292,38 @@ $('#copy-short-address').addEventListener('click', async () => {
   } catch(error){if(token===epoch)$('#short-address-status').textContent=error.message;}
   finally {if(token===epoch)$('#copy-short-address').disabled=false;}
 });
+const autoLockSelect = $('#auto-lock');
+if (autoLockSelect) {
+  autoLockSelect.value = String(lockMinutes);
+  autoLockSelect.addEventListener('change', () => {
+    lockMinutes = normalizeAutoLockMinutes(autoLockSelect.value);
+    autoLockSelect.value = String(lockMinutes);
+    autoLockMinutes(lockMinutes);
+    document.dispatchEvent(new CustomEvent('auto-lock-change', { detail: { minutes: lockMinutes } }));
+    if (info || flow.open) activity();
+  });
+}
 for (const event of ['pointerdown', 'keydown']) document.addEventListener(event, activity, { passive: true });
-document.addEventListener('visibilitychange', () => { if (document.hidden && (info || flow.open)) lock('Wallet locked when the page left the foreground.'); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (lockMinutes === 0 && (info || flow.open)) lock('Wallet locked when the page left the foreground.');
+  } else if ((info || flow.open) && lockDeadline > 0) {
+    scheduleAutoLock(lockDeadline - Date.now());
+  }
+});
 window.addEventListener('pagehide', () => lock('Wallet locked when leaving this page.', false));
 window.addEventListener('pageshow', event => { if (event.persisted && storageHealthy) startWorker(); });
 if (!isSecureContext || window.top !== window || !crypto?.getRandomValues || !navigator.locks || !window.indexedDB || !window.Worker || !window.WebAssembly) {
   capability(false); message('Open this wallet directly on HTTPS or localhost in a browser with WebAssembly, Web Crypto and Web Locks.', true);
 } else {
-  startWorker(); reloadSaved().then(() => { storageHealthy = true; capability(ready); }).catch(() => { storageHealthy = false; capability(false); message('Encrypted storage could not be read. Existing data was preserved; saving is paused.', true); });
+  startWorker();
+  autoLockMinutes().then(minutes => {
+    lockMinutes = minutes;
+    if (autoLockSelect) autoLockSelect.value = String(lockMinutes);
+    document.dispatchEvent(new CustomEvent('auto-lock-change', { detail: { minutes: lockMinutes } }));
+    if (info || flow.open) activity();
+  });
+  reloadSaved().then(() => { storageHealthy = true; capability(ready); }).catch(() => { storageHealthy = false; capability(false); message('Encrypted storage could not be read. Existing data was preserved; saving is paused.', true); });
 }
 
 if(VAULT.application){const link=document.querySelector('[data-view="vault"]');link.href=VAULT.application;link.rel='noreferrer noopener';}else document.querySelector('[data-view="vault"]').addEventListener('click',event=>{event.preventDefault();message('The independent Vault origin is not configured in this build.',true);});

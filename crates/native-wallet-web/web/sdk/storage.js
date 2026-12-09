@@ -1,28 +1,47 @@
 export const FORMAT = 'siworld-native-wallet-backup';
 export const MAX_BACKUP = 70 * 1024;
 export const DB_NAME = 'siworld-native-v1';
-// Remember only an opaque local record ID. Wallet names remain encrypted.
+export const DEFAULT_AUTO_LOCK_MINUTES = 30;
+export const AUTO_LOCK_MINUTES = Object.freeze([0, 5, 15, 30, 60, 240]);
+export function normalizeAutoLockMinutes(value) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return DEFAULT_AUTO_LOCK_MINUTES;
+    value = Number(trimmed);
+  }
+  return typeof value === 'number' && Number.isInteger(value) && AUTO_LOCK_MINUTES.includes(value)
+    ? value
+    : DEFAULT_AUTO_LOCK_MINUTES;
+}
+// Remember only non-secret local preferences. Wallet names remain encrypted.
 // A separate database keeps older wallet builds able to open the vault store.
-export async function selectedWallet(id) {
+async function preference(key, value, fallback) {
   let db;
   try {
     db = await new Promise((resolve, reject) => {
       const request = indexedDB.open(DB_NAME + '-preferences', 1);
       request.onupgradeneeded = () => request.result.createObjectStore('selection');
       request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(new Error('Wallet selection is unavailable.'));
+      request.onerror = () => reject(new Error('Local preference storage is unavailable.'));
     });
     return await new Promise((resolve, reject) => {
-      const tx = db.transaction('selection', id === undefined ? 'readonly' : 'readwrite');
+      const tx = db.transaction('selection', value === undefined ? 'readonly' : 'readwrite');
       const store = tx.objectStore('selection');
-      const request = id === undefined ? store.get('wallet') : store.put(id, 'wallet');
-      let value = '';
-      request.onsuccess = () => { value = id === undefined ? request.result || '' : id; };
-      tx.oncomplete = () => resolve(value);
-      tx.onabort = tx.onerror = () => reject(new Error('Wallet selection was not saved.'));
+      const request = value === undefined ? store.get(key) : store.put(value, key);
+      let stored = fallback;
+      request.onsuccess = () => { stored = value === undefined ? (request.result ?? fallback) : value; };
+      tx.oncomplete = () => resolve(stored);
+      tx.onabort = tx.onerror = () => reject(new Error('Local preference was not saved.'));
     });
-  } catch { return id || ''; }
+  } catch { return value === undefined ? fallback : value; }
   finally { db?.close(); }
+}
+export function selectedWallet(id) {
+  return preference('wallet', id, '');
+}
+export async function autoLockMinutes(minutes) {
+  const next = minutes === undefined ? undefined : normalizeAutoLockMinutes(minutes);
+  return normalizeAutoLockMinutes(await preference('auto_lock_minutes', next, DEFAULT_AUTO_LOCK_MINUTES));
 }
 export function savedWalletLabel(record) {
   return `Encrypted wallet ${record.id} · account ${record.account}`;

@@ -3,17 +3,23 @@
 ((root) => {
   "use strict";
   function create(now = () => performance.now()) {
-    let epoch = 0, active = false, idle = 0, maximum = 0;
+    let epoch = 0, active = false, idle = 0, maximum = 0, idleDuration = 1800000;
     const pending = new Set();
     function invalidate() { epoch++; active=false; idle=maximum=0; for(const c of pending)c.abort(); pending.clear(); }
     function alive() { return active && now()<idle && now()<maximum; }
     return Object.freeze({
-      activate() { invalidate(); active=true;maximum=now()+3600000;idle=now()+600000;return epoch; },
+      activate(idleMs = 1800000, maxMs = 3600000) {
+        invalidate(); active=true;
+        idleDuration=Math.min(idleMs,maxMs);
+        maximum=now()+maxMs;
+        idle=now()+idleDuration;
+        return epoch;
+      },
       invalidate, alive, epoch:()=>epoch,
       capture(login=false) { const controller=new AbortController();pending.add(controller);return {epoch,controller,login}; },
       current(ticket) { return ticket.epoch===epoch && (ticket.login || alive()); },
       finish(ticket) { pending.delete(ticket.controller); },
-      renew() { if(alive())idle=Math.min(now()+600000,maximum); },
+      renew() { if(alive())idle=Math.min(now()+idleDuration,maximum); },
       remaining() { return alive()?Math.max(0,Math.min(idle,maximum)-now()):0; },
       accepts(value) { return alive() && value && value.__walletEpoch===epoch; }
     });
@@ -212,12 +218,22 @@
     catch (error) { if (!error.sessionChanged) { clearDrafts(); clearBalances(); message(error.message); phase("error", error.message); } }
     finally { busy = false; }
   }
+  function describeDuration(seconds) {
+    if (seconds % 3600 === 0) return `${seconds / 3600}-hour`;
+    if (seconds % 60 === 0) return `${seconds / 60}-minute`;
+    return `${seconds}-second`;
+  }
   $("login-form").addEventListener("submit", event => {
     event.preventDefault();
     return action(async () => {
-      const token = $("token").value; unauthenticate();
-      const state = await post("/api/login", {token});
-      guard.activate(); csrf = state.csrf; scheduleExpiry(); instance = state.instance_id;
+      const token = $("token").value;
+      const idleSeconds = Number($("session-timeout")?.value) || 1800;
+      unauthenticate();
+      const state = await post("/api/login", {token, idle_seconds: idleSeconds});
+      const activeIdle = Number.isSafeInteger(state.idle_seconds) ? state.idle_seconds : idleSeconds;
+      const activeMax = Number.isSafeInteger(state.session_seconds) ? state.session_seconds : Math.max(3600, activeIdle);
+      guard.activate(activeIdle * 1000, activeMax * 1000); csrf = state.csrf; scheduleExpiry(); instance = state.instance_id;
+      if ($("session-policy")) $("session-policy").textContent = `${describeDuration(activeIdle)} inactivity lock; ${describeDuration(activeMax)} maximum session. Closing a tab does not instantly stop the local process.`;
       $("login-panel").hidden = true; $("private-panel").hidden = false;
       $("wallet-panel").hidden = miner; $("miner-panel").hidden = !miner;
       message("Local session authenticated.");

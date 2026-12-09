@@ -189,6 +189,84 @@ fn sessions_require_cookie_csrf_and_expire() {
     ));
 }
 #[test]
+fn sessions_honor_configurable_idle_timeout_and_reject_out_of_range_values() {
+    let d = Directory::new();
+    let (mut server, token) = configured_server(&d);
+    assert_eq!(
+        server
+            .handle(request(
+                "/api/login",
+                json!({"token": token, "idle_seconds": 60}),
+                None,
+                None
+            ))
+            .0,
+        400
+    );
+    assert_eq!(
+        server
+            .handle(request(
+                "/api/login",
+                json!({"token": token, "idle_seconds": MAX_IDLE_SECONDS + 1}),
+                None,
+                None
+            ))
+            .0,
+        400
+    );
+    assert_eq!(
+        server
+            .handle(request(
+                "/api/login",
+                json!({"token": token, "idle_seconds": "30m"}),
+                None,
+                None
+            ))
+            .0,
+        400
+    );
+    let (code, _, bytes, cookie) = server.handle(request(
+        "/api/login",
+        json!({"token": token, "idle_seconds": 14400}),
+        None,
+        None,
+    ));
+    assert_eq!(code, 200);
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["idle_seconds"], 14400);
+    assert_eq!(body["session_seconds"], 14400);
+    let csrf = body["csrf"].as_str().unwrap();
+    let cookie = cookie.unwrap();
+    server.session.as_mut().unwrap().touched =
+        Instant::now() - Duration::from_secs(IDLE_SECONDS + 60);
+    assert_eq!(
+        server
+            .handle(request("/api/status", json!({}), Some(&cookie), Some(csrf)))
+            .0,
+        200
+    );
+    assert_eq!(
+        server
+            .handle(request(
+                "/api/unlock",
+                json!({"passphrase": TEST_PASSPHRASE, "idle_seconds": 600}),
+                Some(&cookie),
+                Some(csrf)
+            ))
+            .0,
+        200
+    );
+    assert_eq!(server.session.as_ref().unwrap().idle_seconds, 600);
+    server.session.as_mut().unwrap().touched = Instant::now() - Duration::from_secs(601);
+    assert_eq!(
+        server
+            .handle(request("/api/status", json!({}), Some(&cookie), Some(csrf)))
+            .0,
+        401
+    );
+    assert!(server.wallet.is_none());
+}
+#[test]
 fn readonly_history_never_initializes_or_opens_a_live_writer() {
     let d = Directory::new();
     let p = d.0.join("chain.redb");

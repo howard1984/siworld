@@ -11,7 +11,7 @@
 </head>
 <body>
 <a class="skip" href="#main">Skip to wallet</a>
-<header><a href="wallet.html" class="brand">siworld</a><span class="edition">SIP Wallet / SIP Vault</span><span class="network-badge"><i></i> siworld-eng-1 · Engineering network</span><button id="lock" type="button" disabled>Lock this session ↗</button></header>
+<header><a href="wallet.html" class="brand">siworld</a><span class="edition">SIP Wallet / SIP Vault</span><span class="network-badge"><i></i> siworld-eng-1 · Engineering network</span><div class="auto-lock-control"><label for="auto-lock">Auto-lock</label><select id="auto-lock" aria-label="Auto-lock timeout"><option value="0">When tab hidden</option><option value="5">5 min</option><option value="15">15 min</option><option value="30" selected>30 min</option><option value="60">1 hour</option><option value="240">4 hours</option></select></div><button id="lock" type="button" disabled>Lock this session ↗</button></header>
 <div class="workbench">
 <aside class="rail"><p class="rail-label">YOUR WORKSPACE</p><nav aria-label="Wallet and Vault"><a href="#wallet" data-view="wallet" aria-current="page"><span aria-hidden="true">↗</span> Wallet</a><a href="#vault" data-view="vault"><span aria-hidden="true">▣</span> SIP Vault</a></nav><p class="rail-bottom">Encrypted on this device<br><small>Authenticated compact sync</small></p></aside>
 <main id="main" tabindex="-1">

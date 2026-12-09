@@ -18,7 +18,7 @@
   </section>
   <section class="notice"><strong>Private local wallet view</strong><p id="scope">Open an existing password-protected wallet, then verify and rescan the idle local chain. Confirmed ownership remains visible while rewards await block maturity. Manual transfers normally have no wallet delay; enhanced privacy and background selection use separate local policy.</p><p>Wallet creation, backup recovery, sending and asset issuance are not available in this view. Keep your recovery words offline.</p></section>
   <p id="message" role="status" aria-live="polite">Authenticate this browser session.</p>
-  <section id="login-panel" class="panel"><h1>Open a local session</h1><form id="login-form" autocomplete="off"><label for="token">Local access token</label><input id="token" type="password" autocomplete="off" spellcheck="false" required maxlength="64"><button>Authenticate</button></form></section>
+  <section id="login-panel" class="panel"><h1>Open a local session</h1><form id="login-form" autocomplete="off"><label for="token">Local access token</label><input id="token" type="password" autocomplete="off" spellcheck="false" required maxlength="64"><label for="session-timeout">Auto-lock inactivity timeout</label><select id="session-timeout"><option value="600">10 minutes (1 hour max)</option><option value="1800" selected>30 minutes (1 hour max)</option><option value="3600">1 hour (1 hour max)</option><option value="14400">4 hours (4 hours max)</option></select><button>Authenticate</button></form></section>
   <div id="private-panel" hidden>
     <section id="miner-panel" class="panel" hidden><h2>Mining service</h2><dl id="miner-details"></dl><button id="refresh-miner">Refresh verified export</button><p>This reads the configured service export. Private wallet balances are not included.</p></section>
     <div id="wallet-panel">
@@ -40,7 +40,7 @@
       <section class="panel"><h2>Unlock schedule</h2><p id="next-unlock"></p><div id="tranches"></div><p>Voyager rewards and the first Holder reward note require 24-block maturity. Holder's four scheduled notes unlock at their respective block heights. Consensus unlock heights always apply. A local randomized delay applies to background selection when enabled, and to manual transfers only with enhanced privacy.</p><p>Estimated dates follow the block target interval. Accepted height determines consensus eligibility.</p></section>
       <section class="panel"><h2>Receive</h2><label for="address">Payment address (canonical bytes in hexadecimal)</label><textarea id="address" rows="3" readonly spellcheck="false"></textarea><button id="copy-address" disabled>Copy address</button></section>
     </div>
-    <section class="panel"><h2>Local session</h2><p>10-minute inactivity lock; 1-hour maximum session. Closing a tab does not instantly stop the local process.</p><button id="shutdown" class="secondary">Lock and stop this wallet service</button></section>
+    <section class="panel"><h2>Local session</h2><p id="session-policy">30-minute inactivity lock; 1-hour maximum session. Closing a tab does not instantly stop the local process.</p><button id="shutdown" class="secondary">Lock and stop this wallet service</button></section>
   </div>
 </main></body>
 </html>
