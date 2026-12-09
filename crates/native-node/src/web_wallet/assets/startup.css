@@ -1,9 +1,9 @@
 :root {
-  --startup-bg: #0b0d10;
-  --startup-line: #292e35;
-  --startup-text: #f2f2f3;
-  --startup-muted: #a2a6af;
-  --startup-red: #e62c37;
+  --startup-bg: #14161b;
+  --startup-line: rgba(255, 255, 255, 0.1);
+  --startup-text: #f4f5f7;
+  --startup-muted: #aeb5c4;
+  --startup-red: #c72328;
   --startup-fast: 180ms;
   --startup-cycle: 5.8s;
 }
@@ -22,8 +22,8 @@
 .startup-brand { display: flex; align-items: center; gap: 15px; }
 .startup-brand svg { width: 39px; height: 39px; }
 .startup-wordmark { font-size: 25px; font-weight: 650; letter-spacing: .18em; }
-.startup-edition { color: var(--startup-muted); font-size: 10px; letter-spacing: .16em; text-transform: uppercase; }
-.startup-pill { font-size: 10px; border: 1px solid #563036; color: #ff9da4; border-radius: 100px; padding: 7px 11px; letter-spacing: .09em; }
+.startup-edition { color: var(--startup-muted); font-size: 12px; letter-spacing: .12em; text-transform: uppercase; }
+.startup-pill { font-size: 12px; border: 1px solid rgba(199, 35, 40, 0.45); color: #ff9da4; border-radius: 100px; padding: 6px 12px; letter-spacing: .08em; }
 .startup-visual { margin: 12px auto 0; max-width: 650px; }
 .startup-visual svg { width: 100%; display: block; overflow: visible; }
 .startup-ribs { stroke: #4c525b; stroke-width: 1; }
@@ -50,18 +50,18 @@
 .startup-parcel[data-tone="dark"] .parcel-front { fill: #3c202b; }
 .startup-parcel[data-tone="dark"] .parcel-side { fill: #291a24; }
 .startup-scan { opacity: .25; animation: scan-cycle var(--startup-cycle) ease-in-out infinite; }
-.startup-caption { margin: 0 0 25px; color: var(--startup-muted); font-size: 11px; letter-spacing: .14em; text-align: center; }
+.startup-caption { margin: 0 0 25px; color: var(--startup-muted); font-size: 12px; letter-spacing: .12em; text-align: center; }
 [data-startup-label] { font-size: 20px; font-weight: 550; margin-bottom: 7px; }
 [data-startup-detail] { color: var(--startup-muted); font-size: 13px; line-height: 1.6; margin-top: 0; min-height: 2em; }
 [data-startup-steps] { display: grid; grid-template-columns: repeat(4,1fr); list-style: none; gap: 10px; padding: 0; margin: 26px 0 0; }
-[data-startup-steps] li { border-top: 2px solid #2b3038; padding-top: 12px; color: #9ba0a9; font-size: 11px; line-height: 1.6; }
-[data-startup-steps] li::before { content: attr(data-number); display: block; font: 11px ui-monospace, monospace; color: #8b909a; margin-bottom: 6px; }
-[data-startup-steps] li[data-state="done"] { border-color: #9c2434; color: #f2f2f3; }
-[data-startup-steps] li[data-state="active"] { border-color: var(--startup-red); color: white; }
+[data-startup-steps] li { border-top: 2px solid #2b3038; padding-top: 12px; color: #aeb5c4; font-size: 12px; line-height: 1.6; }
+[data-startup-steps] li::before { content: attr(data-number); display: block; font: 12px ui-monospace, monospace; color: #939cad; margin-bottom: 6px; }
+[data-startup-steps] li[data-state="done"] { border-color: #9c2434; color: #f4f5f7; }
+[data-startup-steps] li[data-state="active"] { border-color: var(--startup-red); color: #fff; }
 [data-startup-steps] li[data-state="error"] { border-color: #ff9da4; color: #ff9da4; }
-.startup-footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 26px; color: var(--startup-muted); font: 10px ui-monospace, monospace; }
-.startup-toggle { color: #d8dbe0; background: transparent; border: 1px solid #3d424a; border-radius: 6px; padding: 8px 10px; font: inherit; cursor: pointer; }
-.startup-toggle:focus-visible { outline: 2px solid #ff8d96; outline-offset: 3px; }
+.startup-footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 26px; color: var(--startup-muted); font: 12px ui-monospace, monospace; }
+.startup-toggle { color: #d8dbe0; background: transparent; border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 7px; padding: 8px 12px; font: inherit; cursor: pointer; }
+.startup-toggle:focus-visible { outline: 2px solid #4da3ff; outline-offset: 2px; }
 #startup-stage[data-motion="paused"] .startup-parcel,
 #startup-stage[data-motion="paused"] .startup-scan,
 #startup-stage[data-state="error"] .startup-parcel,
