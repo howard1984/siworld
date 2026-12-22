@@ -84,9 +84,11 @@ Download packages from the [official downloads page](https://siworld.io/sivault.
 
 | Package | SHA-256 |
 | --- | --- |
-| SIVault 0.1.1 for macOS arm64 | `7d803513237a9bd33e035612c1ff6e2d85b798c0a42c17cc20eea691db1c5228` |
-| SIWORLD Miner 0.1.0 for Linux AArch64 | `1815bacee1d59f390b9c24044d32a499b08091045d181a43b1d4ae139f5ff10a` |
-| SIWORLD Miner 0.1.0 for Linux x86-64 | `70702e938507fba646623a6fc9c19800055f6b09c4b3910daae5734a69af7b2a` |
+| SIVault 0.1.4 for macOS arm64 | `PENDING_MACOS_0_1_4_SHA256` |
+| SIVault 0.1.4 for Windows | `PENDING_WINDOWS_0_1_4_SHA256` |
+| SIWORLD Miner 0.1.2 for Linux x86-64 baseline | `75de7af78dae32bc004f381fcda8603bfc10bc327debb0b6a0c1fb2bbe7b8f78` |
+| SIWORLD Miner 0.1.2 for Linux x86-64-v3 | `d6ca7660e20e6480dc4f9b854994702679a739d1079d32ab11cfea41ff535fbb` |
+| SIWORLD Miner 0.1.2 for Linux AArch64 | `7b36c5333f7fbb89e5f348816c3f8148796d7847587fb4ce49957b0743c98d37` |
 
 ## Security and license
 
