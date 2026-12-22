@@ -10,9 +10,9 @@ the wallet core and engine, and the protocol and interface documentation.
 
 Status: public testnet.
 
-The public node and library source in this branch is the earlier 0.1.0
-source snapshot. The package versions below are distributed separately
-through the official download page.
+At the publication of these package notes, the public node and library
+source was the earlier 0.1.0 snapshot. The package versions below are
+distributed separately through the official download page.
 
 [![CI](https://github.com/howard1984/siworld/actions/workflows/ci.yml/badge.svg)](https://github.com/howard1984/siworld/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
@@ -80,7 +80,7 @@ network and genesis identifiers and [Run a node](docs/guides/run-a-node.md)
 for verification and synchronization.
 
 The public wallets support ordinary SIP transfers using full receiving
-addresses. Asset issuance is unavailable in the public wallets.
+addresses. SIVault 0.1.4 also supports verified short addresses. Asset issuance is unavailable in the public wallets.
 
 ## Downloads
 
@@ -88,8 +88,8 @@ Download packages from the [official downloads page](https://siworld.io/sivault.
 
 | Package | SHA-256 |
 | --- | --- |
-| SIVault 0.1.4 for macOS arm64 | `PENDING_MACOS_0_1_4_SHA256` |
-| SIVault 0.1.4 for Windows | `PENDING_WINDOWS_0_1_4_SHA256` |
+| SIVault 0.1.4 for macOS arm64 | `ca4524890f8ef55b2a14b1ebcb2416620d19459762f5bec9a5c83b0c4cfcdc1b` |
+| SIVault 0.1.4 for Windows | `885004fcf8e499dc009eb73e39b77bbdcd1cf426da915d5ec83ab65a72ce0292` |
 | SIWORLD Miner 0.1.2 for Linux x86-64 baseline | `75de7af78dae32bc004f381fcda8603bfc10bc327debb0b6a0c1fb2bbe7b8f78` |
 | SIWORLD Miner 0.1.2 for Linux x86-64-v3 | `d6ca7660e20e6480dc4f9b854994702679a739d1079d32ab11cfea41ff535fbb` |
 | SIWORLD Miner 0.1.2 for Linux AArch64 | `7b36c5333f7fbb89e5f348816c3f8148796d7847587fb4ce49957b0743c98d37` |

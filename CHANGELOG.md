@@ -27,9 +27,9 @@ and uses [Semantic Versioning](https://semver.org/).
 ### SIVault 0.1.4 for macOS and Windows
 
 - Preserves scan progress and resumes interrupted synchronization.
-- Shows each day's payment history in a single list.
+- Shows the complete transaction history, grouped by day.
 - Supports short-address registration and transfers.
-- Enables automatic updates after one manual upgrade to this version.
+- Includes an updater for later releases. Install this version manually.
 
 ### SIWORLD Miner 0.1.2 for Linux
 
