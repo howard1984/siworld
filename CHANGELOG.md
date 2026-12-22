@@ -21,3 +21,19 @@ and uses [Semantic Versioning](https://semver.org/).
 
 - Superseded specifications, duplicate documentation, and historical deployment notes.
 - Obsolete deployment, resource qualification, and reporting tools.
+
+## Client packages — 2026-12-22
+
+### SIVault 0.1.4 for macOS and Windows
+
+- Preserves scan progress and resumes interrupted synchronization.
+- Shows each day's payment history in a single list.
+- Supports short-address registration and transfers.
+- Enables automatic updates after one manual upgrade to this version.
+
+### SIWORLD Miner 0.1.2 for Linux
+
+- Batches receipt persistence and contiguous header synchronization.
+- Improves checkpoint handling when a node is behind.
+
+Packages and checksums are listed on the [official downloads page](https://siworld.io/sivault.html).

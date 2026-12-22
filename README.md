@@ -10,6 +10,10 @@ the wallet core and engine, and the protocol and interface documentation.
 
 Status: public testnet.
 
+The public node and library source in this branch is the earlier 0.1.0
+source snapshot. The package versions below are distributed separately
+through the official download page.
+
 [![CI](https://github.com/howard1984/siworld/actions/workflows/ci.yml/badge.svg)](https://github.com/howard1984/siworld/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
