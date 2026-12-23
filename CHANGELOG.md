@@ -22,6 +22,25 @@ and uses [Semantic Versioning](https://semver.org/).
 - Superseded specifications, duplicate documentation, and historical deployment notes.
 - Obsolete deployment, resource qualification, and reporting tools.
 
+## Client packages — 2026-12-23
+
+### SIVault 0.1.6 for macOS and Windows
+
+- Uses the same synchronization and mining engine as Linux miner 0.1.4.
+- Requires mining to be stopped and SIVault to be closed before an upgrade.
+
+### SIWORLD Miner 0.1.4 for Linux
+
+- Keeps mining during short network forks.
+- Checks only the new headers of a competing branch.
+- Restarts faster when the local chain is already in sync.
+- Resumes mining after a temporary shortage of reserved memory.
+- Removes chain copies that are no longer needed.
+
+SIVault 0.1.5 and Linux miner 0.1.3, released earlier the same day, synchronize
+again from a signed checkpoint when saved data is far behind the network, and
+skip synchronization sources that lag behind it.
+
 ## Client packages — 2026-12-22
 
 ### SIVault 0.1.4 for macOS and Windows
