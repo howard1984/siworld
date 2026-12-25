@@ -62,6 +62,9 @@ MINER_FILES = {
     "crates/miner-cli/packaging/siworld-miner.service",
     "release/README.md", "release/update-root.rs", "release/update-root.sha256",
 }
+EXPLORER_FILES = {
+    "README.md", "worker.mjs", "wrangler.example.json", "test/worker.test.mjs", "test/fixture.json",
+}
 CRATES = {
     "core", "crypto", "poseidon2", "state", "circuits", "consensus",
     "storage", "prover", "node", "native-node", "bench-stark", "native-proof", "bench-d8", "bench-multi-asset",
@@ -79,6 +82,8 @@ def allowed(path):
         return False
     if len(path.parts) == 1:
         return name in ROOT_FILES
+    if path.parts[0] == "explorer-api":
+        return path.relative_to("explorer-api").as_posix() in EXPLORER_FILES
     if path.parts[0] == "docs":
         return path.relative_to("docs").as_posix() in DOCUMENTS
     if name in {".cargo/config.toml", "scripts/bench/prover-launcher.rs",

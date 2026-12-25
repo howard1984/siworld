@@ -1,0 +1,28 @@
+{
+  "name": "explorer-api",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-10-01",
+  "vars": {
+    "EXPLORER_ORIGIN": "https://explorer-data.example",
+    "WALLET_SERVICES": "https://wallet-1.example,https://wallet-2.example",
+    "SITE_HOSTS": "explorer.example"
+  },
+  "ratelimits": [
+    {
+      "name": "EXPLORER_READ",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 30,
+        "period": 10
+      }
+    },
+    {
+      "name": "RECEIPT_READ",
+      "namespace_id": "1002",
+      "simple": {
+        "limit": 120,
+        "period": 10
+      }
+    }
+  ]
+}

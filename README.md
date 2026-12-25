@@ -72,12 +72,24 @@ See [Contributing](CONTRIBUTING.md#validation) for test and lint commands.
 | STARK circuits, prover, and verifier | Yes |
 | Wallet core and engine | Yes |
 | Linux miner command-line program | Yes |
+| Public data API | Yes |
 | SIVault desktop application for macOS and Windows | No |
 | Web wallet interface and website | No |
 
 Owner-only test harnesses and operating tools are also omitted. The desktop and
 web wallets use the engine published here. Their interface source is not
 public.
+
+## Integration
+
+| Task | Start here |
+| --- | --- |
+| Integrate deposits and withdrawals | [Exchange integration guide](docs/guides/exchange-integration.md) |
+| Check whether a deposit is final, or read the supply | [Public data API](docs/interfaces/explorer-data.md) |
+| Run your own node | [Run a node](docs/guides/run-a-node.md) |
+| Validate deposit addresses | [Addresses and wallets](docs/specs/09-addresses-and-wallets.md) |
+| Look up the network ID, genesis, and units | [Parameters](docs/reference/parameters.md) |
+| Review the exchange wallet pilot | [Exchange API](docs/interfaces/exchange-api.md) |
 
 ## Repository layout
 
@@ -88,6 +100,7 @@ public.
 | [`crates/bench-multi-asset/`](crates/bench-multi-asset/) | Native transaction, issuance, and settlement proof relations |
 | [`crates/miner-cli/`](crates/miner-cli/) | Linux miner command-line program |
 | [`crates/native-wallet-engine/`](crates/native-wallet-engine/) | Wallet state, transaction construction, and light verification |
+| [`explorer-api/`](explorer-api/README.md) | Read-only public data API |
 | [`docs/`](docs/README.md) | Whitepaper, specifications, operator guides, and parameter reference |
 | [`crates/native-proof/`](crates/native-proof/) | Native proof building blocks and recursive proof benchmarks |
 | [`scripts/ci/`](scripts/ci/) | Offline validation and check selection |

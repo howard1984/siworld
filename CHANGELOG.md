@@ -14,6 +14,9 @@ and uses [Semantic Versioning](https://semver.org/).
 - Source for the Linux miner command-line program, the short-address directory
   client, and the update policy library.
 - A README table of published and unpublished components.
+- Source for the public data API, with documentation for the status,
+  transactions, supply, and header resources.
+- A README integration index.
 
 ### Changed
 

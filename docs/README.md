@@ -40,7 +40,7 @@ network and genesis identifiers.
 | [Wallet API](interfaces/wallet-api.md) | Node-to-wallet framing, reads, submission, and verification |
 | [Exchange API](interfaces/exchange-api.md) | Pilot wallet interface and reconciliation |
 | [Short-address directory](interfaces/short-address-directory.md) | Recipient mapping, publication, and mirror verification |
-| [Explorer data](interfaces/explorer-data.md) | Public snapshots, pinned block lookup, and statistics |
+| [Explorer data](interfaces/explorer-data.md) | Finality, transactions by block, supply, and public snapshots |
 
 ## Security and reference
 
