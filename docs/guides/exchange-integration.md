@@ -38,7 +38,8 @@ its availability.
 4. **Settle a deposit.** Keep provisional inclusions separate. Check that
    the accepted checkpoint covers the authenticated inclusion before
    crediting the account. Deduplicate by network, statement identifier,
-   and output index.
+   and output index. The [public data API](../interfaces/explorer-data.md#check-a-deposit)
+   reports the transaction IDs and finality of a block as a second source.
 5. **Construct a withdrawal.** Verify the recipient, asset, amount, input
    maturity, fee tier, and change locally. Persist the exact signed packet
    and statement identifier against one withdrawal ID before submission.
