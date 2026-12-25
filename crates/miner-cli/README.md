@@ -20,8 +20,10 @@ which requires the approved release inputs described in the
 
 ## Network profile
 
-`src/linux/public-network.json` contains the network identifier, genesis, and
-checkpoint public keys. Its `bootstrap` list is empty in this repository. A
-build needs three pinned bootstrap records before it can start. Each record
-holds the `endpoint`, `fingerprint`, and `descriptor` that the official miner
-writes to its peer configuration.
+`src/linux/public-network.json` contains the public testnet identifier, genesis,
+checkpoint public keys, and three pinned bootstrap nodes. It is the profile
+embedded in the official Linux packages. Check it in your build with:
+
+```sh
+siworld-miner config verify-network
+```
