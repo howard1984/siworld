@@ -15,6 +15,14 @@ impl Drop for ConnectedLane {
     fn drop(&mut self) {
         if let Ok(mut status) = self.status.inner.lock() {
             status.lanes.remove(&(self.peer, self.lane as u8));
+            if self.lane == Lane::Bodies
+                && status
+                    .body_sessions
+                    .get(&self.peer)
+                    .is_some_and(|&(_, session)| session == self.session_id)
+            {
+                status.body_sessions.remove(&self.peer);
+            }
         }
         if self.lane == Lane::Headers {
             self.headers.disconnected(self.peer);
@@ -30,7 +38,19 @@ pub(super) fn lane_session(
     shared: &Arc<Shared>,
 ) -> Result<(), String> {
     let fingerprint = peer.peer();
-    if inbound_open.is_none()
+    let initiator = inbound_open.is_none();
+    let Some((generation, features)) = shared.network.lane_parent(fingerprint)? else {
+        if let Some(request) = inbound_open {
+            peer.send_unavailable(request, lane.reserved_height())
+                .map_err(|_| "optional lane decline failed")?;
+        }
+        return Ok(());
+    };
+    if peer.is_mesh_session() {
+        peer.set_mesh_features(features)
+            .map_err(|_| "main mesh features differ")?;
+    }
+    if initiator
         && !peer
             .open_lane(1, lane)
             .map_err(|_| "optional lane opening rejected")?
@@ -39,7 +59,12 @@ pub(super) fn lane_session(
         // applies if a pinned peer temporarily cannot admit another socket.
         return Ok(());
     }
-    let Some(ordinal) = shared.network.admit_lane(fingerprint, lane)? else {
+    let Some(ordinal) = if initiator {
+        shared.network.admit_outbound_lane(fingerprint, lane)
+    } else {
+        shared.network.admit_lane(fingerprint, lane)
+    }?
+    else {
         if let Some(request) = inbound_open {
             peer.send_unavailable(request, lane.reserved_height())
                 .map_err(|_| "optional lane decline failed")?;
@@ -58,11 +83,19 @@ pub(super) fn lane_session(
         peer.accept_lane(request, lane)
             .map_err(|_| "optional lane acceptance failed")?;
     }
+    if lane == Lane::Bodies
+        && !shared.network.register_body_session(
+            fingerprint,
+            generation,
+            peer.propagation_session_id(),
+        )?
+    {
+        return Ok(());
+    }
     peer.observe_connection(_connected.ordinal);
-    let initiator = inbound_open.is_none();
     match lane {
-        Lane::Headers => headers(&mut peer, initiator, shared),
-        Lane::Bodies => bodies(&mut peer, initiator, shared),
+        Lane::Headers => headers(&mut peer, initiator, generation, shared),
+        Lane::Bodies => bodies(&mut peer, initiator, generation, shared),
     }
 }
 fn pause(shared: &Shared, millis: u64) {
@@ -76,13 +109,17 @@ fn pause(shared: &Shared, millis: u64) {
 fn headers(
     peer: &mut Peer<p2p::NativeTlsChannel>,
     initiator: bool,
+    generation: u64,
     shared: &Shared,
 ) -> Result<(), String> {
     let mut sequence = 1u64;
     let mut header_rate = HeaderRate::new(Instant::now());
     while !shared.cancel.is_cancelled() {
         if !peer.ready_for_cycle()
-            || !shared.network.has_session(peer.peer())?
+            || !shared
+                .network
+                .lane_parent(peer.peer())?
+                .is_some_and(|(current, _)| current == generation)
             || (peer.is_mesh_session()
                 && !shared
                     .network
@@ -96,15 +133,9 @@ fn headers(
             sequence = sequence
                 .checked_add(1)
                 .ok_or("header lane sequence exhausted")?;
-            let outgoing = if peer.is_mesh_session() {
-                shared.headers.outgoing_headers(peer.peer(), true)?
-            } else {
-                shared.headers.outgoing(peer.peer())?
-            };
-            peer.send_headers(sequence, &outgoing)
-                .map_err(|_| "header lane transmission failed")?;
-            for header in &outgoing {
-                shared.block_events.header_forwarded(header);
+            let outgoing = send_header_batch(peer, shared, sequence)?;
+            for header in outgoing {
+                shared.block_events.header_forwarded(&header);
             }
             let (request, incoming) = peer
                 .receive_headers()
@@ -126,20 +157,45 @@ fn headers(
             }
             sequence = request;
             admit_headers(peer, shared, &mut header_rate, incoming)?;
-            let outgoing = if peer.is_mesh_session() {
-                shared.headers.outgoing_headers(peer.peer(), true)?
-            } else {
-                shared.headers.outgoing(peer.peer())?
-            };
-            peer.send_headers(request, &outgoing)
-                .map_err(|_| "header lane response failed")?;
-            for header in &outgoing {
-                shared.block_events.header_forwarded(header);
+            let outgoing = send_header_batch(peer, shared, request)?;
+            for header in outgoing {
+                shared.block_events.header_forwarded(&header);
             }
         }
         pause(shared, 50);
     }
     Ok(())
+}
+
+fn send_header_batch(
+    peer: &mut Peer<p2p::NativeTlsChannel>,
+    shared: &Shared,
+    request: u64,
+) -> Result<Vec<crate::eng2::header::Header>, String> {
+    if peer.is_mesh_session() && peer.announcements_supported() {
+        let announcements = shared.headers.outgoing_announcements(peer.peer())?;
+        if !announcements.is_empty() {
+            let headers = announcements
+                .iter()
+                .map(|item| item.header.clone())
+                .collect();
+            peer.send_announcements(
+                request,
+                &announcements,
+                &p2p::Deadline::new(Duration::from_secs(2)),
+            )
+            .map_err(|_| "header announcement transmission failed")?;
+            return Ok(headers);
+        }
+    }
+    let outgoing = if peer.is_mesh_session() {
+        shared.headers.outgoing_headers(peer.peer(), true)?
+    } else {
+        shared.headers.outgoing(peer.peer())?
+    };
+    peer.send_headers(request, &outgoing)
+        .map_err(|_| "header lane transmission failed")?;
+    Ok(outgoing)
 }
 struct HeaderRate {
     started: Instant,
@@ -224,6 +280,7 @@ fn admit_headers(
 fn bodies(
     peer: &mut Peer<p2p::NativeTlsChannel>,
     initiator: bool,
+    generation: u64,
     shared: &Shared,
 ) -> Result<(), String> {
     let mut outgoing = 1u64;
@@ -231,7 +288,10 @@ fn bodies(
     let mut source_announced = false;
     while !shared.cancel.is_cancelled() {
         if !peer.ready_for_cycle()
-            || !shared.network.has_session(peer.peer())?
+            || !shared
+                .network
+                .lane_parent(peer.peer())?
+                .is_some_and(|(current, _)| current == generation)
             || (peer.is_mesh_session()
                 && !shared
                     .network
@@ -256,12 +316,27 @@ fn bodies(
     }
     Ok(())
 }
+fn body_lane_source<S: std::io::Read + std::io::Write>(
+    peer: &Peer<S>,
+    shared: &Shared,
+) -> Result<super::super::transfers::BodyLaneSource, String> {
+    shared
+        .network
+        .current_body_source(
+            peer.peer(),
+            peer.propagation_session_id(),
+            peer.is_mesh_session(),
+        )?
+        .ok_or_else(|| "body lane authentication is no longer current".into())
+}
+
 fn pull_one(
     peer: &mut Peer<p2p::NativeTlsChannel>,
     shared: &Shared,
     sequence: &mut u64,
     source_announced: &mut bool,
 ) -> Result<(), String> {
+    body_lane_source(peer, shared)?;
     *sequence = sequence
         .checked_add(1)
         .ok_or("body lane sequence exhausted")?;
@@ -287,6 +362,7 @@ fn pull_one(
         if !miner && pieces::offer(peer, shared, *sequence)? {
             return Ok(());
         }
+        let source = body_lane_source(peer, shared)?;
         if let Some(download) = shared.headers.download_preferred(
             peer.peer(),
             p2p::BodyMode::Pieces,
@@ -297,8 +373,12 @@ fn pull_one(
                 &download.header,
                 &download.deadline,
                 shared.headers.body_policy().max_body_bytes,
+                source,
             )?;
             let validation = shared.transfers.capture(shared, &download);
+            if body_lane_source(peer, shared)? != source {
+                return Err("body lane changed before metadata request".into());
+            }
             let metadata = peer.fetch_propagation_metadata_at(
                 *sequence,
                 &download.header,
@@ -317,19 +397,23 @@ fn pull_one(
                     )?;
                     return Ok(());
                 }
+                Err(p2p::Error::Unavailable) => {
+                    let block = download.header.id().map_err(|_| "body identity rejected")?;
+                    if let Some(wait) = peer.body_busy_remaining(block, Instant::now()) {
+                        shared.headers.body_source_busy(peer.peer(), block, wait)?;
+                        return Ok(());
+                    }
+                    return Err("piece metadata unavailable".into());
+                }
                 Err(_) => return Err("piece metadata interrupted or rejected".into()),
             };
-            shared.transfers.insert(
-                download,
-                metadata,
-                ledger,
-                validation,
-                peer.propagation_session_id(),
-                shared,
-            )?;
+            shared
+                .transfers
+                .insert(download, metadata, ledger, validation, source, shared)?;
             return Ok(());
         }
     }
+    let source = body_lane_source(peer, shared)?;
     if let Some(mut download) = shared.headers.download_preferred(
         peer.peer(),
         p2p::BodyMode::Legacy,
@@ -337,6 +421,9 @@ fn pull_one(
         &shared.network.body_sources()?,
     )? {
         let path = shared.headers.path(&download.header)?;
+        if body_lane_source(peer, shared)? != source {
+            return Err("body lane changed before body request".into());
+        }
         let ownership = download.take_ownership()?;
         let received = peer.fetch_body_owned(
             *sequence,
@@ -347,6 +434,12 @@ fn pull_one(
         // Preserve every actual attempt, including partial reads and failures,
         // before an error can close this independently authenticated lane.
         let (timing, overwritten) = peer.take_fetch_observation();
+        if peer.is_mesh_session() {
+            shared
+                .network
+                .mesh_guard
+                .note_timed_download(peer.peer(), timing);
+        }
         shared
             .block_events
             .body_fetch(peer.peer(), &download.header, timing, overwritten);
@@ -368,10 +461,12 @@ fn pull_one(
                 path,
             });
         } else {
-            shared.headers.body_missing(
-                peer.peer(),
-                download.header.id().map_err(|_| "body identity rejected")?,
-            )?;
+            let block = download.header.id().map_err(|_| "body identity rejected")?;
+            if let Some(wait) = peer.body_busy_remaining(block, Instant::now()) {
+                shared.headers.body_source_busy(peer.peer(), block, wait)?;
+            } else {
+                shared.headers.body_missing(peer.peer(), block)?;
+            }
         }
     } else {
         refresh_body_tip(peer, &shared.headers, *sequence)?;
@@ -408,6 +503,7 @@ fn serve_turn<S: std::io::Read + std::io::Write>(
         300
     };
     receive_turn(peer, sequence, receipt_ceiling, |peer, request, message| {
+        let source = body_lane_source(peer, shared)?;
         match message {
             Request::Header {
                 height: crate::eng2::transport::propagation::CAPABILITY_HEIGHT,
@@ -421,6 +517,7 @@ fn serve_turn<S: std::io::Read + std::io::Write>(
                 request,
                 message,
                 peer.application_totals().received - before.received,
+                source,
             )?,
             Request::GetTip => {
                 let (height, id) = shared.headers.tip()?;
@@ -428,13 +525,17 @@ fn serve_turn<S: std::io::Read + std::io::Write>(
                     .map_err(|_| "body lane heartbeat failed")?;
             }
             Request::Body { height, id } => {
-                if let Some(cached) = shared.headers.local_body(height, id)? {
+                if !peer.is_mesh_session()
+                    && let Some(cached) = shared.headers.local_body(height, id)?
+                {
                     let _charge = peer
                         .reserve_body(cached.length())
                         .map_err(|_| "local body serving budget unavailable")?;
+                    body_lane_source(peer, shared)?;
                     peer.send_body(request, cached.header(), cached.body())
                         .map_err(|_| "local body serving failed")?;
                 } else {
+                    body_lane_source(peer, shared)?;
                     network::serve(peer, &shared.owner, request, Request::Body { height, id })
                         .map_err(|_| "body lane serving failed")?;
                 }
@@ -460,10 +561,10 @@ fn receive_turn<S: std::io::Read + std::io::Write>(
     {
         return Err("body lane sequence differs".into());
     }
-    *sequence = request;
     let started = Instant::now();
     let before = peer.application_totals().sent;
     serve(peer, request, message)?;
+    *sequence = request;
     if peer.is_mesh_session() {
         let sent = peer.application_totals().sent.saturating_sub(before);
         return peer

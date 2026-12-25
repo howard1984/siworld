@@ -1001,7 +1001,6 @@ fn public_record(
 
 /// Verify bounded idle history without initialization, repair or writes.
 /// These limits protect a local wallet scan and are not consensus limits.
-#[cfg(test)]
 pub(crate) fn read_only_history(
     path: &Path,
     config: Config,

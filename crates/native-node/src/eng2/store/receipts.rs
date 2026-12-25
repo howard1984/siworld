@@ -123,6 +123,7 @@ impl Store {
         height: u64,
         offset: u64,
         maximum: usize,
+        requested: Option<crate::eng2::bootstrap::Descriptor>,
     ) -> Result<Option<crate::eng2::bootstrap::Chunk>, String> {
         use crate::eng2::bootstrap::{Chunk, Descriptor, MAX_CHUNK_BYTES};
         use redb::ReadableDatabase;
@@ -153,8 +154,19 @@ impl Store {
             .map_err(|_| "bootstrap receipt digest read failed")?
             .ok_or("bootstrap receipt digest missing")?;
         let bytes = bytes.value();
-        let digest = *blake3::hash(bytes).as_bytes();
-        if bytes.is_empty() || bytes.len() > codec::MAX_RECEIPT_BYTES || expected.value() != digest
+        let descriptor = Descriptor {
+            length: bytes.len() as u64,
+            digest: expected
+                .value()
+                .try_into()
+                .map_err(|_| "bootstrap receipt stored digest width differs")?,
+        };
+        if requested.is_some_and(|requested| requested != descriptor) {
+            return Ok(None);
+        }
+        if bytes.is_empty()
+            || bytes.len() > codec::MAX_RECEIPT_BYTES
+            || descriptor.digest != *blake3::hash(bytes).as_bytes()
         {
             return Err("bootstrap receipt stored digest or size differs".into());
         }
@@ -165,10 +177,7 @@ impl Store {
         }
         let end = offset.saturating_add(maximum).min(bytes.len());
         Ok(Some(Chunk {
-            descriptor: Descriptor {
-                length: bytes.len() as u64,
-                digest,
-            },
+            descriptor,
             bytes: bytes[offset..end].to_vec(),
         }))
     }
@@ -177,7 +186,7 @@ impl Store {
         height: u64,
     ) -> Result<Option<crate::eng2::bootstrap::Descriptor>, String> {
         Ok(self
-            .permanent_receipt_chunk(height, 0, 0)?
+            .permanent_receipt_chunk(height, 0, 0, None)?
             .map(|chunk| chunk.descriptor))
     }
     /// Explicit bounded backfill, also usable immediately after native acceptance.

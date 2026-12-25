@@ -58,6 +58,8 @@ mod restoration_tests;
 mod rollback;
 pub use rollback::{RETAINED_STATES as ROLLBACK_RETAINED_STATES, RollbackPoint};
 
+pub(super) const CHAIN_DATABASE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("eng2-canonical-meta-v1");
 const BLOCKS: TableDefinition<u64, &[u8]> = TableDefinition::new("eng2-canonical-blocks-v1");
 const INDEX: TableDefinition<u64, &[u8]> = TableDefinition::new("eng2-canonical-index-v1");
@@ -656,6 +658,7 @@ impl Store {
         let backend = redb::backends::FileBackend::new(file)
             .map_err(|_| "versioned database backend unavailable")?;
         let database = Database::builder()
+            .set_cache_size(CHAIN_DATABASE_CACHE_BYTES)
             .create_with_backend(backend)
             .map_err(|_| "versioned database creation failed")?;
         let engine = Engine::new(genesis, limits)?;
@@ -707,6 +710,88 @@ impl Store {
             owner_fault: None,
         })
     }
+    #[cfg(all(unix, feature = "linux-miner"))]
+    pub(in crate::eng2) fn inspect_legacy_height_zero(
+        path: &Path,
+        genesis: &Genesis,
+        limits: Limits,
+        staged_import: bool,
+        authenticated_selector: bool,
+    ) -> Result<bool, String> {
+        let database = Database::builder()
+            .set_cache_size(CHAIN_DATABASE_CACHE_BYTES)
+            .open_read_only(path)
+            .map_err(
+                |_| "cannot open the store without repair or while another writer is active",
+            )?;
+        let txn = database.begin_read().map_err(|_| "cannot read the store")?;
+        let meta = txn
+            .open_table(META)
+            .map_err(|_| "missing canonical metadata")?;
+        let encoded = genesis.encode()?;
+        if meta
+            .get("genesis")
+            .map_err(|_| "cannot read store genesis")?
+            .is_none_or(|value| value.value() != encoded.as_slice())
+        {
+            return Err("the store belongs to a different or unknown genesis".into());
+        }
+        let persisted = meta
+            .get("head")
+            .map_err(|_| "cannot read the store head")?
+            .ok_or("missing canonical head")?;
+        let bytes = persisted.value();
+        if bytes.len() != 72 {
+            return Err("malformed canonical head".into());
+        }
+        if bytes[..8] != [0; 8] {
+            return Ok(false);
+        }
+        let decoded = Genesis::decode(&encoded)?;
+        let engine = Engine::new(decoded, limits)?;
+        if bytes != head(&engine, [0; 32]).as_slice()
+            || !txn
+                .open_table(BLOCKS)
+                .map_err(|_| "missing canonical block table")?
+                .is_empty()
+                .map_err(|_| "cannot read canonical block table")?
+            || !txn
+                .open_table(INDEX)
+                .map_err(|_| "missing canonical index")?
+                .is_empty()
+                .map_err(|_| "cannot read canonical index")?
+        {
+            return Err("height zero does not match the empty genesis state".into());
+        }
+        let bare = meta.len().map_err(|_| "cannot count canonical metadata")? == 2
+            && txn
+                .list_tables()
+                .map_err(|_| "cannot inspect store tables")?
+                .count()
+                == 3
+            && txn
+                .list_multimap_tables()
+                .map_err(|_| "cannot inspect store tables")?
+                .next()
+                .is_none();
+        if bare && !authenticated_selector {
+            return Ok(true);
+        }
+        if staged_import {
+            return Err("staged import contains data beyond a freshly initialized store".into());
+        }
+        let identity = crate::identity::NativeIdentity::load(
+            path.parent().ok_or("missing store directory")?,
+            &genesis.peer_binding(),
+        )
+        .map_err(|_| "cannot read the existing restart identity")?;
+        let state = observation::authenticate(&txn, Genesis::decode(&encoded)?, limits, &identity)?;
+        if state.imported_prefix != 0 {
+            return Err("height-zero store contains a signed import marker".into());
+        }
+        Ok(true)
+    }
+
     /// Independently reconstruct every committed block and execution root and
     /// rebuild its compact index in the same explicit audit. Malformed,
     /// mismatched, empty or incomplete existing files are rejected atomically.
@@ -761,6 +846,7 @@ impl Store {
         let backend = redb::backends::FileBackend::new(file)
             .map_err(|_| "versioned database backend unavailable")?;
         let mut builder = Database::builder();
+        builder.set_cache_size(CHAIN_DATABASE_CACHE_BYTES);
         builder.set_repair_callback(|session| session.abort());
         let database = builder
             .create_with_backend(backend)
@@ -935,6 +1021,7 @@ impl Store {
         let backend = redb::backends::FileBackend::new(file)
             .map_err(|_| "versioned restart backend unavailable")?;
         let mut builder = Database::builder();
+        builder.set_cache_size(CHAIN_DATABASE_CACHE_BYTES);
         builder.set_repair_callback(|session| session.abort());
         let database = builder
             .create_with_backend(backend)
@@ -1397,6 +1484,7 @@ impl Store {
         verifier: &NativeVerifier,
         timing: &mut super::accept_observation::ValidationTiming,
         receipts: Option<&super::native_pipeline::CandidateReceipts>,
+        on_staged: impl FnOnce(&Engine, &super::execution::StagedBlock),
         #[cfg(all(test, unix, feature = "eng2-rehearsal"))] trace: Option<(
             &super::driver::stage_trace::Binding,
             bool,
@@ -1424,6 +1512,7 @@ impl Store {
             span.finish(end.duration_since(start), staged.is_ok());
         }
         let staged = staged?;
+        on_staged(&self.engine, &staged);
         // This unchanged writer may fail before or after the durable commit.
         // Such an error has no native token and no unchanged-chain assertion.
         self.append_staged(header, body, staged)
@@ -1974,6 +2063,43 @@ mod tests {
         )
         .unwrap()
     }
+    #[cfg(all(unix, feature = "linux-miner"))]
+    #[test]
+    fn legacy_bootstrap_leaves_positive_or_wrong_genesis_store_untouched() {
+        let directory = private_directory("legacy-h0-head-gate");
+        let path = directory.join("chain.redb");
+        let expected = genesis();
+        let chain = crate::eng2::resident::limits().chain;
+        let store = Store::create(&path, genesis(), chain).unwrap();
+        let mut positive_head = head(store.engine(), [0; 32]);
+        positive_head[0] = 1;
+        let mut txn = store.database.begin_write().unwrap();
+        txn.set_quick_repair(true);
+        txn.open_table(META)
+            .unwrap()
+            .insert("head", positive_head.as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        drop(store);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!Store::inspect_legacy_height_zero(&path, &expected, chain, false, false).unwrap());
+
+        let state = crate::eng2::snapshot::tests::bootstrap_for([2; 32]);
+        let wrong = Genesis::seal(
+            state.chain.config.clone(),
+            state.governance.clone(),
+            FeeMode::LegacyMiner,
+        )
+        .unwrap();
+        assert!(
+            Store::inspect_legacy_height_zero(&path, &wrong, chain, false, false)
+                .unwrap_err()
+                .contains("different or unknown genesis")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        fs_remove_fixture(directory);
+    }
+
     fn private_directory(label: &str) -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let directory = std::env::temp_dir().canonicalize().unwrap().join(format!(

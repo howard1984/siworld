@@ -192,6 +192,32 @@ impl crate::p2p::Session<NativeTlsChannel> {
         let io = self.channel.stream.get_ref().0;
         (io.incoming.bytes as u64, io.outgoing.bytes as u64)
     }
+    /// Optional connection correlation after admission. This exporter has its
+    /// own label and is never used for authentication or application keys.
+    #[cfg(all(feature = "eng2-runtime", feature = "eng2-rehearsal"))]
+    pub(crate) fn bootstrap_body_trace_id(&self) -> Option<[u8; 16]> {
+        const LABEL: &[u8] = b"siworld native bootstrap body trace v1";
+        let mut material = zeroize::Zeroizing::new([0; 32]);
+        match &self.channel.stream {
+            TlsStream::Client(stream) => {
+                stream
+                    .get_ref()
+                    .1
+                    .export_keying_material(material.as_mut(), LABEL, None)
+            }
+            TlsStream::Server(stream) => {
+                stream
+                    .get_ref()
+                    .1
+                    .export_keying_material(material.as_mut(), LABEL, None)
+            }
+        }
+        .ok()?;
+        blake3::hash(material.as_ref()).as_bytes()[..16]
+            .try_into()
+            .ok()
+    }
+
     pub(crate) fn ready_for_cycle(&self) -> bool {
         const CYCLE_WIRE_BYTES: usize = 488 * 1024 * 1024;
         const CYCLE_RECORDS: usize = 65536;

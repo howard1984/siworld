@@ -193,6 +193,38 @@ fn owner_state_machine_discovers_all_raw_materials_without_canonical_adoption() 
     assert_eq!(canonical.engine().state().height(), 0);
     assert_eq!(discovery.usage().requests, 6);
     assert_eq!(discovery.usage().headers, 3);
+    // A second tip on the same ancestry costs one header check, not a repeat
+    // of every header back to genesis under the owner lock.
+    #[cfg(feature = "eng2-runtime")]
+    {
+        let mut sibling = records[2].0.clone();
+        sibling.nonce = 1;
+        let id = sibling.id().unwrap();
+        let DiscoveryAction::Header(request) = discovery
+            .next_headers(&mut branches, &canonical, (3, id), [9; 32], now)
+            .unwrap()
+        else {
+            panic!("unknown competing tip expected")
+        };
+        discovery.received(request, Some(sibling), now + 1).unwrap();
+        let checked = || crate::eng2::proof_of_work::VERIFIED.with(std::cell::Cell::get);
+        let before = checked();
+        assert!(matches!(
+            discovery
+                .next_headers(&mut branches, &canonical, (3, id), [9; 32], now + 2)
+                .unwrap(),
+            DiscoveryAction::Ready
+        ));
+        assert_eq!(checked() - before, 1);
+        assert_eq!(
+            branches.entry(id).unwrap().unwrap().cumulative_work,
+            branches
+                .entry(records[2].0.id().unwrap())
+                .unwrap()
+                .unwrap()
+                .cumulative_work
+        );
+    }
 }
 
 #[test]

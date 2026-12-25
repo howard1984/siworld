@@ -14,6 +14,25 @@ fn message(binding: &Binding, digest: Hash) -> Vec<u8> {
     bytes
 }
 impl NativeIdentity {
+    /// A local-only cache tag, disjoint from public identity and storage signatures.
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn bootstrap_header_cache_tag(
+        &self,
+        context: &Hash,
+        id: &Hash,
+        record: &[u8],
+    ) -> Hash {
+        let key = Zeroizing::new(blake3::derive_key(
+            "siworld native identity header cache key v1",
+            self.ed25519.as_bytes(),
+        ));
+        let mut hasher = blake3::Hasher::new_keyed(&key);
+        hasher.update(context);
+        hasher.update(id);
+        hasher.update(record);
+        *hasher.finalize().as_bytes()
+    }
+
     pub(crate) fn seal_local_storage(&self, digest: Hash) -> Result<[u8; SEAL_BYTES], Error> {
         let message = message(&self.binding, digest);
         let mut result = [0; SEAL_BYTES];

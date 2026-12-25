@@ -14,6 +14,7 @@ const MAX_REQUEST_BYTES: usize = MAX_BUNDLE_BYTES + 2048;
 const MAX_RESULT_BYTES: usize = 2048;
 const REQUEST: &str = "request.json";
 const RESULT: &str = "result.json";
+const TEMPLATE_REFRESH: &str = "template-refresh-v1";
 
 fn exact(value: &Value, fields: &[&str]) -> Result<(), String> {
     if value.as_object().is_some_and(|object| {
@@ -151,6 +152,7 @@ pub(super) struct Mailbox {
     run: String,
     network: Hash,
     genesis: Hash,
+    refresh_templates: bool,
     error: Mutex<Option<&'static str>>,
 }
 impl Mailbox {
@@ -161,8 +163,11 @@ impl Mailbox {
         genesis: Hash,
     ) -> Result<Self, String> {
         hash(run)?;
+        let files = io::Files::open(directory)?;
+        let refresh_templates = files.read(TEMPLATE_REFRESH, 0)?;
         let value = Self {
-            files: io::Files::open(directory)?,
+            files,
+            refresh_templates: refresh_templates.is_some(),
             run: run.into(),
             network,
             genesis,
@@ -193,6 +198,20 @@ impl Mailbox {
             *error = Some("local_operations_unavailable");
         }
     }
+    pub(super) fn refresh_templates(&self) -> bool {
+        self.refresh_templates
+    }
+    pub(super) fn refresh_requested(&self) -> bool {
+        self.refresh_templates
+            && self
+                .files
+                .present(REQUEST, MAX_REQUEST_BYTES)
+                .unwrap_or_else(|_| {
+                    self.alarm();
+                    false
+                })
+    }
+
     fn write_result(
         &self,
         id: &str,
@@ -321,6 +340,23 @@ impl Mailbox {
     }
 }
 
+/// Set the owner-local mining opt-in used by the next resident run.
+pub fn set_template_refresh(
+    directory: &Path,
+    expected: &str,
+    enabled: bool,
+) -> Result<Value, String> {
+    load_genesis(directory, expected)?;
+    let files = io::Files::open(directory)?;
+    let _lock = files.lock()?;
+    if enabled {
+        files.replace(TEMPLATE_REFRESH, b"", 0)?;
+    } else {
+        files.remove(TEMPLATE_REFRESH, 0)?;
+    }
+    Ok(json!({"enabled_on_next_run": enabled}))
+}
+
 pub fn submit(
     directory: &Path,
     public_bundle: &Path,
@@ -371,9 +407,9 @@ pub fn submit(
     }
     if let Some(bytes) = files.read(RESULT, MAX_RESULT_BYTES)? {
         let result = canonical(&bytes, MAX_RESULT_BYTES)?;
-        if result["run_id"] == run
-            && matches!(result["outcome"].as_str(), Some("queued" | "preparing"))
-        {
+        // A queued result without a request is an interrupted enqueue.
+        // Consumption always records preparing before removing the request.
+        if result["run_id"] == run && result["outcome"] == "preparing" {
             return Err("operations request is already active".into());
         }
     }
@@ -397,9 +433,12 @@ pub fn result(directory: &Path, run: &str) -> Result<Value, String> {
     let bytes = files
         .read(RESULT, MAX_RESULT_BYTES)?
         .ok_or("operations result unavailable")?;
-    let result = canonical(&bytes, MAX_RESULT_BYTES)?;
+    let mut result = canonical(&bytes, MAX_RESULT_BYTES)?;
     if result["run_id"] != run {
         return Err("operations result belongs to another run".into());
+    }
+    if result["outcome"] == "queued" && !files.present(REQUEST, MAX_REQUEST_BYTES)? {
+        result["outcome"] = json!("interrupted");
     }
     Ok(result)
 }

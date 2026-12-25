@@ -11,6 +11,11 @@ use crate::eng2::{
     store::Store,
 };
 use crate::wire::Hash;
+use siworld_core::pow;
+
+/// Longest owner-lock hold for checking the headers of one competing branch.
+#[cfg(feature = "eng2-runtime")]
+const QUALIFICATION_SLICE: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub(crate) fn resident_limits() -> Limits {
     Limits {
@@ -29,6 +34,8 @@ pub struct Discovery {
     ledger: Ledger,
     body_budget: crate::p2p::Budget,
     body_scope: crate::p2p::BodyScope,
+    /// Recent branch tips dropped because they claim less work than ours.
+    lighter: std::collections::VecDeque<(Hash, pow::Work)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -64,7 +71,14 @@ impl Discovery {
             ledger,
             body_budget,
             body_scope,
+            lighter: std::collections::VecDeque::new(),
         })
+    }
+    pub(crate) fn claimed_work(&self, tip: Hash) -> Option<pow::Work> {
+        self.lighter
+            .iter()
+            .find(|(known, _)| *known == tip)
+            .map(|(_, work)| *work)
     }
     pub(crate) fn uses_budget(&self, budget: &crate::p2p::Budget) -> bool {
         budget.owns_body_scope(&self.body_scope)
@@ -82,6 +96,19 @@ impl Discovery {
                 .advance_body_window(&advance)
                 .map_err(|_| "body accounting window renewal rejected")?;
         }
+        Ok(())
+    }
+    /// Forget failed searches and downloads so every source can be asked again.
+    /// Running downloads keep their place and their limits.
+    pub(crate) fn restart(&mut self, now_ms: u64) -> Result<(), String> {
+        let advance = self
+            .ledger
+            .restart_body_window(now_ms)
+            .map_err(|e| e.to_string())?;
+        self.body_budget
+            .restart_body_window(&advance)
+            .map_err(|_| "body accounting window restart rejected")?;
+        self.lighter.clear();
         Ok(())
     }
     pub fn usage(&self) -> Usage {
@@ -156,7 +183,6 @@ impl Discovery {
             &|_| Ok(false),
         )
     }
-    #[allow(clippy::too_many_arguments)]
     fn next_kind(
         &mut self,
         branches: &mut BranchStore,
@@ -276,22 +302,75 @@ impl Discovery {
             if count > branches.rules.max_headers {
                 return Ok(DiscoveryAction::Deferred);
             }
-            let mut headers = Vec::new();
-            headers
-                .try_reserve_exact(count)
-                .map_err(|_| "discovery prefix reservation failed")?;
-            for height in 1..=cursor.height {
-                headers.push(canonical.header(height)?);
-            }
-            headers.extend(path.iter().cloned());
-            let qualified = VerifiedHeaders::verify(branches.rules.clone(), headers)
-                .map_err(|_| "discovered branch complete header qualification rejected")?;
+            // Every accepted canonical header is already in the archive with its
+            // checked cumulative work. Only the headers after the common ancestor
+            // still need checking; repeating the whole chain for each competing
+            // tip would hold the owner lock for minutes.
             #[cfg(feature = "eng2-runtime")]
-            if mesh_floor.is_some_and(|floor| qualified.cumulative_work() < floor) {
-                self.ledger.candidates.remove(&remote.1);
-                return Ok(DiscoveryAction::Deferred);
+            let ancestor_work = if cursor.height == 0 {
+                Some(pow::Work::zero())
+            } else {
+                branches
+                    .entry(cursor.id)?
+                    .filter(|entry| {
+                        entry.status != Status::Invalid && entry.header.height == cursor.height
+                    })
+                    .map(|entry| entry.cumulative_work)
+            };
+            #[cfg(not(feature = "eng2-runtime"))]
+            let ancestor_work: Option<pow::Work> = None;
+            #[cfg(feature = "eng2-runtime")]
+            if let (Some(floor), Some(ancestor)) = (mesh_floor, ancestor_work) {
+                // The claimed targets are checked below. A branch that claims too
+                // little work is dropped before any hash is computed for it.
+                let claimed = path.iter().try_fold(ancestor, |work, header| {
+                    work.checked_add(pow::block_work(&header.target))
+                });
+                if claimed.is_none_or(|work| work < floor) {
+                    if let Some(work) = claimed {
+                        self.lighter.retain(|(tip, _)| *tip != remote.1);
+                        if self.lighter.len() >= 16 {
+                            self.lighter.pop_front();
+                        }
+                        self.lighter.push_back((remote.1, work));
+                    }
+                    self.ledger.candidates.remove(&remote.1);
+                    return Ok(DiscoveryAction::Deferred);
+                }
             }
-            branches.retain_verified_headers(&qualified)?;
+            if ancestor_work.is_some() {
+                #[cfg(feature = "eng2-runtime")]
+                {
+                    let started = std::time::Instant::now();
+                    for header in &path {
+                        // Checked headers stay in the archive, so a long branch
+                        // continues in the next round without repeating work.
+                        if started.elapsed() >= QUALIFICATION_SLICE {
+                            return Ok(DiscoveryAction::Deferred);
+                        }
+                        if !branches.retain_incremental_header(header)? {
+                            return Err("discovered branch header ancestry unavailable".into());
+                        }
+                    }
+                }
+            } else {
+                let mut headers = Vec::new();
+                headers
+                    .try_reserve_exact(count)
+                    .map_err(|_| "discovery prefix reservation failed")?;
+                for height in 1..=cursor.height {
+                    headers.push(canonical.header(height)?);
+                }
+                headers.extend(path.iter().cloned());
+                let qualified = VerifiedHeaders::verify(branches.rules.clone(), headers)
+                    .map_err(|_| "discovered branch complete header qualification rejected")?;
+                #[cfg(feature = "eng2-runtime")]
+                if mesh_floor.is_some_and(|floor| qualified.cumulative_work() < floor) {
+                    self.ledger.candidates.remove(&remote.1);
+                    return Ok(DiscoveryAction::Deferred);
+                }
+                branches.retain_verified_headers(&qualified)?;
+            }
             self.ledger.candidates.get_mut(&remote.1).unwrap().qualified = true;
         }
         #[cfg(feature = "eng2-runtime")]

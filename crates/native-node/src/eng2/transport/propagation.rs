@@ -32,11 +32,50 @@ const CAPABILITY: u8 = 0x45;
 const OFFER: u8 = 0x46;
 const CREDIT: u8 = 0x47;
 
+/// A bounded observation of completed piece payload I/O on one session.
+#[derive(Clone, Copy)]
+pub(crate) struct PieceIo {
+    pub(crate) first_start: Instant,
+    pub(crate) first: Instant,
+    pub(crate) last: Instant,
+    pub(crate) minimum: usize,
+    pub(crate) maximum: usize,
+    pub(crate) pieces: usize,
+    pub(crate) bytes: usize,
+}
+
+impl PieceIo {
+    fn observe(
+        span: &mut Option<Self>,
+        index: usize,
+        bytes: usize,
+        started: Instant,
+        now: Instant,
+    ) {
+        let span = span.get_or_insert(Self {
+            first_start: started,
+            first: now,
+            last: now,
+            minimum: index,
+            maximum: index,
+            pieces: 0,
+            bytes: 0,
+        });
+        span.last = now;
+        span.minimum = span.minimum.min(index);
+        span.maximum = span.maximum.max(index);
+        span.pieces += 1;
+        span.bytes += bytes;
+    }
+}
+
 #[cfg(feature = "eng2-runtime")]
 pub(crate) struct MeshPieceRead {
     pub(crate) stall: Duration,
     pub(crate) minimum_rate: Option<(u64, Duration)>,
     pub(crate) stalled: bool,
+    pub(crate) retry_after: Option<Duration>,
+    pub(crate) payload: Option<PieceIo>,
 }
 
 pub(super) fn next_session() -> Result<u64, p2p::Error> {
@@ -426,6 +465,40 @@ impl<S: Read + Write> Peer<S> {
         header: &Header,
         body: &Body,
     ) -> Result<(), p2p::Error> {
+        #[cfg(feature = "eng2-runtime")]
+        let upload = if self.propagation_streaming() {
+            match self.reserve_recent_upload(credit.body_bytes) {
+                Ok(upload) => upload,
+                Err(wait) => {
+                    return self.body_upload_refused(
+                        credit.request,
+                        header.height,
+                        2,
+                        1,
+                        wait,
+                        &credit.deadline,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        self.send_reserved_credit(
+            credit,
+            header,
+            body,
+            #[cfg(feature = "eng2-runtime")]
+            upload,
+        )
+    }
+
+    pub(crate) fn send_reserved_credit(
+        &mut self,
+        credit: Credit,
+        header: &Header,
+        body: &Body,
+        #[cfg(feature = "eng2-runtime")] mut upload: Option<mesh_upload::BodyReservation>,
+    ) -> Result<(), p2p::Error> {
         credit
             .deadline
             .check()
@@ -458,17 +531,19 @@ impl<S: Read + Write> Peer<S> {
                 &descriptor,
                 &authentication::encoded_piece(&encoded, 0).map_err(invalid)?,
                 &credit.deadline,
+                #[cfg(feature = "eng2-runtime")]
+                &mut upload,
             )?;
             for index in 1..pieces(length)? {
-                self.send_application_before(
+                self.send_body_piece(
                     credit.request,
-                    &codec::encode_piece(
-                        credit.block,
-                        index,
-                        &authentication::encoded_piece(&encoded, index).map_err(invalid)?,
-                    )
-                    .map_err(invalid)?,
+                    credit.block,
+                    index,
+                    length,
+                    &authentication::encoded_piece(&encoded, index).map_err(invalid)?,
                     &credit.deadline,
+                    #[cfg(feature = "eng2-runtime")]
+                    &mut upload,
                 )?;
             }
         } else {
@@ -488,6 +563,7 @@ impl<S: Read + Write> Peer<S> {
         descriptor: &[u8],
         first: &[u8],
         deadline: &p2p::Deadline,
+        #[cfg(feature = "eng2-runtime")] upload: &mut Option<mesh_upload::BodyReservation>,
     ) -> Result<(), p2p::Error> {
         let mut start = vec![METADATA, VERSION];
         start.extend_from_slice(&(length as u64).to_le_bytes());
@@ -504,10 +580,40 @@ impl<S: Read + Write> Peer<S> {
             frame.extend_from_slice(part);
             self.send_application_before(request, &frame, deadline)?;
         }
-        self.send_application_before(
+        self.send_body_piece(
             request,
-            &codec::encode_piece(header.id().map_err(invalid)?, 0, first).map_err(invalid)?,
+            header.id().map_err(invalid)?,
+            0,
+            length,
+            first,
             deadline,
+            #[cfg(feature = "eng2-runtime")]
+            upload,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_body_piece(
+        &mut self,
+        request: u64,
+        block: Hash,
+        index: usize,
+        length: usize,
+        piece: &[u8],
+        deadline: &p2p::Deadline,
+        #[cfg(feature = "eng2-runtime")] upload: &mut Option<mesh_upload::BodyReservation>,
+    ) -> Result<(), p2p::Error> {
+        let frame = codec::encode_piece(block, index, piece).map_err(invalid)?;
+        let payload = authentication::body_piece_range(length, index)
+            .map_err(invalid)?
+            .len();
+        self.send_upload_frame(
+            request,
+            &frame,
+            payload,
+            deadline,
+            #[cfg(feature = "eng2-runtime")]
+            upload,
         )
     }
 
@@ -568,6 +674,7 @@ impl<S: Read + Write> Peer<S> {
                     &descriptor,
                     &piece,
                     &deadline,
+                    &mut None,
                 )?;
             } else {
                 self.send_application_before(
@@ -803,6 +910,14 @@ impl<S: Read + Write> Peer<S> {
     ) -> Result<Metadata, p2p::Error> {
         let block = header.id().map_err(invalid)?;
         let (response, start, start_charge) = self.receive_application_before(deadline, 18)?;
+        if response == request && start.first() == Some(&BUSY) {
+            let busy = Busy::decode(&start)?;
+            if !self.retry_busy_supported() || busy.kind != 2 {
+                return Err(p2p::Error::InvalidProtocol);
+            }
+            self.note_busy_body(block, busy.retry_ms);
+            return Err(p2p::Error::Unavailable);
+        }
         if response == request
             && start.len() == 9
             && start[0] == UNAVAILABLE
@@ -978,7 +1093,7 @@ impl<S: Read + Write> Peer<S> {
         transfer: &Mutex<Transfer>,
         ownership: &p2p::BodyClaim,
         observe: &dyn Fn(&Transfer) -> Result<(), p2p::Error>,
-        #[cfg(feature = "eng2-runtime")] mesh: Option<&mut MeshPieceRead>,
+        #[cfg(feature = "eng2-runtime")] mut mesh: Option<&mut MeshPieceRead>,
     ) -> Result<(), p2p::Error> {
         self.with_body_accounting(ownership, |peer| {
             if requests
@@ -1036,6 +1151,8 @@ impl<S: Read + Write> Peer<S> {
                             deadline.clone().with_read_progress(progress)
                         })
                         .until_body_read_complete(completion.clone());
+                    #[cfg(feature = "eng2-runtime")]
+                    let mut payload_started = Instant::now();
                     let (response, frame, _charge) =
                         peer.receive_application_before(&frame_deadline, PIECE_BYTES + 38)?;
                     #[cfg(feature = "eng2-runtime")]
@@ -1046,6 +1163,7 @@ impl<S: Read + Write> Peer<S> {
                     {
                         drop(_charge);
                         let queued_at = Instant::now();
+                        payload_started = queued_at;
                         let queue_deadline = deadline
                             .clone()
                             .capped_at(queued_at + mesh_upload::MAX_QUEUE_WAIT)
@@ -1064,6 +1182,23 @@ impl<S: Read + Write> Peer<S> {
                     } else {
                         (response, frame, _charge)
                     };
+                    #[cfg(feature = "eng2-runtime")]
+                    if frame.first() == Some(&BUSY) {
+                        let busy = Busy::decode(&frame)?;
+                        if index != 0
+                            || response != sequence
+                            || busy.kind != 2
+                            || !peer.retry_busy_supported()
+                        {
+                            return Err(p2p::Error::InvalidProtocol);
+                        }
+                        let limits = mesh.as_deref_mut().ok_or(p2p::Error::InvalidProtocol)?;
+                        let jitter = u32::from(peer.peer()[0]) % 101;
+                        limits.retry_after = Some(Duration::from_millis(u64::from(
+                            busy.retry_ms.saturating_add(jitter).min(60_000),
+                        )));
+                        return Err(p2p::Error::Unavailable);
+                    }
                     if index == 0
                         && response == sequence
                         && frame.len() == 9
@@ -1084,9 +1219,20 @@ impl<S: Read + Write> Peer<S> {
                     // The source's bytes are charged even when authentication or a
                     // stale/duplicate assignment fails. Do not charge them twice.
                     accounted += received;
+                    let now = Instant::now();
                     lock(transfer)?
-                        .received(*assigned, piece.bytes.to_vec(), received, Instant::now())
+                        .received(*assigned, piece.bytes.to_vec(), received, now)
                         .map_err(resource)?;
+                    #[cfg(feature = "eng2-runtime")]
+                    if let Some(limits) = &mut mesh {
+                        PieceIo::observe(
+                            &mut limits.payload,
+                            piece.index,
+                            piece.bytes.len(),
+                            payload_started,
+                            now,
+                        );
+                    }
                     let progress = lock(transfer)?;
                     ownership.received(progress.verified_bytes(), progress.body_bytes())?;
                     observe(&progress)?;
@@ -1094,9 +1240,15 @@ impl<S: Read + Write> Peer<S> {
                 Ok(())
             })();
             #[cfg(feature = "eng2-runtime")]
-            if let Some(limits) = mesh {
-                limits.stalled = progress.is_some_and(|progress| progress.expired());
-            }
+            let accepted_busy = if let Some(limits) = mesh {
+                limits.stalled = limits.retry_after.is_none()
+                    && progress.is_some_and(|progress| progress.expired());
+                limits.retry_after.is_some()
+            } else {
+                false
+            };
+            #[cfg(not(feature = "eng2-runtime"))]
+            let accepted_busy = false;
             if result.is_err() {
                 let partial = peer.session.io_totals().received - before.received - accounted;
                 #[cfg(feature = "eng2-runtime")]
@@ -1108,9 +1260,9 @@ impl<S: Read + Write> Peer<S> {
                     peer.peer(),
                     partial,
                     Instant::now(),
-                    completed_elsewhere || result == Err(p2p::Error::BodyNotFound),
+                    accepted_busy || completed_elsewhere || result == Err(p2p::Error::BodyNotFound),
                 );
-                if result == Err(p2p::Error::BodyNotFound) {
+                if accepted_busy || result == Err(p2p::Error::BodyNotFound) {
                     released.map_err(resource)?;
                 }
             }
@@ -1242,6 +1394,16 @@ impl<S: Read + Write> Peer<S> {
         body: &Body,
         deadline: &p2p::Deadline,
     ) -> Result<(), p2p::Error> {
+        self.write_propagation_metadata(request, header, body, deadline, || Ok(()))
+    }
+    pub(crate) fn write_propagation_metadata(
+        &mut self,
+        request: u64,
+        header: &Header,
+        body: &Body,
+        deadline: &p2p::Deadline,
+        check_source: impl Fn() -> Result<(), p2p::Error>,
+    ) -> Result<(), p2p::Error> {
         if header.network != self.session.binding().network
             || body.network != header.network
             || body.height != header.height
@@ -1259,6 +1421,14 @@ impl<S: Read + Write> Peer<S> {
             .encode(self.policy.max_body_bytes)
             .map_err(invalid)?;
         let indices = framing::index_pieces(body, self.policy).map_err(invalid)?;
+        check_source()?;
+        #[cfg(feature = "eng2-runtime")]
+        let mut upload = match self.reserve_recent_upload(piece_payload_bytes(length, &indices)?) {
+            Ok(upload) => upload,
+            Err(wait) => {
+                return self.body_upload_refused(request, header.height, 2, 1, wait, deadline);
+            }
+        };
         let mut start = vec![METADATA, VERSION];
         start.extend_from_slice(&(length as u64).to_le_bytes());
         start.extend_from_slice(
@@ -1267,20 +1437,28 @@ impl<S: Read + Write> Peer<S> {
                 .to_le_bytes(),
         );
         start.extend_from_slice(&u32::try_from(indices.len()).map_err(invalid)?.to_le_bytes());
+        check_source()?;
         self.send_application_before(request, &start, deadline)?;
         for (index, part) in descriptor.chunks(DESCRIPTOR_CHUNK).enumerate() {
             let mut frame = vec![DESCRIPTOR, VERSION];
             frame.extend_from_slice(&((index * DESCRIPTOR_CHUNK) as u32).to_le_bytes());
             frame.extend_from_slice(part);
+            check_source()?;
             self.send_application_before(request, &frame, deadline)?;
         }
         let block = header.id().map_err(invalid)?;
         for index in indices {
             let piece = authentication::encoded_piece(&encoded, index).map_err(invalid)?;
-            self.send_application_before(
+            check_source()?;
+            self.send_body_piece(
                 request,
-                &codec::encode_piece(block, index, &piece).map_err(invalid)?,
+                block,
+                index,
+                length,
+                &piece,
                 deadline,
+                #[cfg(feature = "eng2-runtime")]
+                &mut upload,
             )?;
         }
         Ok(())
@@ -1313,27 +1491,26 @@ impl<S: Read + Write> Peer<S> {
         body: &Body,
         deadline: &p2p::Deadline,
     ) -> Result<(), p2p::Error> {
+        self.write_propagation_pieces(request, query, header, body, deadline, &mut None, || Ok(()))
+    }
+
+    pub(crate) fn write_propagation_pieces(
+        &mut self,
+        request: u64,
+        query: &codec::Query,
+        header: &Header,
+        body: &Body,
+        deadline: &p2p::Deadline,
+        payload: &mut Option<PieceIo>,
+        check_source: impl Fn() -> Result<(), p2p::Error>,
+    ) -> Result<(), p2p::Error> {
         if query.block != header.id().map_err(invalid)?
             || query.height != header.height
             || header.network != self.session.binding().network
         {
             return Err(p2p::Error::InvalidProtocol);
         }
-        #[cfg(feature = "eng2-runtime")]
-        let _upload = if self.mesh_uploads.is_some() {
-            let Some(permit) = self.mesh_upload_slot(request, deadline)? else {
-                return self.send_unavailable(request, header.height);
-            };
-            Some(permit)
-        } else {
-            None
-        };
         let length = body.encoded_len(self.policy).map_err(invalid)?;
-        let _charge = self.reserve_body(length)?;
-        let encoded = body.encode(self.policy).map_err(invalid)?;
-        header
-            .verify_body(&encoded, self.policy.max_body_bytes)
-            .map_err(invalid)?;
         let count = pieces(length)?;
         if query.pieces.is_empty()
             || query.pieces.len() > count
@@ -1342,16 +1519,68 @@ impl<S: Read + Write> Peer<S> {
         {
             return Err(p2p::Error::InvalidProtocol);
         }
+        check_source()?;
+        #[cfg(feature = "eng2-runtime")]
+        let (_upload, mut reservation) = if let Some((uploads, _)) = self.mesh_uploads.clone() {
+            let Some(permit) = self.mesh_upload_slot(request, deadline)? else {
+                return self.body_upload_refused(
+                    request,
+                    header.height,
+                    2,
+                    2,
+                    Duration::from_secs(1),
+                    deadline,
+                );
+            };
+            let bytes = piece_payload_bytes(length, &query.pieces)?;
+            let reservation = match uploads.reserve(
+                self.peer(),
+                mesh_upload::UploadClass::RecentBlock,
+                bytes,
+                Instant::now(),
+            ) {
+                Ok(reservation) => reservation,
+                Err(retry) => {
+                    return self.body_upload_refused(request, header.height, 2, 1, retry, deadline);
+                }
+            };
+            (Some(permit), Some(reservation))
+        } else {
+            (None, None)
+        };
+        let _charge = self.reserve_body(length)?;
+        let encoded = body.encode(self.policy).map_err(invalid)?;
+        header
+            .verify_body(&encoded, self.policy.max_body_bytes)
+            .map_err(invalid)?;
         for &index in &query.pieces {
             let piece = authentication::encoded_piece(&encoded, index).map_err(invalid)?;
-            self.send_application_before(
+            check_source()?;
+            let started = Instant::now();
+            self.send_body_piece(
                 request,
-                &codec::encode_piece(query.block, index, &piece).map_err(invalid)?,
+                query.block,
+                index,
+                length,
+                &piece,
                 deadline,
+                #[cfg(feature = "eng2-runtime")]
+                &mut reservation,
             )?;
+            PieceIo::observe(payload, index, piece.len(), started, Instant::now());
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "eng2-runtime")]
+fn piece_payload_bytes(length: usize, indices: &[usize]) -> Result<usize, p2p::Error> {
+    indices.iter().try_fold(0usize, |total, &index| {
+        let range = authentication::body_piece_range(length, index).map_err(invalid)?;
+        total
+            .checked_add(range.len())
+            .ok_or(p2p::Error::ResourceExhausted)
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -1359,6 +1588,61 @@ mod tests {
     use super::*;
     use crate::eng2::{genesis::FeeMode, propagation::pipeline::Limits};
     use std::{os::unix::net::UnixStream, thread};
+
+    #[test]
+    fn metadata_and_pieces_recheck_source_at_the_payload_write() {
+        let (genesis, policy, body, header) = fixture();
+        let (channel, _reader) = UnixStream::pair().unwrap();
+        let session = p2p::Session::from_test_channel(
+            channel,
+            genesis.peer_binding(),
+            p2p::Budget::new(256 * 1024 * 1024),
+        );
+        let mut peer = Peer::new(session, &genesis, policy).unwrap();
+        let deadline = p2p::Deadline::new(Duration::from_secs(3));
+        let calls = std::cell::Cell::new(0);
+        let source = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Ok(())
+            } else {
+                Err(p2p::Error::Unavailable)
+            }
+        };
+        assert!(matches!(
+            peer.write_propagation_metadata(1, &header, &body, &deadline, source),
+            Err(p2p::Error::Unavailable)
+        ));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(peer.session.io_totals().sent, 0);
+
+        calls.set(0);
+        let requested = PieceRequest {
+            block: header.id().unwrap(),
+            sequence: 2,
+            piece: 0,
+            peer: peer.peer(),
+            maximum_response_wire: 0,
+        };
+        let wire = codec::encode_query(header.height, &[requested], 1).unwrap();
+        let query = codec::decode_query(&wire, 1).unwrap();
+        let mut payload = None;
+        assert!(matches!(
+            peer.write_propagation_pieces(
+                2,
+                &query,
+                &header,
+                &body,
+                &deadline,
+                &mut payload,
+                source
+            ),
+            Err(p2p::Error::Unavailable)
+        ));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(peer.session.io_totals().sent, 0);
+        assert!(payload.is_none());
+    }
 
     fn fixture() -> (Genesis, Policy, Body, Header) {
         let state = crate::eng2::snapshot::tests::bootstrap();
@@ -1458,6 +1742,98 @@ mod tests {
         ));
         assert!(!client.propagation_streaming());
         worker.join().unwrap();
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    #[test]
+    fn mesh_piece_payload_and_whole_body_share_an_upload_window() {
+        let (genesis, policy, body, header) = fixture();
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut client = peer(a, &genesis, policy, p2p::Budget::default());
+        let mut server = peer(b, &genesis, policy, p2p::Budget::default());
+        let uploads = std::sync::Arc::new(mesh_upload::Uploads::default());
+        let now = Instant::now();
+        let limit = uploads.snapshot(now).unwrap().limit_bytes;
+
+        let length = body.encoded_len(policy).unwrap();
+        let count = pieces(length).unwrap();
+        let last = count - 1;
+        let expected = authentication::body_piece_range(length, last)
+            .unwrap()
+            .len();
+        assert!(expected < PIECE_BYTES);
+        let class = mesh_upload::UploadClass::RecentBlock;
+        let _prior = uploads
+            .reserve([31; 32], class, limit / 2, now)
+            .ok()
+            .unwrap();
+        let _second = uploads
+            .reserve([32; 32], class, limit / 2 - expected, now)
+            .ok()
+            .unwrap();
+
+        let mut request = vec![0x40, 1];
+        request.extend_from_slice(&header.height.to_le_bytes());
+        request.extend_from_slice(&header.id().unwrap());
+        request.extend_from_slice(&1u16.to_le_bytes());
+        request.extend_from_slice(&(last as u32).to_le_bytes());
+        request.extend_from_slice(&1u32.to_le_bytes());
+        let query = codec::decode_query(&request, count).unwrap();
+
+        server.set_mesh_protocol(2);
+        server.bind_mesh_uploads(uploads.clone(), p2p::Cancellation::default());
+        let deadline = p2p::Deadline::new(Duration::from_secs(3));
+        server
+            .send_propagation_pieces_before(1, &query, &header, &body, &deadline)
+            .unwrap();
+        let (id, frame, _) = client.receive().unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(
+            codec::decode_piece(&frame, count).unwrap().bytes.len(),
+            expected
+        );
+        let snapshot = uploads.snapshot(now).unwrap();
+        assert_eq!(snapshot.used_bytes, limit);
+        assert_eq!(snapshot.served_bytes, expected as u64);
+
+        server
+            .send_body_before(2, &header, &body, &deadline)
+            .unwrap();
+        assert!(matches!(
+            client.receive_request().unwrap(),
+            (
+                2,
+                Request::Busy(Busy {
+                    kind: 1,
+                    reason: 1,
+                    ..
+                })
+            )
+        ));
+        server
+            .send_propagation_pieces_before(3, &query, &header, &body, &deadline)
+            .unwrap();
+        assert!(matches!(
+            client.receive_request().unwrap(),
+            (
+                3,
+                Request::Busy(Busy {
+                    kind: 2,
+                    reason: 1,
+                    ..
+                })
+            )
+        ));
+
+        server.set_mesh_features(0).unwrap();
+        server
+            .send_propagation_pieces_before(4, &query, &header, &body, &deadline)
+            .unwrap();
+        let (id, frame, _) = client.receive().unwrap();
+        assert_eq!(id, 4);
+        assert_eq!(frame[0], UNAVAILABLE);
+        assert_eq!(number(&frame[1..]), header.height);
+        assert_eq!(uploads.snapshot(now).unwrap().served_bytes, expected as u64);
     }
 
     #[test]

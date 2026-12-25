@@ -89,6 +89,47 @@ impl Generation {
             id,
         })
     }
+    /// Remove complete chain copies that two or more later switches replaced.
+    /// The selected copy, the one before it and the first database always stay.
+    /// Only regular files with this module's exact name are considered.
+    pub(crate) fn remove_superseded(self, directory: &Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some((number, id)) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("chain-generation-"))
+                .and_then(|name| name.strip_suffix(".redb"))
+                .and_then(|name| name.split_once('-'))
+            else {
+                continue;
+            };
+            if number.len() != 20
+                || !number.bytes().all(|byte| byte.is_ascii_digit())
+                || id.len() != 64
+                || !id
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                continue;
+            }
+            let old = number
+                .parse::<u64>()
+                .ok()
+                .and_then(|number| number.checked_add(1))
+                .is_some_and(|next| next < self.number);
+            if old
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+                && std::fs::remove_file(entry.path()).is_ok()
+            {
+                removed += 1;
+            }
+        }
+        removed
+    }
     pub(crate) fn path(self, directory: &Path) -> PathBuf {
         if self == Self::initial() {
             directory.join("chain.redb")
@@ -340,6 +381,44 @@ impl GenerationControl {
         })
     }
 
+    /// Qualify only the original genesis-only selection, without opening a
+    /// writable database or loading a later generation.
+    #[cfg(feature = "linux-miner")]
+    pub(crate) fn selects_initial_height_zero(
+        directory: &Path,
+        identity: &NativeIdentity,
+    ) -> Result<bool> {
+        let descriptor = descriptor(identity)?;
+        let path = directory.join(CONTROL_FILE);
+        let id = path_file_id(&path)?;
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|_| Error::Storage("generation control metadata unavailable"))?;
+        if metadata.len() == 0 || metadata.len() > MAX_CONTROL_FILE_BYTES {
+            return Err(Error::Invalid(
+                "generation control database length rejected",
+            ));
+        }
+        let database = Database::builder()
+            .set_cache_size(1024 * 1024)
+            .open_read_only(&path)
+            .map_err(|_| Error::Storage("read-only generation control unavailable"))?;
+        let transaction = database
+            .begin_read()
+            .map_err(|_| Error::Storage("generation control read unavailable"))?;
+        let record = read_record(&transaction, &descriptor)?;
+        check_control_path(directory, id)?;
+        if record.generation != Generation::initial() || record.published.height != 0 {
+            return Ok(false);
+        }
+        if record.published.id != descriptor.binding().genesis
+            || !record.published.work.is_zero()
+            || record.floor.is_some()
+        {
+            return Err(Error::Invalid("generation control is not genesis-only"));
+        }
+        Ok(true)
+    }
+
     fn open_with<T>(
         directory: &Path,
         identity: &NativeIdentity,
@@ -352,23 +431,7 @@ impl GenerationControl {
             let transaction = database
                 .begin_read()
                 .map_err(|_| Error::Storage("generation control read unavailable"))?;
-            let table = transaction
-                .open_table(TABLE)
-                .map_err(|_| Error::Invalid("generation control table missing or unreadable"))?;
-            if table
-                .len()
-                .map_err(|_| Error::Storage("generation control count unavailable"))?
-                != 1
-            {
-                return Err(Error::Invalid(
-                    "generation control must contain exactly one selection",
-                ));
-            }
-            let bytes = table
-                .get(KEY)
-                .map_err(|_| Error::Storage("generation control selection unreadable"))?
-                .ok_or(Error::Invalid("generation control selection missing"))?;
-            unseal(&descriptor, bytes.value())?
+            read_record(&transaction, &descriptor)?
         };
         let opened = authenticate(&record, binding)?;
         check_control_path(directory, file_id)?;
@@ -702,6 +765,26 @@ fn unseal(descriptor: &Descriptor, bytes: &[u8]) -> Result<Record> {
     })
 }
 
+fn read_record(transaction: &redb::ReadTransaction, descriptor: &Descriptor) -> Result<Record> {
+    let table = transaction
+        .open_table(TABLE)
+        .map_err(|_| Error::Invalid("generation control table missing or unreadable"))?;
+    if table
+        .len()
+        .map_err(|_| Error::Storage("generation control count unavailable"))?
+        != 1
+    {
+        return Err(Error::Invalid(
+            "generation control must contain exactly one selection",
+        ));
+    }
+    let bytes = table
+        .get(KEY)
+        .map_err(|_| Error::Storage("generation control selection unreadable"))?
+        .ok_or(Error::Invalid("generation control selection missing"))?;
+    unseal(descriptor, bytes.value())
+}
+
 fn immediate(transaction: &mut redb::WriteTransaction) -> Result<()> {
     transaction
         .set_durability(Durability::Immediate)
@@ -831,3 +914,40 @@ fn sync_candidate(path: &Path, view: &impl ChainView) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod superseded_tests {
+    use super::*;
+    #[test]
+    fn only_copies_replaced_twice_are_removed() {
+        let mut entropy = [0; 16];
+        getrandom::fill(&mut entropy).unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("eng2-superseded-{}", crate::local::hex(&entropy)));
+        std::fs::create_dir(&directory).unwrap();
+        let mut current = Generation::initial();
+        std::fs::write(current.path(&directory), b"first").unwrap();
+        let mut paths = Vec::new();
+        for id in 1..=5 {
+            current = current.successor([id; 32]).unwrap();
+            paths.push(current.path(&directory));
+            std::fs::write(paths.last().unwrap(), b"copy").unwrap();
+        }
+        let next = current.successor([9; 32]).unwrap().path(&directory);
+        for path in [
+            next.clone(),
+            directory.join("branches.redb"),
+            directory.join("chain-generation-1-ab.redb"),
+        ] {
+            std::fs::write(path, b"keep").unwrap();
+        }
+        assert_eq!(current.remove_superseded(&directory), 3);
+        assert!(paths[..3].iter().all(|path| !path.exists()));
+        assert!(paths[3..].iter().all(|path| path.exists()));
+        assert!(next.exists() && Generation::initial().path(&directory).exists());
+        assert!(directory.join("branches.redb").exists());
+        assert!(directory.join("chain-generation-1-ab.redb").exists());
+        assert_eq!(current.remove_superseded(&directory), 0);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}

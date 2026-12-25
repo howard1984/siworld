@@ -9,7 +9,7 @@ const READY: u8 = 19;
 const HEADERS: u8 = 20;
 const VERSION: u8 = 1;
 const MAX_HEADERS: usize = 8;
-const MAX_PACKET: usize = 3 + MAX_HEADERS * super::super::header::HEADER_BYTES;
+const MAX_PACKET: usize = 2 + Announcement::MAX_COUNT * (super::super::header::HEADER_BYTES + 36);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
     Headers = 1,
@@ -111,6 +111,20 @@ impl<S: Read + Write> Peer<S> {
     pub fn receive_headers(&mut self) -> Result<(u64, Vec<Header>), p2p::Error> {
         let (request, bytes, _charge) = self
             .receive_application_before(&p2p::Deadline::new(Duration::from_secs(2)), MAX_PACKET)?;
+        if bytes.first() == Some(&super::ANNOUNCE) {
+            if !self.announcements_supported() {
+                return Err(p2p::Error::InvalidProtocol);
+            }
+            let items = super::Announcement::decode_many(&bytes, &self.session.binding().network)?;
+            if items.iter().any(|item| {
+                item.body_len == 0
+                    || usize::try_from(item.body_len).unwrap_or(usize::MAX)
+                        > self.policy.max_body_bytes
+            }) {
+                return Err(p2p::Error::InvalidProtocol);
+            }
+            return Ok((request, items.into_iter().map(|item| item.header).collect()));
+        }
         if bytes.len() < 3
             || bytes[0] != HEADERS
             || bytes[1] != VERSION

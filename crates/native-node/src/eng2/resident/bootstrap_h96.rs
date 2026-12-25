@@ -644,10 +644,29 @@ fn qualification() -> Result<(), String> {
     let first_ms = first_started.elapsed().as_millis();
     let negative = destination.join("corrupt-client");
     client_directory(&negative, &genesis, &source_identity, server.endpoint)?;
-    corrupt_copy(
-        &client.join("signed-bootstrap-quarantine-0"),
-        &negative.join("signed-bootstrap-quarantine-0"),
-    )?;
+    let scopes: Vec<_> = std::fs::read_dir(&client)
+        .map_err(|_| "fixture quarantine directory unavailable")?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("signed-bootstrap-offers-"))
+        })
+        .collect();
+    let [scope] = scopes.as_slice() else {
+        return Err("fixture expected one retained checkpoint scope".into());
+    };
+    let staged: Vec<_> = std::fs::read_dir(scope.path())
+        .map_err(|_| "fixture retained offers unavailable")?
+        .filter_map(Result::ok)
+        .collect();
+    let [offer] = staged.as_slice() else {
+        return Err("fixture expected one retained checkpoint offer".into());
+    };
+    let negative_scope = negative.join(scope.file_name());
+    mkdir(&negative_scope)?;
+    corrupt_copy(&offer.path(), &negative_scope.join(offer.file_name()))?;
     let negative_counts = Arc::new(Mutex::new(Accounting::default()));
     let rejected = bootstrap_signed_observed(
         &negative,

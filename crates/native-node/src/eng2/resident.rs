@@ -23,18 +23,32 @@ mod block_events;
 mod body_admission;
 mod bootstrap;
 mod config;
+#[cfg(unix)]
+mod directory;
+#[cfg(unix)]
+mod directory_lookup;
+pub use config::MAX_PINNED_MESH_PEERS;
 mod fixed_relay;
 mod hashrate;
 pub(crate) mod header_lane;
 mod mesh_address_book;
 mod mesh_checkpoints;
 mod mesh_discovery;
+mod mesh_optional;
 mod mesh_peer_guard;
-mod mesh_policy_exchange;
+pub(in crate::eng2) mod mesh_policy_exchange;
 mod mesh_port_mapping;
+mod mining_accounting;
+mod mining_policy;
+#[cfg(all(target_os = "linux", feature = "linux-miner"))]
+pub use mining_policy::{MiningHold, MiningPolicy};
 mod relay;
 mod transfers;
+#[cfg(all(unix, feature = "linux-miner"))]
+pub use bootstrap::bootstrap_linux_first_start;
 pub use bootstrap::bootstrap_signed;
+#[cfg(all(unix, feature = "linux-miner"))]
+pub mod checkpoint_start;
 #[cfg(unix)]
 pub(crate) mod historical;
 #[cfg(unix)]
@@ -47,10 +61,14 @@ pub use historical::{
     submit as submit_historical, submit_file as submit_historical_file,
 };
 #[cfg(unix)]
-pub use operations::{result as operations_result, submit as submit_operations};
+pub use operations::{
+    result as operations_result, set_template_refresh as set_operations_template_refresh,
+    submit as submit_operations,
+};
 pub(crate) mod peers;
 mod pow_watchdog;
 mod production;
+pub(super) use production::Staging as MiningStaging;
 mod progress_checkpoint;
 mod progress_clock;
 mod progress_runs;
@@ -65,7 +83,8 @@ mod tests;
 
 const MAX_GENESIS_BYTES: usize = 1024 * 1024;
 const MEMORY_BYTES: usize = 1024 * 1024 * 1024;
-const READY_FRESHNESS: Duration = Duration::from_secs(30);
+/// A completed peer round remains useful for one target block interval.
+const READY_FRESHNESS: Duration = Duration::from_secs(300);
 const _: () = assert!(
     peers::diagnostic_storage_bytes() + super::accept_observation::diagnostic_storage_bytes()
         <= 32 * 1024
@@ -187,6 +206,9 @@ fn resume_store(directory: &Path, genesis: Genesis) -> Result<Store, String> {
 
 pub fn restart_check(directory: &Path, expected: &str) -> Result<Value, String> {
     let _lease = service::Lease::acquire(directory)?;
+    // An interrupted checkpoint install may have left the old store archived.
+    #[cfg(all(unix, feature = "linux-miner"))]
+    bootstrap::recover_pending_migration(directory)?;
     let started = Instant::now();
     let store = resume_store(directory, load_genesis(directory, expected)?)?;
     let state_sha256 = restart_state_sha256(&store)?;
@@ -319,6 +341,9 @@ struct ProductionStatus {
     phase: &'static str,
     pow_attempts: u64,
     blocks: u64,
+    mining_accounting: mining_accounting::Accounting,
+    #[cfg(all(target_os = "linux", feature = "linux-miner"))]
+    last_mined: Option<(u64, Option<u64>)>,
     last_pow: Option<Instant>,
     hashrate: hashrate::Hashrate,
     pow_hashes_per_second: Option<u64>,
@@ -327,11 +352,12 @@ struct ProductionStatus {
     deferred_preparation: Option<super::driver::PrepareBlockError>,
     deferred_preparation_count: u64,
     pow_search_threads: Option<usize>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-miner")))]
     randomx_mode: Option<super::producer::mac_mining::Mode>,
     pow_watchdog: pow_watchdog::Watchdog,
     pow_expected: bool,
     last_preparation_failure: Option<super::driver::PrepareBlockError>,
+    template_timing: Option<([u8; 32], u64, block_events::TemplateTiming)>,
 }
 impl ProductionStatus {
     fn publish_hashrate(&self, status: &mut Value, now: Instant) {
@@ -385,10 +411,14 @@ struct Shared {
     cancel: p2p::Cancellation,
     network: Arc<peers::NetworkStatus>,
     production: Mutex<ProductionStatus>,
+    staged_mining: Arc<MiningStaging>,
+    mining_policy: Option<mining_policy::MiningPolicy>,
     checkpoint_observer: Mutex<super::checkpoint_observer::Observer>,
     legacy_checkpoint_peers: std::collections::BTreeSet<Hash>,
     budget: p2p::Budget,
     _pool_charge: p2p::Reservation,
+    #[cfg(unix)]
+    directory: Option<directory::Directory>,
     #[cfg(unix)]
     operations: Option<operations::Mailbox>,
     #[cfg(unix)]
@@ -435,6 +465,27 @@ impl Shared {
             .map_err(|_| "checkpoint observer lock poisoned")?
             .conflicted())
     }
+    fn mining_hold(&self) -> Option<mining_policy::MiningHold> {
+        self.mining_policy
+            .as_ref()
+            .and_then(mining_policy::MiningPolicy::hold)
+    }
+
+    fn check_mining_policy(&self, height: u64) -> Option<mining_policy::MiningHold> {
+        self.mining_policy
+            .as_ref()
+            .and_then(|policy| policy.observe(height))
+    }
+
+    fn observe_mining_head(&self, owner: &Driver) {
+        if self.mining_policy.is_some()
+            && owner.activities_allowed()
+            && let Ok(head) = owner.head()
+        {
+            self.check_mining_policy(head.height);
+        }
+    }
+
     fn mining_ready(&self) -> Result<bool, String> {
         let owner = self
             .owner
@@ -443,7 +494,8 @@ impl Shared {
         let head = owner.head()?;
         Ok(!self.headers.waiting()
             && owner.activities_allowed()
-            && self.network.ready_at((head.height, head.id))?
+            && self.check_mining_policy(head.height).is_none()
+            && self.network.mining_ready_at((head.height, head.id))?
             && !self.checkpoint_blocks_chain(&owner)?)
     }
     fn phase(&self, phase: &'static str) -> Result<(), String> {
@@ -488,11 +540,21 @@ fn export_status(
         Ok(head) => head,
         Err(_) => {
             shared.headers.invalidate_progress_context();
-            if let Ok(mut production) = shared.production.lock() {
-                production.pow_expected = false;
-            }
+            let (attempts, accounting) =
+                shared
+                    .production
+                    .lock()
+                    .map_or((None, Value::Null), |mut production| {
+                        production.pow_expected = false;
+                        (
+                            Some(production.pow_attempts),
+                            production.mining_accounting.json(production.blocks, None),
+                        )
+                    });
             drop(owner);
-            return export_unavailable_status(directory, run_id, started, sequence);
+            return export_unavailable_status(
+                directory, run_id, started, sequence, attempts, accounting,
+            );
         }
     };
     let connections = shared.network.snapshot()?;
@@ -553,13 +615,14 @@ fn export_status(
         .map_err(|_| "resident status lock poisoned")?;
     // Ordinary catch-up can interrupt READY on every peer block. It must
     // not hide a miner whose counter never advances across those intervals.
-    production.pow_expected = mining && !operator_paused;
+    let hold = shared.mining_hold();
+    production.pow_expected = mining && !operator_paused && hold.is_none();
     let stall = production.pow_watchdog.stalled();
     let mut status = json!({
         "schema_version":2,"run_id":run_id,"process_id":std::process::id(),"sequence":sequence,
-        "phase":production.phase,"network_id":crate::local::hex(&head.network),"genesis_id":crate::local::hex(&head.genesis),
+        "phase":if hold.is_some() && production.phase != "stopped" {"update_paused"} else {production.phase},"network_id":crate::local::hex(&head.network),"genesis_id":crate::local::hex(&head.genesis),
         "height":head.height,"tip":crate::local::hex(&head.id),"cumulative_work":head.work.to_string(),
-        "state_available":true,"ready":ready,"sync_status":if !activities_allowed { owner.reorganization_status() } else if conflict && !checkpoint_fork_choice {observer.gate_reason().map(super::checkpoint_observer::Error::code).unwrap_or("checkpoint_current_quorum_conflict")} else if header_error.is_some() {"header_relay_unavailable"} else if header_waiting {"awaiting_validated_parent_state"} else if ready {"caught_up"} else {"waiting_for_current_peer_tip"},
+        "state_available":true,"ready":ready,"sync_status":if !activities_allowed { owner.reorganization_status() } else if conflict && !checkpoint_fork_choice {observer.gate_reason().map(super::checkpoint_observer::Error::code).unwrap_or("checkpoint_current_quorum_conflict")} else if header_error.is_some() {"header_relay_unavailable"} else if header_waiting {"awaiting_validated_parent_state"} else if ready && shared.network.checking_chain((head.height, head.id))? {"checking_current_chain"} else if ready {"caught_up"} else {"waiting_for_current_peer_tip"},
         "header_lanes":connections.header_lanes,"body_lanes":connections.body_lanes,
         "awaiting_validated_parent_state":header_waiting,
         "header_publication_deferred":header_deferred,
@@ -569,23 +632,55 @@ fn export_status(
         "sync_progress":sync_progress,
         "sync_progress_clock":sync_progress_clock,
         "sync_progress_runs":progress_runs,
-        "connections":connections.connections,"last_completed_round_age_ms":connections.last_round_age_ms,
+        "connections":connections.connections,"inbound_connections":connections.inbound_connections,
+        "last_completed_round_age_ms":connections.last_round_age_ms,
         "ready_reason_code":ready_reason_code,
         "completed_rounds":connections.rounds,"inbound_listener":listening,"mining_enabled":mining,
         "pow_attempts":production.pow_attempts,"mined_blocks":production.blocks,
-        "pow_progress_fresh":production.last_pow.is_some_and(|t|t.elapsed()<=READY_FRESHNESS),
+        "pow_progress_fresh":hold.is_none() && production.last_pow.is_some_and(|t|t.elapsed()<=READY_FRESHNESS),
         "padding_ready":owner.padding_count(),"padding_bytes":owner.padding_bytes(),
         "production_failure_stage":production.failure.map(production::Failure::stage),
         "production_failure_code":production.failure.map(production::Failure::code),
         "error_code":production.error,"updated_unix_ms":unix_ms()?,"elapsed_monotonic_ms":started.elapsed().as_millis().to_string(),
         "historical_proof_replay":false
     });
+    let migration_state = bootstrap::migration_state(directory);
+    status["checkpoint_migration"] = json!(migration_state.is_some());
+    status["checkpoint_migration_state"] =
+        migration_state.map_or(Value::Null, |state| json!(state));
+    status["checkpoint_migration_reason"] =
+        migration_state.map_or(Value::Null, |_| json!("lag_above_threshold"));
+    let admitted = production.blocks;
+    status["mining_accounting"] =
+        production
+            .mining_accounting
+            .status(&owner, head.height, head.id, admitted);
     status["pow_search_threads"] = json!(production.pow_search_threads);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-miner")))]
     {
         status["pow_mode"] = json!(production.randomx_mode.map(|mode| mode.name()));
     }
-    production.publish_hashrate(&mut status, Instant::now());
+    #[cfg(all(target_os = "linux", feature = "linux-miner"))]
+    if let Some((height, timestamp)) = production.last_mined {
+        status["last_mined_height"] = json!(height);
+        status["last_mined_unix_ms"] = json!(timestamp);
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-miner"))]
+    if let Some((parent, height, timing)) = production.template_timing {
+        status["template_timing"] = json!({
+            "parent_id": crate::local::hex(&parent), "template_height": height, "stages_us": timing,
+        });
+    }
+    if hold.is_some() {
+        status["pow_hashes_per_second"] = Value::Null;
+        status["pow_hashes_per_second_1m"] = Value::Null;
+        status["pow_hashes_per_second_10m"] = Value::Null;
+    } else {
+        production.publish_hashrate(&mut status, Instant::now());
+    }
+    if shared.mining_policy.is_some() {
+        status["mining_hold_code"] = json!(hold.map(mining_policy::MiningHold::code));
+    }
     status["pow_stall"] = json!(stall.map(|_| "mining_pow_counter_stalled"));
     status["pow_stall_age_ms"] = json!(stall.map(|(age, _)| age));
     status["pow_stall_episode"] = json!(stall.map(|(_, episode)| episode));
@@ -620,6 +715,10 @@ fn export_status(
     status["reorganization_alarm"] = json!(owner.reorganization_alarm());
     status["reorganization_depth_warning"] = json!(owner.reorganization_depth_warning());
     status["reorganization_shared_byte_budget"] = json!(owner.reorganization_memory_diagnostic());
+    #[cfg(unix)]
+    {
+        status["reorganization_last_failure"] = json!(owner.reorganization_last_failure());
+    }
     status["reorganization_depth"] = json!(event.map(|event| event.depth));
     status["reorganization_ancestor_height"] = json!(event.map(|event| event.ancestor_height));
     status["template_generation"] = json!(owner.template_generation());
@@ -629,6 +728,7 @@ fn export_status(
     status["wallet_export_stage"] = json!(wallet_diagnostic.map(|v| v.0));
     status["wallet_export_error"] = json!(wallet_diagnostic.and_then(|v| v.1));
     status["signed_bootstrap_available"] = json!(owner.bootstrap_available());
+    status["signed_bootstrap_prepare_failed"] = json!(owner.bootstrap_refresh_failed());
     status["checkpoint_observation_error"] = json!(
         observer
             .error()
@@ -645,6 +745,14 @@ fn export_status(
         status["isolated_production_control"] = isolated_status;
     }
     status["operations_error"] = json!(operations_error(shared));
+    #[cfg(unix)]
+    if shared
+        .operations
+        .as_ref()
+        .is_some_and(operations::Mailbox::refresh_templates)
+    {
+        status["operations_template_refresh"] = json!(true);
+    }
     status["native_block_events"] = shared.block_events.diagnostic();
     let (enabled, dropped, error) = owner.accept_observation_diagnostic();
     status["native_accept_observation"] = json!({
@@ -657,10 +765,27 @@ fn export_status(
     status["native_accept_observation"]["recent"] = timing["recent"].clone();
     status["native_accept_observation"]["overwritten"] = timing["overwritten"].clone();
     status["peer_round_observation"] = peer_observation.json(started);
+    let upload = shared.network.upload_observation();
+    status["mesh_upload"] = json!(upload);
     if let Some(mesh) = status["peer_round_observation"]["mesh_discovery"].as_object() {
         status["mesh_status"] = json!({
             "neighbors": connections.connections,
             "inbound_reachable": mesh["reachable"],
+            "inbound_limit": mesh["inbound_limit"],
+            "listen_port": mesh["listen_port"],
+            "neighbor_diversity": mesh["neighbor_diversity"],
+            "peer_scoring_enabled": mesh["optional_features"]["peer_scoring"],
+            "data_served_bytes": upload.as_ref().map(|snapshot| snapshot.recent_block_served_bytes),
+            "upload_used_bytes": upload.as_ref().map(|snapshot| snapshot.used_bytes),
+            "upload_budget_bytes": upload.as_ref().map(|snapshot| snapshot.limit_bytes),
+            "port_mapping": {
+                "enabled": mesh["port_mapping_enabled"],
+                "lease": mesh["port_mapping_lease"],
+                "reachable": mesh["port_mapping_reachable"],
+                "failure_code": mesh["port_mapping_failure_code"],
+                "protocol": mesh["port_mapping_protocol"],
+                "external_port": mesh["port_mapping_external_port"],
+            },
             "checkpoint_stalled": peers::checkpoint_stalled(head.height, effective_checkpoint),
             "policy_sequence": mesh["policy_sequence"],
             "upgrade_hint": mesh["policy_upgrade_hint"],
@@ -713,6 +838,13 @@ fn bound_status_observations(status: &mut Value, original_accept: &Value) {
         if status_bytes(status) > 65_536 {
             status.as_object_mut().unwrap().remove("sync_progress_runs");
         }
+        if status_bytes(status) > 65_536
+            && let Some(accounting) = status
+                .get_mut("mining_accounting")
+                .and_then(Value::as_object_mut)
+        {
+            accounting.remove("recent_templates");
+        }
     }
 }
 fn resident_readiness(
@@ -747,6 +879,8 @@ fn export_unavailable_status(
     run_id: &str,
     started: Instant,
     sequence: u64,
+    pow_attempts: Option<u64>,
+    mining_accounting: Value,
 ) -> Result<(), String> {
     service::atomic_json(
         &directory.join(service::STATUS_FILE),
@@ -754,9 +888,12 @@ fn export_unavailable_status(
             "schema_version":2, "run_id":run_id, "process_id":std::process::id(), "sequence":sequence,
             "phase":"manual_recovery_required", "state_available":false, "ready":false,
             "sync_status":"canonical_state_unavailable", "height":null, "tip":null,
+            "pow_attempts":pow_attempts, "mining_accounting":mining_accounting,
             "ready_reason_code":"canonical_state_unavailable",
             "reorganization_status":"manual_recovery_required", "reorganization_alarm":"canonical_state_unavailable",
             "wallet_export_paused":true, "signed_bootstrap_available":false,
+            "checkpoint_migration":false, "checkpoint_migration_state":null,
+            "checkpoint_migration_reason":null,
             "production_failure_stage":null,"production_failure_code":null,
             "pow_stall":null,"pow_stall_age_ms":null,"pow_stall_episode":null,
             "error_code":"canonical_state_unavailable", "updated_unix_ms":unix_ms()?,
@@ -827,6 +964,108 @@ fn check_windows_admission(windows: bool, imported: Option<u64>) -> Result<(), S
 }
 
 pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let directory = directory.to_owned();
+        let configuration = configuration.to_owned();
+        let expected = expected.to_owned();
+        return std::thread::Builder::new()
+            .name("eng2-test-resident".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                run_configured(
+                    &directory,
+                    &configuration,
+                    &expected,
+                    #[cfg(all(target_os = "linux", feature = "linux-miner"))]
+                    None,
+                )
+            })
+            .map_err(|_| "resident test worker creation failed".to_owned())?
+            .join()
+            .map_err(|_| "resident test worker panicked".to_owned())?;
+    }
+    #[cfg(not(test))]
+    run_configured(
+        directory,
+        configuration,
+        expected,
+        #[cfg(all(target_os = "linux", feature = "linux-miner"))]
+        None,
+    )
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-miner"))]
+pub struct LinuxMinerOptions {
+    pub settings: crate::producer::MiningSettings,
+    pub light: bool,
+    pub threads: usize,
+    pub stop: Arc<std::sync::atomic::AtomicBool>,
+    pub mining_policy: Option<MiningPolicy>,
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-miner"))]
+pub fn run_linux_miner(
+    directory: &Path,
+    configuration: &Path,
+    expected: &str,
+    options: LinuxMinerOptions,
+) -> Result<(), String> {
+    run_configured(directory, configuration, expected, Some(options))
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-miner"))]
+pub const MAX_LINUX_MINER_INBOUND: usize = 256;
+
+#[cfg(all(target_os = "linux", feature = "linux-miner"))]
+fn check_linux_miner(genesis: &Genesis, config: &config::Configuration) -> Result<(), String> {
+    use super::proof_retention::{DEFAULT_MINER_BLOCKS, Policy};
+    let valid_inbound = config
+        .mesh_limits
+        .is_some_and(|limits| match config.listen {
+            None => limits.inbound == 0,
+            Some(listener) => {
+                listener.port() >= 1024
+                    && !listener.ip().is_loopback()
+                    && (1..=MAX_LINUX_MINER_INBOUND).contains(&limits.inbound)
+                    && limits.inbound_ceiling == Some(limits.inbound)
+            }
+        });
+    if config.role != p2p::Role::Miner
+        || !config.mining
+        || config.checkpoint_key.is_some()
+        || !valid_inbound
+        || !config.peers.iter().any(|peer| peer.dial && peer.mesh_seed)
+        || config.proof_retention
+            != Some(Policy::Miner {
+                blocks: DEFAULT_MINER_BLOCKS,
+            })
+        || genesis.config().pow_algorithm() != siworld_core::pow::Algorithm::SiworldRandomX
+    {
+        return Err("Linux CLI requires a RandomX mesh miner with pinned seeds, 96-block proof retention and bounded optional inbound P2P.".into());
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-miner"))]
+pub fn validate_linux_miner(
+    directory: &Path,
+    configuration: &Path,
+    expected: &str,
+) -> Result<(), String> {
+    let genesis = load_genesis(directory, expected)?;
+    let identity = NativeIdentity::load(directory, &genesis.peer_binding())
+        .map_err(|_| "existing versioned identity unavailable")?;
+    let config = config::Configuration::load(directory, configuration, &genesis, &identity)?;
+    check_linux_miner(&genesis, &config)
+}
+
+fn run_configured(
+    directory: &Path,
+    configuration: &Path,
+    expected: &str,
+    #[cfg(all(target_os = "linux", feature = "linux-miner"))] mut linux: Option<LinuxMinerOptions>,
+) -> Result<(), String> {
     if std::env::var_os("GITHUB_ACTIONS").is_some()
         || matches!(std::env::var("CI").as_deref(), Ok("true") | Ok("1"))
     {
@@ -843,7 +1082,25 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
         NativeIdentity::load(directory, &genesis.peer_binding())
             .map_err(|_| "existing versioned identity unavailable; keys are never regenerated")?,
     );
-    let config = config::Configuration::load(directory, configuration, &genesis, &identity)?;
+    let mut config = config::Configuration::load(directory, configuration, &genesis, &identity)?;
+    #[cfg(unix)]
+    let directory_lookup_socket = match (config.directory_anchor, &config.directory_lookup_socket) {
+        (Some(_), None) => Some(
+            siworld_recipient_directory::wallet_lookup::prepare_runtime_socket(
+                directory,
+                rustix::process::geteuid().as_raw(),
+            )
+            .map_err(|error| format!("Directory lookup socket setup failed: {error}"))?,
+        ),
+        (_, socket) => socket.clone(),
+    };
+    #[cfg(all(target_os = "linux", feature = "linux-miner"))]
+    if linux.is_some() {
+        check_linux_miner(&genesis, &config)?;
+        // Old CLI profiles omitted the mapping flag. Keep those profiles
+        // outbound-only unless this run explicitly configured a listener.
+        config.mesh_port_mapping &= config.listen.is_some();
+    }
     check_windows_configuration(
         cfg!(windows),
         config.role,
@@ -872,9 +1129,13 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
     if let Some(mode) = config.randomx_mode {
         mode.admit()?;
     }
-    let listening = config.listen.is_some();
     #[cfg(unix)]
     let bootstrap_service = matches!(config.role, p2p::Role::Bootstrap | p2p::Role::Validator);
+    #[cfg(unix)]
+    let mesh_bootstrap_provider = !bootstrap_service
+        && config.listen.is_some()
+        && config.mesh_limits.is_some()
+        && !config.mesh_pinned_only;
     if mining
         && (std::env::var("RAYON_NUM_THREADS").ok().as_deref() != Some("4")
             || std::env::var("SIWORLD_COMPOSITION_HIDING_WORKERS")
@@ -884,9 +1145,15 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
     {
         return Err("native production requires RAYON_NUM_THREADS=4 and SIWORLD_COMPOSITION_HIDING_WORKERS=2".into());
     }
-    let settings = mining
-        .then(|| crate::mining::load(directory, genesis.config().network))
-        .transpose()?;
+    #[cfg(all(target_os = "linux", feature = "linux-miner"))]
+    let settings = linux.as_ref().map(|options| options.settings.clone());
+    #[cfg(not(all(target_os = "linux", feature = "linux-miner")))]
+    let settings = None;
+    let settings = match settings {
+        Some(settings) => Some(settings),
+        None if mining => Some(crate::mining::load(directory, genesis.config().network)?),
+        None => None,
+    };
     let store = resume_store(directory, Genesis::decode(&genesis.encode()?)?)?;
     check_windows_admission(cfg!(windows), store.imported_checkpoint_height())?;
     let budget = p2p::Budget::new(MEMORY_BYTES);
@@ -911,6 +1178,10 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
         })
     };
     let mut driver = Driver::new(store, NativeVerifier::for_genesis(&genesis)?, limits())?;
+    #[cfg(unix)]
+    if mesh_bootstrap_provider {
+        driver.enable_mesh_bootstrap_provider();
+    }
     let header_rules = super::selection::HeaderRules {
         network: genesis.config().network,
         genesis: genesis.id(),
@@ -1015,12 +1286,32 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
         event_node.ok_or("local peer identity unavailable")?,
     )?);
     driver.observe_headers(headers.clone());
+    let staged_mining = Arc::new(MiningStaging::default());
+    if mining {
+        driver.observe_mining(staged_mining.clone());
+    }
     let mut checkpoint_observer = super::checkpoint_observer::Observer::new(&budget)?;
     if !genesis.checkpoint_fork_choice() {
         checkpoint_observer.observe_progress(&headers);
     }
     let relay = relay::Relay::new(&config, driver.engine().body_policy(), &budget)?;
     let pow_search_threads = config.pow_search_threads;
+    #[cfg(all(target_os = "linux", feature = "linux-miner"))]
+    let pow_search_threads = linux
+        .as_ref()
+        .map(|options| options.threads)
+        .or(pow_search_threads);
+    #[cfg(all(target_os = "linux", feature = "linux-miner"))]
+    let randomx_mode = linux.as_ref().map(|options| {
+        use super::producer::mac_mining::Mode;
+        if options.light {
+            Mode::Light
+        } else {
+            Mode::Fast
+        }
+    });
+    let mapping = mesh_port_mapping::prepare(&mut config);
+    let listening = config.listen.is_some();
     let shared = Arc::new(Shared {
         transfers: transfers::Transfers::new(&config, &budget)?,
         relay,
@@ -1038,14 +1329,31 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
                     .iter()
                     .map(|peer| (peer.expected.fingerprint(), peer.checkpoint_reference)),
             )
-            .with_mesh_limits(config.mesh_limits),
+            .with_mesh_limits(config.mesh_limits)
+            .with_mesh_upload_budget(config.mesh_upload_budget)
+            .with_pinned_routes(config.pinned_routes())
+            .with_concurrent_seed_sessions(
+                matches!(config.role, p2p::Role::Miner | p2p::Role::Wallet)
+                    && config.mesh_limits.is_some()
+                    && !config.mesh_pinned_only,
+            )
+            .with_optional_mesh_features(config.mesh_hole_punching, config.mesh_peer_scoring),
         ),
+        staged_mining,
+        #[cfg(all(target_os = "linux", feature = "linux-miner"))]
+        mining_policy: linux
+            .as_mut()
+            .and_then(|options| options.mining_policy.take()),
+        #[cfg(not(all(target_os = "linux", feature = "linux-miner")))]
+        mining_policy: None,
         production: Mutex::new(ProductionStatus {
             pow_expected: mining,
             phase: "starting",
             pow_search_threads,
             #[cfg(target_os = "macos")]
             randomx_mode: config.randomx_mode,
+            #[cfg(all(target_os = "linux", feature = "linux-miner"))]
+            randomx_mode,
             ..Default::default()
         }),
         checkpoint_observer: Mutex::new(checkpoint_observer),
@@ -1054,6 +1362,19 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
         _pool_charge: budget
             .reserve(2 * crate::pool::MAX_BYTES)
             .map_err(|_| "resident proof queue budget unavailable")?,
+        #[cfg(unix)]
+        directory: config
+            .directory_anchor
+            .zip(directory_lookup_socket.as_deref())
+            .and_then(|(anchor, socket)| {
+                match directory::Directory::open(directory, &genesis, anchor, socket) {
+                    Ok(directory) => Some(directory),
+                    Err(_) => {
+                        eprintln!("native-directory-unavailable reason=local_initialization");
+                        None
+                    }
+                }
+            }),
         #[cfg(unix)]
         operations,
         #[cfg(unix)]
@@ -1134,12 +1455,18 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
         .transpose()?;
     let network_shared = shared.clone();
     let network_directory = directory.to_owned();
-    let network = std::thread::Builder::new()
-        .name("eng2-network-owner".into())
+    let network_builder = std::thread::Builder::new().name("eng2-network-owner".into());
+    // The mesh test harness exercises a large owner loop with many bounded
+    // collections in scope. Keep the larger stack limited to tests so the
+    // default production thread footprint remains unchanged.
+    #[cfg(test)]
+    let network_builder = network_builder.stack_size(16 * 1024 * 1024);
+    let network = network_builder
         .spawn(move || {
             peers::run(
                 &network_directory,
                 config,
+                mapping,
                 genesis,
                 identity,
                 network_shared,
@@ -1186,6 +1513,13 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
     let wallet_export = None;
     let result = (|| {
         while !shared.cancel.is_cancelled() {
+            #[cfg(all(target_os = "linux", feature = "linux-miner"))]
+            if linux
+                .as_ref()
+                .is_some_and(|options| options.stop.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                break;
+            }
             if service::stop_requested(directory, &run.run_id)? {
                 break;
             }
@@ -1200,6 +1534,7 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
                     .owner
                     .lock()
                     .map_err(|_| "resident owner lock poisoned")?;
+                shared.observe_mining_head(&owner);
                 let _switch_result = owner.reorganization_tick(|ancestor_height| {
                     shared.headers.invalidate_progress_context();
                     shared.headers.revoke_forwarding_context();
@@ -1216,6 +1551,7 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
                 });
                 if owner.activities_allowed() {
                     let head = owner.head()?;
+                    shared.check_mining_policy(head.height);
                     if shared.headers.tip()? != (head.height, head.id) {
                         shared
                             .headers
@@ -1250,6 +1586,12 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
                     }
                 }
                 shared.publish_progress(&owner, checkpoint_error, &checkpoint_progress)?;
+                if owner.activities_allowed() {
+                    let head = owner.head()?;
+                    if shared.network.ready_at((head.height, head.id))? {
+                        let _ = bootstrap::finalize_migration_archive(directory, true);
+                    }
+                }
             }
             if last_checkpoint.elapsed() >= Duration::from_secs(1) {
                 #[cfg(unix)]
@@ -1259,6 +1601,15 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
                         .lock()
                         .map_err(|_| "resident owner lock poisoned")?;
                     if owner.activities_allowed() {
+                        if mesh_bootstrap_provider {
+                            let head = owner.head()?;
+                            let ready = shared.network.ready_at((head.height, head.id))?;
+                            owner.refresh_mesh_bootstrap(
+                                ready,
+                                checkpoint_host.latest_checkpoint(),
+                                &shared.budget,
+                            );
+                        }
                         let restored = checkpoint_host
                             .reconcile_retained_async(owner.store(), || {
                                 owner.capture_checkpoint_headers()
@@ -1471,22 +1822,25 @@ pub fn run(directory: &Path, configuration: &Path, expected: &str) -> Result<(),
         }
         Ok(())
     })();
-    shared.phase("stopping")?;
     shared.cancel.cancel();
+    let result = result.and(shared.phase("stopping"));
     #[cfg(unix)]
     let result = result.and(checkpoint_host.stop_preparation());
     #[cfg(unix)]
     drop(submission);
     let network_result = network
         .join()
-        .map_err(|_| "resident network worker panicked")?;
-    let producer_result = producer
-        .take()
-        .map(|worker| worker.join().map_err(|_| "resident producer panicked"))
-        .transpose()?
-        .transpose();
-    let result = result.and(network_result).and(producer_result.map(|_| ()));
+        .map_err(|_| "resident network worker panicked".to_owned())
+        .and_then(|result| result);
+    let producer_result = producer.take().map_or(Ok(()), |worker| {
+        worker
+            .join()
+            .map_err(|_| "resident producer panicked".to_owned())?
+    });
+    // Finish only after the producer has had a chance to persist the outcome
+    // of any hash already in flight when the cancellation was signalled.
     shared.block_events.finish();
+    let result = result.and(network_result).and(producer_result);
     shared.phase(if result.is_ok() { "stopped" } else { "error" })?;
     export_status(
         directory,

@@ -43,7 +43,7 @@ fn stat_identity(stat: &rustix::fs::Stat) -> (u64, u64) {
     (stat.st_dev as u64, stat.st_ino as u64)
 }
 
-struct SocketFile {
+pub(super) struct SocketFile {
     directory: File,
     name: std::ffi::OsString,
     identity: (u64, u64),
@@ -120,7 +120,7 @@ fn restrict_socket_permissions(file: &SocketFile) -> Result<(), String> {
     }
 }
 
-fn bind(path: &Path) -> Result<(UnixListener, SocketFile), String> {
+pub(super) fn bind(path: &Path) -> Result<(UnixListener, SocketFile), String> {
     let parent = path
         .parent()
         .ok_or("submission owner directory unavailable")?;
@@ -255,7 +255,11 @@ impl Drop for Socket {
     }
 }
 
-fn read_all(stream: &mut UnixStream, bytes: &mut [u8], deadline: &p2p::Deadline) -> io::Result<()> {
+pub(super) fn read_all(
+    stream: &mut UnixStream,
+    bytes: &mut [u8],
+    deadline: &p2p::Deadline,
+) -> io::Result<()> {
     let mut at = 0;
     while at < bytes.len() {
         deadline.check()?;
@@ -274,7 +278,11 @@ fn read_all(stream: &mut UnixStream, bytes: &mut [u8], deadline: &p2p::Deadline)
     }
     deadline.check()
 }
-fn write_all(stream: &mut UnixStream, bytes: &[u8], deadline: &p2p::Deadline) -> io::Result<()> {
+pub(super) fn write_all(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    deadline: &p2p::Deadline,
+) -> io::Result<()> {
     let mut at = 0;
     while at < bytes.len() {
         deadline.check()?;

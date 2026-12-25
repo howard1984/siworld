@@ -226,6 +226,21 @@ impl Ledger {
             remaining_ms: self.expires_ms - now_ms,
         }))
     }
+    /// Start a fresh window before the old one ends. Only the resident recovery
+    /// path uses it, after the selected chain has stood still for a long time.
+    pub(crate) fn restart_body_window(&mut self, now_ms: u64) -> Result<BodyWindowAdvance, Error> {
+        if self.clock_failed || now_ms < self.last_ms {
+            self.clock_failed = true;
+            return Err(Error::Clock);
+        }
+        let old = self.identity;
+        *self = Self::new(self.network, self.genesis, self.limits, now_ms)?;
+        Ok(BodyWindowAdvance {
+            old,
+            new: self.identity,
+            remaining_ms: self.expires_ms - now_ms,
+        })
+    }
     pub(crate) fn body_window(&self) -> (u64, u64, u64) {
         (self.identity, self.expires_ms, self.last_ms)
     }

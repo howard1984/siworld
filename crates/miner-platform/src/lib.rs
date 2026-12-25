@@ -2,6 +2,13 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(any(target_os = "macos", windows))]
+pub mod device;
+#[cfg(target_os = "linux")]
+pub mod hardware;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod policy;
+
 pub const MIN_VISIBLE_MEMORY: u64 = 30 * 1024 * 1024 * 1024;
 
 pub fn check_memory(visible: u64) -> Result<(), String> {

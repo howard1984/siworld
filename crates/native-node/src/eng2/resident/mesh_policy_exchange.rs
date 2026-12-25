@@ -11,13 +11,13 @@ const STATUS: u8 = 0x65;
 const PACKET: u8 = 0x66;
 const VERSION: u16 = 1;
 
-pub(super) struct Candidate {
+pub(in crate::eng2) struct Candidate {
     pub sequence: u64,
     pub bytes: Vec<u8>,
     _charge: crate::p2p::Reservation,
 }
 
-pub(super) fn exchange<S: Read + Write>(
+pub(in crate::eng2) fn exchange<S: Read + Write>(
     peer: &mut Peer<S>,
     initiator: bool,
     sequence: u64,

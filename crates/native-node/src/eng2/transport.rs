@@ -11,12 +11,15 @@ use super::{
 use crate::{p2p, wire::Hash};
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
+mod block_only;
 mod bootstrap;
+pub mod directory;
 pub mod lanes;
 #[cfg(feature = "eng2-runtime")]
 pub(crate) mod mesh_upload;
 pub mod propagation;
-pub use bootstrap::{ChunkRequest, ReceivedChunk, ReceivedManifest};
+pub(crate) use bootstrap::{BootstrapResponse, RangeResponse};
+pub use bootstrap::{ChunkRequest, RangeRequest, ReceivedChunk, ReceivedManifest};
 
 const TIP: u8 = 1;
 const GET_HEADER: u8 = 2;
@@ -31,6 +34,19 @@ const GET_HEADER_BY_ID: u8 = 15;
 const UNAVAILABLE_ID: u8 = 16;
 #[cfg(feature = "eng2-runtime")]
 const BODY_QUEUED: u8 = 0x48;
+pub(crate) const ANNOUNCE: u8 = 0x4a;
+pub(crate) const BUSY: u8 = 0x4b;
+pub(crate) const MESH_FEATURE_HEIGHT: u64 = u64::MAX - 4;
+const MESH_FEATURES: u8 = 0x49;
+const MESH_FEATURE_SELECT: u8 = 0x4e;
+const MESH_FEATURE_ACK: u8 = 0x4f;
+const MESH_FEATURE_VERSION: u8 = 1;
+pub(crate) const FEATURE_EXTENDED_BLOCK: u32 = 1 << 0;
+pub(crate) const FEATURE_RETRY_BUSY: u32 = 1 << 1;
+pub(crate) const FEATURE_MULTI_BOOTSTRAP: u32 = 1 << 2;
+pub(crate) const FEATURE_BLOCK_ONLY: u32 = 1 << 4;
+pub(crate) const ACTIVE_MESH_FEATURES: u32 = FEATURE_EXTENDED_BLOCK | FEATURE_RETRY_BUSY;
+const KNOWN_FEATURES: u32 = ACTIVE_MESH_FEATURES | FEATURE_MULTI_BOOTSTRAP | FEATURE_BLOCK_ONLY;
 const EXACT_CAPABILITIES: u8 = 17;
 const EXACT_VERSION: u16 = 1;
 const CHUNK_BYTES: usize = p2p::MAX_CONTROL_BYTES - 9;
@@ -68,14 +84,128 @@ pub(crate) fn propagation_profile(genesis: &Genesis) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     Propagation(propagation::PropagationRequest),
+    Announcement(Vec<Announcement>),
+    Busy(Busy),
     GetTip,
     RoundDone,
     Tip { height: u64, id: Hash },
     Header { height: u64 },
     HeaderById { height: u64, id: Hash },
     Body { height: u64, id: Hash },
+    MeshFeatureSelection { selected: u32 },
     BootstrapManifest { bundle: Option<Hash> },
     BootstrapChunk(ChunkRequest),
+    BootstrapRange(RangeRequest),
+}
+
+/// A qualified block notification. The body is requested separately through
+/// the existing GET_BODY or piece protocol, so the notification never carries
+/// unverified body bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Announcement {
+    pub header: Header,
+    pub id: Hash,
+    pub body_len: u32,
+}
+
+impl Announcement {
+    pub(crate) const MAX_COUNT: usize = 8;
+
+    pub(crate) fn encode_many(items: &[Self]) -> Result<Vec<u8>, p2p::Error> {
+        if items.is_empty() || items.len() > Self::MAX_COUNT {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        let mut bytes = Vec::with_capacity(1 + items.len() * (super::header::HEADER_BYTES + 36));
+        bytes.push(ANNOUNCE);
+        bytes.push(items.len() as u8);
+        for item in items {
+            let encoded = item
+                .header
+                .encode()
+                .map_err(|_| p2p::Error::InvalidProtocol)?;
+            if item.header.height == 0 || item.body_len == 0 {
+                return Err(p2p::Error::InvalidProtocol);
+            }
+            bytes.extend_from_slice(&encoded);
+            bytes.extend_from_slice(&item.id);
+            bytes.extend_from_slice(&item.body_len.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn decode_many(bytes: &[u8], network: &Hash) -> Result<Vec<Self>, p2p::Error> {
+        if bytes.len() < 2
+            || bytes[0] != ANNOUNCE
+            || !(1..=Self::MAX_COUNT).contains(&(bytes[1] as usize))
+        {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        let width = super::header::HEADER_BYTES + 36;
+        if bytes.len() != 2 + bytes[1] as usize * width {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        let mut offset = 2;
+        let mut result = Vec::with_capacity(bytes[1] as usize);
+        for _ in 0..bytes[1] {
+            let header = Header::decode(
+                &bytes[offset..offset + super::header::HEADER_BYTES],
+                network,
+            )
+            .map_err(|_| p2p::Error::InvalidProtocol)?;
+            offset += super::header::HEADER_BYTES;
+            let id: Hash = bytes[offset..offset + 32].try_into().unwrap();
+            offset += 32;
+            let body_len = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+            offset += 4;
+            if header.height == 0
+                || body_len == 0
+                || header.id().map_err(|_| p2p::Error::InvalidProtocol)? != id
+            {
+                return Err(p2p::Error::InvalidProtocol);
+            }
+            result.push(Self {
+                header,
+                id,
+                body_len,
+            });
+        }
+        Ok(result)
+    }
+}
+
+/// Temporary upload refusal used after RetryBusy capability negotiation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Busy {
+    pub kind: u8,
+    pub reason: u8,
+    pub retry_ms: u32,
+}
+
+impl Busy {
+    pub(crate) fn encode(self) -> Result<[u8; 7], p2p::Error> {
+        if !(1..=4).contains(&self.kind)
+            || !(1..=3).contains(&self.reason)
+            || !(250..=60_000).contains(&self.retry_ms)
+        {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        let mut bytes = [0; 7];
+        bytes[..3].copy_from_slice(&[BUSY, self.kind, self.reason]);
+        bytes[3..].copy_from_slice(&self.retry_ms.to_le_bytes());
+        Ok(bytes)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, p2p::Error> {
+        if bytes.len() != 7 || bytes[0] != BUSY {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        let value = Self {
+            kind: bytes[1],
+            reason: bytes[2],
+            retry_ms: u32::from_le_bytes(bytes[3..].try_into().unwrap()),
+        };
+        value.encode().map(|_| value)
+    }
 }
 
 /// The allocation charge lives as long as the decoded body. Moving the body
@@ -88,6 +218,15 @@ pub struct ReceivedBody {
     pub reservation: p2p::Reservation,
     #[cfg(feature = "eng2-runtime")]
     pub(super) observation: Option<super::accept_observation::FrameIdentity>,
+}
+
+impl BootstrapResponse<ReceivedBody> {
+    fn ordinary_body(self) -> Option<ReceivedBody> {
+        match self {
+            Self::Data(body) => Some(body),
+            Self::Missing | Self::Busy(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +247,10 @@ pub struct Peer<S> {
     lanes: Option<bool>,
     inbound_lanes_allowed: bool,
     mesh_protocol: Option<u16>,
+    mesh_features: Option<u32>,
+    mesh_feature_offer: Option<u32>,
+    mesh_feature_selected: bool,
+    block_only: bool,
     main_receipt_ceiling: Option<u16>,
     next_body_receipt: Option<Duration>,
     #[cfg(feature = "eng2-runtime")]
@@ -117,6 +260,9 @@ pub struct Peer<S> {
     initial_request: Option<(u64, Request)>,
     competing_head: Option<CompetingHead>,
     missing_body: Option<(Hash, Instant)>,
+    busy_body: Option<(Hash, Instant)>,
+    #[cfg(feature = "eng2-rehearsal")]
+    body_trace_id: Option<[u8; 16]>,
     #[cfg(feature = "eng2-runtime")]
     fetch_observation: Option<super::accept_observation::FetchTiming>,
     #[cfg(feature = "eng2-runtime")]
@@ -149,6 +295,10 @@ impl<S: Read + Write> Peer<S> {
             lanes: None,
             inbound_lanes_allowed: false,
             mesh_protocol: None,
+            mesh_features: None,
+            mesh_feature_offer: None,
+            mesh_feature_selected: false,
+            block_only: false,
             main_receipt_ceiling: None,
             next_body_receipt: None,
             #[cfg(feature = "eng2-runtime")]
@@ -158,6 +308,9 @@ impl<S: Read + Write> Peer<S> {
             initial_request: None,
             competing_head: None,
             missing_body: None,
+            busy_body: None,
+            #[cfg(feature = "eng2-rehearsal")]
+            body_trace_id: None,
             #[cfg(feature = "eng2-runtime")]
             fetch_observation: None,
             #[cfg(feature = "eng2-runtime")]
@@ -168,6 +321,34 @@ impl<S: Read + Write> Peer<S> {
             fetch_overwritten: 0,
         })
     }
+    #[cfg(feature = "eng2-rehearsal")]
+    pub(super) fn body_trace_id(&self) -> Option<String> {
+        self.body_trace_id.as_ref().map(|id| crate::local::hex(id))
+    }
+
+    #[cfg(feature = "eng2-rehearsal")]
+    pub(super) fn trace_body_service(
+        &self,
+        request: u64,
+        height: u64,
+        block: Hash,
+        response: &str,
+        reason: Option<&str>,
+    ) {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event": "native-body-service-response",
+                "connection": self.body_trace_id(),
+                "request_sequence": request,
+                "height": height,
+                "block_id": crate::local::hex(&block),
+                "response": response,
+                "reason": reason,
+            })
+        );
+    }
+
     pub(crate) fn with_body_accounting<T>(
         &mut self,
         ownership: &p2p::BodyClaim,
@@ -209,10 +390,165 @@ impl<S: Read + Write> Peer<S> {
     #[cfg(feature = "native-p2p")]
     pub(crate) fn set_mesh_protocol(&mut self, version: u16) {
         self.mesh_protocol = Some(version);
+        #[cfg(test)]
+        if version >= 2 {
+            self.mesh_features = Some(FEATURE_EXTENDED_BLOCK | FEATURE_RETRY_BUSY);
+        }
     }
     #[cfg(feature = "eng2-runtime")]
     pub(crate) fn mesh_protocol(&self) -> Option<u16> {
         self.mesh_protocol
+    }
+    /// ANNOUNCE/BUSY are enabled only on the current mesh protocol. Older
+    /// authenticated peers continue to use the legacy header path.
+    pub(crate) fn announcements_supported(&self) -> bool {
+        self.mesh_protocol.is_some_and(|version| version >= 2)
+            && self
+                .mesh_features
+                .is_some_and(|bits| bits & FEATURE_EXTENDED_BLOCK != 0)
+    }
+    pub(crate) fn retry_busy_supported(&self) -> bool {
+        self.mesh_protocol.is_some_and(|version| version >= 2)
+            && self
+                .mesh_features
+                .is_some_and(|bits| bits & FEATURE_RETRY_BUSY != 0)
+    }
+    pub(crate) fn mesh_features(&self) -> Option<u32> {
+        self.mesh_features
+    }
+    pub(crate) fn set_mesh_features(&mut self, selected: u32) -> Result<(), p2p::Error> {
+        if self.mesh_protocol.is_none() || selected & !KNOWN_FEATURES != 0 {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        self.mesh_features = Some(selected);
+        Ok(())
+    }
+    pub(crate) fn probe_mesh_features(
+        &mut self,
+        capability_request: u64,
+        selection_request: u64,
+        local_supported: u32,
+        local_enabled: u32,
+    ) -> Result<u32, p2p::Error> {
+        if self.mesh_protocol.is_none()
+            || local_supported & !KNOWN_FEATURES != 0
+            || local_enabled & !local_supported != 0
+        {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        let mut query = [0; 9];
+        query[0] = GET_HEADER;
+        query[1..].copy_from_slice(&MESH_FEATURE_HEIGHT.to_le_bytes());
+        self.send(capability_request, &query)?;
+        let (request, bytes, _charge) = self.receive()?;
+        if request != capability_request {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        let selected = if bytes.len() == 9 && bytes[0] == UNAVAILABLE {
+            if number(&bytes[1..]) != MESH_FEATURE_HEIGHT {
+                return Err(p2p::Error::InvalidProtocol);
+            }
+            0
+        } else if bytes.len() == 10 && bytes[..2] == [MESH_FEATURES, MESH_FEATURE_VERSION] {
+            let supported = u32::from_le_bytes(bytes[2..6].try_into().unwrap());
+            let enabled = u32::from_le_bytes(bytes[6..10].try_into().unwrap());
+            if enabled & !supported != 0 {
+                return Err(p2p::Error::InvalidProtocol);
+            }
+            enabled & local_enabled & local_supported
+        } else {
+            return Err(p2p::Error::InvalidProtocol);
+        };
+        if selected == 0 {
+            self.mesh_features = Some(0);
+            return Ok(0);
+        }
+        self.select_mesh_features(selection_request, selected)?;
+        let (request, bytes, _charge) = self.receive()?;
+        if request != selection_request
+            || bytes.len() != 6
+            || bytes[..2] != [MESH_FEATURE_ACK, MESH_FEATURE_VERSION]
+        {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        let confirmed = u32::from_le_bytes(bytes[2..].try_into().unwrap());
+        if confirmed != selected {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        self.mesh_features = Some(confirmed);
+        Ok(confirmed)
+    }
+    pub(crate) fn accept_mesh_feature_selection(
+        &mut self,
+        request: u64,
+        selected: u32,
+        local_supported: u32,
+        local_enabled: u32,
+    ) -> Result<(), p2p::Error> {
+        if self.mesh_protocol.is_none_or(|version| version < 2)
+            || selected == 0
+            || selected & !KNOWN_FEATURES != 0
+            || local_enabled & !local_supported != 0
+            || selected & !local_enabled != 0
+            || !self
+                .mesh_feature_offer
+                .is_some_and(|enabled| selected & !enabled == 0)
+        {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        self.confirm_mesh_features(request, selected)?;
+        self.mesh_feature_offer = None;
+        self.mesh_feature_selected = true;
+        self.mesh_features = Some(selected);
+        Ok(())
+    }
+    pub(crate) fn send_mesh_feature_capabilities(
+        &mut self,
+        request: u64,
+        supported: u32,
+        enabled: u32,
+    ) -> Result<(), p2p::Error> {
+        if self.mesh_protocol.is_none_or(|version| version < 2)
+            || self.mesh_feature_offer.is_some()
+            || self.mesh_feature_selected
+            || supported & !KNOWN_FEATURES != 0
+            || enabled & !supported != 0
+        {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        let mut bytes = [0; 10];
+        bytes[..2].copy_from_slice(&[MESH_FEATURES, MESH_FEATURE_VERSION]);
+        bytes[2..6].copy_from_slice(&supported.to_le_bytes());
+        bytes[6..10].copy_from_slice(&enabled.to_le_bytes());
+        self.send(request, &bytes)?;
+        self.mesh_feature_offer = Some(enabled);
+        Ok(())
+    }
+    pub(crate) fn select_mesh_features(
+        &mut self,
+        request: u64,
+        selected: u32,
+    ) -> Result<(), p2p::Error> {
+        if selected & !KNOWN_FEATURES != 0 {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        let mut bytes = [0; 6];
+        bytes[..2].copy_from_slice(&[MESH_FEATURE_SELECT, MESH_FEATURE_VERSION]);
+        bytes[2..].copy_from_slice(&selected.to_le_bytes());
+        self.send_application_before(request, &bytes, &p2p::Deadline::new(Duration::from_secs(2)))
+    }
+    pub(crate) fn confirm_mesh_features(
+        &mut self,
+        request: u64,
+        selected: u32,
+    ) -> Result<(), p2p::Error> {
+        if selected & !KNOWN_FEATURES != 0 {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        let mut bytes = [0; 6];
+        bytes[..2].copy_from_slice(&[MESH_FEATURE_ACK, MESH_FEATURE_VERSION]);
+        bytes[2..].copy_from_slice(&selected.to_le_bytes());
+        self.send_application_before(request, &bytes, &p2p::Deadline::new(Duration::from_secs(2)))
     }
     #[cfg(feature = "eng2-runtime")]
     pub(crate) fn bind_mesh_uploads(
@@ -223,6 +559,33 @@ impl<S: Read + Write> Peer<S> {
         if self.is_mesh_session() {
             self.mesh_uploads = Some((uploads, shutdown));
         }
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn reserve_recent_upload(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<mesh_upload::BodyReservation>, Duration> {
+        self.mesh_uploads
+            .as_ref()
+            .map(|(uploads, _)| {
+                uploads.reserve(
+                    self.peer(),
+                    mesh_upload::UploadClass::RecentBlock,
+                    bytes,
+                    Instant::now(),
+                )
+            })
+            .transpose()
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn try_mesh_upload_slot(&self) -> Result<Option<mesh_upload::Permit>, p2p::Error> {
+        let (uploads, shutdown) = self.mesh_uploads.as_ref().ok_or(p2p::Error::Unavailable)?;
+        if shutdown.is_cancelled() {
+            return Ok(None);
+        }
+        uploads.try_acquire()
     }
 
     #[cfg(feature = "eng2-runtime")]
@@ -238,6 +601,32 @@ impl<S: Read + Write> Peer<S> {
     }
 
     #[cfg(feature = "eng2-runtime")]
+    fn body_upload_refused(
+        &mut self,
+        request: u64,
+        height: u64,
+        kind: u8,
+        reason: u8,
+        retry: Duration,
+        deadline: &p2p::Deadline,
+    ) -> Result<(), p2p::Error> {
+        if self.retry_busy_supported() {
+            let retry_ms = retry.as_millis().clamp(250, 60_000) as u32;
+            self.send_busy(
+                request,
+                Busy {
+                    kind,
+                    reason,
+                    retry_ms,
+                },
+                deadline,
+            )
+        } else {
+            self.send_unavailable(request, height)
+        }
+    }
+
+    #[cfg(feature = "eng2-runtime")]
     pub(crate) fn begin_mesh_main_round(&mut self, ceiling: u16) {
         self.next_body_receipt = None;
         if self.is_mesh_session() {
@@ -245,7 +634,6 @@ impl<S: Read + Write> Peer<S> {
         }
     }
 
-    #[cfg_attr(not(feature = "eng2-runtime"), allow(dead_code))]
     pub(crate) fn owner_wait(&self, ordinary: Duration) -> Duration {
         if self.main_receipt_ceiling.is_some() {
             ordinary.max(MAIN_OWNER_WAIT)
@@ -261,6 +649,21 @@ impl<S: Read + Write> Peer<S> {
         self.missing_body
             .is_some_and(|(id, until)| id == block && Instant::now() < until)
     }
+    pub(crate) fn body_busy_remaining(&self, block: Hash, now: Instant) -> Option<Duration> {
+        let (id, until) = self.busy_body?;
+        (id == block).then_some(until)?.checked_duration_since(now)
+    }
+
+    fn note_busy_body(&mut self, block: Hash, retry_ms: u32) {
+        // Spread simultaneous retries without relying on untrusted time or randomness.
+        let delay = u64::from(retry_ms);
+        let jitter = u64::from(self.peer()[0] ^ block[0]) % (delay / 8 + 1);
+        self.busy_body = Some((
+            block,
+            Instant::now() + Duration::from_millis(delay + jitter),
+        ));
+    }
+
     pub(crate) fn note_missing_body(&mut self, block: Hash, at: Instant) {
         self.missing_body = Some((block, at + BODY_MISS_RETRY));
     }
@@ -328,6 +731,9 @@ impl<S: Read + Write> Peer<S> {
     /// the matching exchange are rejected rather than buffered without a cap.
     pub fn receive_request(&mut self) -> Result<(u64, Request), p2p::Error> {
         if let Some(request) = self.initial_request.take() {
+            if self.block_only && !block_only::allows(&request.1) {
+                return Err(p2p::Error::InvalidProtocol);
+            }
             return Ok(request);
         }
         let before = self.session.io_totals().received;
@@ -335,9 +741,25 @@ impl<S: Read + Write> Peer<S> {
         if let Some(message) =
             self.propagation_request(request, &bytes, self.session.io_totals().received - before)
         {
-            return Ok((request, Request::Propagation(message?)));
+            let message = Request::Propagation(message?);
+            if self.block_only && !block_only::allows(&message) {
+                return Err(p2p::Error::InvalidProtocol);
+            }
+            return Ok((request, message));
         }
         let message = match bytes.first().copied() {
+            Some(ANNOUNCE) => Request::Announcement(Announcement::decode_many(
+                &bytes,
+                &self.session.binding().network,
+            )?),
+            Some(BUSY) => Request::Busy(Busy::decode(&bytes)?),
+            Some(MESH_FEATURE_SELECT) if bytes.len() == 6 && bytes[1] == MESH_FEATURE_VERSION => {
+                let selected = u32::from_le_bytes(bytes[2..].try_into().unwrap());
+                if selected & !KNOWN_FEATURES != 0 {
+                    return Err(p2p::Error::InvalidProtocol);
+                }
+                Request::MeshFeatureSelection { selected }
+            }
             Some(GET_TIP) if bytes.len() == 1 => Request::GetTip,
             Some(ROUND_DONE) if bytes.len() == 1 => Request::RoundDone,
             Some(TIP) if bytes.len() == 41 => Request::Tip {
@@ -359,7 +781,36 @@ impl<S: Read + Write> Peer<S> {
             },
             _ => bootstrap::request(&bytes).ok_or(p2p::Error::InvalidProtocol)?,
         };
+        if self.block_only && !block_only::allows(&message) {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        if matches!(message, Request::BootstrapRange(_))
+            && self.mesh_features().unwrap_or(0) & FEATURE_MULTI_BOOTSTRAP == 0
+        {
+            return Err(p2p::Error::InvalidProtocol);
+        }
         Ok((request, message))
+    }
+
+    /// Send a bounded header notification. Bodies are fetched separately with
+    /// the existing GET_BODY/piece requests and are never carried in this frame.
+    pub(crate) fn send_announcements(
+        &mut self,
+        request: u64,
+        announcements: &[Announcement],
+        deadline: &p2p::Deadline,
+    ) -> Result<(), p2p::Error> {
+        let bytes = Announcement::encode_many(announcements)?;
+        self.send_application_before(request, &bytes, deadline)
+    }
+
+    pub(crate) fn send_busy(
+        &mut self,
+        request: u64,
+        busy: Busy,
+        deadline: &p2p::Deadline,
+    ) -> Result<(), p2p::Error> {
+        self.send_application_before(request, &busy.encode()?, deadline)
     }
     pub fn send_header(&mut self, request: u64, header: &Header) -> Result<(), p2p::Error> {
         if header.network != self.session.binding().network || header.height == 0 {
@@ -430,6 +881,10 @@ impl<S: Read + Write> Peer<S> {
     }
     pub fn exact_blocks_supported(&self) -> bool {
         self.exact_blocks == Some(true)
+    }
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn exact_blocks_probed(&self) -> bool {
+        self.exact_blocks.is_some()
     }
     pub fn send_exact_capabilities(
         &mut self,
@@ -509,15 +964,6 @@ impl<S: Read + Write> Peer<S> {
         body: &Body,
         deadline: &p2p::Deadline,
     ) -> Result<(), p2p::Error> {
-        #[cfg(feature = "eng2-runtime")]
-        let _upload = if self.mesh_uploads.is_some() {
-            let Some(permit) = self.mesh_upload_slot(request, deadline)? else {
-                return self.send_unavailable(request, header.height);
-            };
-            Some(permit)
-        } else {
-            None
-        };
         if header.network != self.session.binding().network
             || body.network != header.network
             || body.height != header.height
@@ -532,6 +978,65 @@ impl<S: Read + Write> Peer<S> {
             .encoded_len(self.policy)
             .map_err(|_| p2p::Error::InvalidProtocol)?;
         let id = header.id().map_err(|_| p2p::Error::InvalidProtocol)?;
+        #[cfg(feature = "eng2-runtime")]
+        let (_upload, reservation) = if let Some((uploads, _)) = self.mesh_uploads.clone() {
+            let Some(permit) = self.mesh_upload_slot(request, deadline)? else {
+                self.body_upload_refused(
+                    request,
+                    header.height,
+                    1,
+                    2,
+                    Duration::from_secs(1),
+                    deadline,
+                )?;
+                #[cfg(feature = "eng2-rehearsal")]
+                {
+                    let response = if self.retry_busy_supported() {
+                        "busy"
+                    } else {
+                        "unavailable"
+                    };
+                    self.trace_body_service(
+                        request,
+                        header.height,
+                        id,
+                        response,
+                        Some("upload_slot"),
+                    );
+                }
+                return Ok(());
+            };
+            let reservation = match uploads.reserve(
+                self.peer(),
+                mesh_upload::UploadClass::RecentBlock,
+                length,
+                Instant::now(),
+            ) {
+                Ok(reservation) => reservation,
+                Err(retry) => {
+                    self.body_upload_refused(request, header.height, 1, 1, retry, deadline)?;
+                    #[cfg(feature = "eng2-rehearsal")]
+                    {
+                        let response = if self.retry_busy_supported() {
+                            "busy"
+                        } else {
+                            "unavailable"
+                        };
+                        self.trace_body_service(
+                            request,
+                            header.height,
+                            id,
+                            response,
+                            Some("upload_rate"),
+                        );
+                    }
+                    return Ok(());
+                }
+            };
+            (Some(permit), Some(reservation))
+        } else {
+            (None, None)
+        };
         let mut start = [0; 49];
         start[0] = BODY_START;
         start[1..9].copy_from_slice(&header.height.to_le_bytes());
@@ -554,6 +1059,8 @@ impl<S: Read + Write> Peer<S> {
             request,
             offset: 0,
             buffer,
+            #[cfg(feature = "eng2-runtime")]
+            reservation,
         };
         writer.buffer.extend_from_slice(&[BODY_CHUNK; 9]);
         let policy = writer.peer.policy;
@@ -566,6 +1073,8 @@ impl<S: Read + Write> Peer<S> {
         if let Some(ceiling) = self.main_receipt_ceiling {
             self.next_body_receipt = Some(receipt_wait(length as u64, started.elapsed(), ceiling));
         }
+        #[cfg(feature = "eng2-rehearsal")]
+        self.trace_body_service(request, header.height, id, "body", None);
         Ok(())
     }
     #[cfg(test)]
@@ -575,6 +1084,7 @@ impl<S: Read + Write> Peer<S> {
         header: &Header,
     ) -> Result<Option<ReceivedBody>, p2p::Error> {
         self.fetch_body_internal(request, header, None, None, None)
+            .map(BootstrapResponse::ordinary_body)
     }
     #[cfg(test)]
     pub(crate) fn fetch_body_before(
@@ -584,6 +1094,7 @@ impl<S: Read + Write> Peer<S> {
         deadline: &p2p::Deadline,
     ) -> Result<Option<ReceivedBody>, p2p::Error> {
         self.fetch_body_internal(request, header, Some(deadline), None, None)
+            .map(BootstrapResponse::ordinary_body)
     }
     #[cfg(all(test, feature = "eng2-runtime"))]
     pub(crate) fn fetch_body_before_observed(
@@ -594,6 +1105,7 @@ impl<S: Read + Write> Peer<S> {
         progress: &dyn Fn(usize, usize),
     ) -> Result<Option<ReceivedBody>, p2p::Error> {
         self.fetch_body_internal(request, header, Some(deadline), Some(progress), None)
+            .map(BootstrapResponse::ordinary_body)
     }
     pub(crate) fn body_budget(&self) -> p2p::Budget {
         self.session.shared_budget()
@@ -643,6 +1155,16 @@ impl<S: Read + Write> Peer<S> {
     ) -> Result<Option<ReceivedBody>, p2p::Error> {
         let deadline = ownership.deadline().clone();
         self.fetch_body_internal(request, header, Some(&deadline), progress, Some(ownership))
+            .map(BootstrapResponse::ordinary_body)
+    }
+    pub(crate) fn fetch_bootstrap_body(
+        &mut self,
+        request: u64,
+        header: &Header,
+        ownership: p2p::BodyClaim,
+    ) -> Result<BootstrapResponse<ReceivedBody>, p2p::Error> {
+        let deadline = ownership.deadline().clone();
+        self.fetch_body_internal(request, header, Some(&deadline), None, Some(ownership))
     }
     #[cfg(feature = "eng2-runtime")]
     fn record_body_protocol_rejection(&mut self, header: &Header) {
@@ -670,7 +1192,7 @@ impl<S: Read + Write> Peer<S> {
         limit: Option<&p2p::Deadline>,
         progress: Option<&dyn Fn(usize, usize)>,
         ownership: Option<p2p::BodyClaim>,
-    ) -> Result<Option<ReceivedBody>, p2p::Error> {
+    ) -> Result<BootstrapResponse<ReceivedBody>, p2p::Error> {
         if header.network != self.session.binding().network || header.height == 0 {
             #[cfg(feature = "eng2-runtime")]
             self.record_body_protocol_rejection(header);
@@ -746,10 +1268,7 @@ impl<S: Read + Write> Peer<S> {
             {
                 timing.block = id;
             }
-            let mut query = [0; 41];
-            query[0] = GET_BODY;
-            query[1..9].copy_from_slice(&header.height.to_le_bytes());
-            query[9..].copy_from_slice(&id);
+            let query = body_request(header.height, id);
             ownership.begin_query(self.peer())?;
             self.send_application_before(request, &query, &start_deadline)?;
             let (received, start, start_charge) = self.receive_before(&start_deadline)?;
@@ -768,8 +1287,16 @@ impl<S: Read + Write> Peer<S> {
             if received != request {
                 return Err(p2p::Error::InvalidProtocol);
             }
+            if start.first() == Some(&BUSY) {
+                let busy = Busy::decode(&start)?;
+                if !self.retry_busy_supported() || busy.kind != 1 {
+                    return Err(p2p::Error::InvalidProtocol);
+                }
+                self.note_busy_body(id, busy.retry_ms);
+                return Ok(BootstrapResponse::Busy(busy));
+            }
             if start.len() == 9 && start[0] == UNAVAILABLE && number(&start[1..]) == header.height {
-                return Ok(None);
+                return Ok(BootstrapResponse::Missing);
             }
             if start.len() != 49
                 || start[0] != BODY_START
@@ -852,7 +1379,7 @@ impl<S: Read + Write> Peer<S> {
                 self.policy.max_body_bytes,
             );
             ownership.decoded()?;
-            Ok(Some(ReceivedBody {
+            Ok(BootstrapResponse::Data(ReceivedBody {
                 #[cfg(feature = "eng2-runtime")]
                 receipts: None,
                 ownership,
@@ -868,8 +1395,8 @@ impl<S: Read + Write> Peer<S> {
             let mut result = result;
             timing.end = Some(std::time::Instant::now());
             timing.outcome = match &result {
-                Ok(Some(_)) => 1,
-                Ok(None) => 2,
+                Ok(BootstrapResponse::Data(_)) => 1,
+                Ok(BootstrapResponse::Busy(_) | BootstrapResponse::Missing) => 2,
                 Err(_) => 3,
             };
             timing.transport_error = match &result {
@@ -885,7 +1412,7 @@ impl<S: Read + Write> Peer<S> {
             {
                 trace.write(run, request, &timing);
             }
-            if let Ok(Some(received)) = &mut result {
+            if let Ok(BootstrapResponse::Data(received)) = &mut result {
                 received.observation = received
                     .observation
                     .map(|frame| frame.with_fetch_timing(timing));
@@ -943,6 +1470,36 @@ impl<S: Read + Write> Peer<S> {
         self.session
             .send_control_before(p2p::ENG2_MESSAGE, request, bytes, deadline)
     }
+    /// Meter the payload suffix accepted by the authenticated channel, even
+    /// when a later write or the final flush fails.
+    fn send_upload_frame(
+        &mut self,
+        request: u64,
+        frame: &[u8],
+        payload_bytes: usize,
+        deadline: &p2p::Deadline,
+        #[cfg(feature = "eng2-runtime")] upload: &mut Option<mesh_upload::BodyReservation>,
+    ) -> Result<(), p2p::Error> {
+        let prefix = frame
+            .len()
+            .checked_sub(payload_bytes)
+            .ok_or(p2p::Error::InvalidProtocol)?;
+        #[cfg(feature = "eng2-runtime")]
+        let before = self.session.io_totals().sent;
+        let result = self.send_application_before(request, frame, deadline);
+        #[cfg(feature = "eng2-runtime")]
+        if let Some(upload) = upload {
+            let written = self.session.io_totals().sent.saturating_sub(before);
+            let payload = written
+                .saturating_sub((p2p::HEADER_BYTES + prefix) as u64)
+                .min(payload_bytes as u64);
+            upload.wrote(payload as usize);
+        }
+        #[cfg(not(feature = "eng2-runtime"))]
+        let _ = prefix;
+        result
+    }
+
     pub(crate) fn receive_application_before(
         &mut self,
         deadline: &p2p::Deadline,
@@ -1018,6 +1575,15 @@ impl<S: Read + Write> Peer<S> {
     fn send(&mut self, request: u64, bytes: &[u8]) -> Result<(), p2p::Error> {
         self.session.send_control(p2p::ENG2_MESSAGE, request, bytes)
     }
+    #[cfg(all(test, unix, feature = "eng2-runtime"))]
+    pub(crate) fn request_body_for_test(
+        &mut self,
+        request: u64,
+        header: &Header,
+    ) -> Result<(), p2p::Error> {
+        let id = header.id().map_err(|_| p2p::Error::InvalidProtocol)?;
+        self.send(request, &body_request(header.height, id))
+    }
     fn receive(&mut self) -> Result<(u64, Vec<u8>, p2p::Reservation), p2p::Error> {
         if self.main_receipt_ceiling.is_some() {
             let timeout = self
@@ -1047,6 +1613,13 @@ impl<S: Read + Write> Peer<S> {
         }
     }
 }
+fn body_request(height: u64, id: Hash) -> [u8; 41] {
+    let mut query = [0; 41];
+    query[0] = GET_BODY;
+    query[1..9].copy_from_slice(&height.to_le_bytes());
+    query[9..].copy_from_slice(&id);
+    query
+}
 fn number(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().expect("validated u64 width"))
 }
@@ -1059,6 +1632,8 @@ struct ChunkWriter<'a, S> {
     request: u64,
     offset: usize,
     buffer: Vec<u8>,
+    #[cfg(feature = "eng2-runtime")]
+    reservation: Option<mesh_upload::BodyReservation>,
 }
 impl<S: Read + Write> Write for ChunkWriter<'_, S> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -1075,10 +1650,18 @@ impl<S: Read + Write> Write for ChunkWriter<'_, S> {
         }
         self.buffer[0] = BODY_CHUNK;
         self.buffer[1..9].copy_from_slice(&(self.offset as u64).to_le_bytes());
+        let sent = self.buffer.len() - 9;
         self.peer
-            .send_application_before(self.request, &self.buffer, self.deadline)
+            .send_upload_frame(
+                self.request,
+                &self.buffer,
+                sent,
+                self.deadline,
+                #[cfg(feature = "eng2-runtime")]
+                &mut self.reservation,
+            )
             .map_err(|_| io::Error::other("eng2 chunk send failed"))?;
-        self.offset += self.buffer.len() - 9;
+        self.offset += sent;
         self.buffer.truncate(9);
         Ok(())
     }
@@ -1090,6 +1673,11 @@ impl Peer<p2p::NativeTlsChannel> {
     pub fn encrypted_stream_bytes(&self) -> (u64, u64) {
         self.session.encrypted_stream_bytes()
     }
+    #[cfg(all(feature = "eng2-runtime", feature = "eng2-rehearsal"))]
+    pub(crate) fn bind_bootstrap_body_trace(&mut self) {
+        self.body_trace_id = self.session.bootstrap_body_trace_id();
+    }
+
     /// Retire the authenticated stream before starting a full application cycle
     /// that cannot fit within its unchanged wire, record or lifetime limits.
     #[cfg(feature = "eng2-runtime")]
@@ -1238,6 +1826,216 @@ pub(crate) mod tests {
             nonce: 1,
         };
         (body, header)
+    }
+
+    #[test]
+    fn announcement_and_busy_frames_round_trip_and_bind_identity() {
+        let g = genesis();
+        let binding = binding(&g);
+        let (_, header) = body_header(&g);
+        let item = Announcement {
+            id: header.id().unwrap(),
+            header: header.clone(),
+            body_len: 4096,
+        };
+        let encoded = Announcement::encode_many(std::slice::from_ref(&item)).unwrap();
+        assert_eq!(
+            Announcement::decode_many(&encoded, &binding.network).unwrap(),
+            vec![item]
+        );
+
+        let mut wrong = encoded.clone();
+        wrong[2 + super::super::header::HEADER_BYTES] ^= 1;
+        assert!(Announcement::decode_many(&wrong, &binding.network).is_err());
+        assert!(
+            Busy::decode(
+                &Busy {
+                    kind: 2,
+                    reason: 1,
+                    retry_ms: 500
+                }
+                .encode()
+                .unwrap()
+            )
+            .is_ok()
+        );
+        assert!(Busy::decode(&[BUSY, 2, 1, 1, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn receive_request_exposes_announcement_and_busy_without_body_fetch() {
+        let g = genesis();
+        let binding = binding(&g);
+        let (_, header) = body_header(&g);
+        let announcement = Announcement {
+            id: header.id().unwrap(),
+            header,
+            body_len: 128,
+        };
+        let announce = Announcement::encode_many(std::slice::from_ref(&announcement)).unwrap();
+        let busy = Busy {
+            kind: 1,
+            reason: 2,
+            retry_ms: 1000,
+        }
+        .encode()
+        .unwrap();
+        let input = [frame(7, &announce, binding), frame(8, &busy, binding)].concat();
+        let mut peer = Peer::new(
+            session(input, binding, p2p::Budget::default()),
+            &g,
+            policy(),
+        )
+        .unwrap();
+        assert_eq!(
+            peer.receive_request().unwrap(),
+            (7, Request::Announcement(vec![announcement]))
+        );
+        assert_eq!(
+            peer.receive_request().unwrap(),
+            (
+                8,
+                Request::Busy(Busy {
+                    kind: 1,
+                    reason: 2,
+                    retry_ms: 1000
+                })
+            )
+        );
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    #[test]
+    fn mesh_upload_counts_only_the_payload_written_before_failure() {
+        struct PartialWrite(usize);
+        impl Read for PartialWrite {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for PartialWrite {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                let count = self.0.min(bytes.len());
+                self.0 -= count;
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let genesis = genesis();
+        let uploads = std::sync::Arc::new(mesh_upload::Uploads::default());
+        let session = p2p::Session::from_test_peer_channel(
+            PartialWrite(p2p::HEADER_BYTES + 7 + 13),
+            binding(&genesis),
+            p2p::Budget::default(),
+            [3; 32],
+            p2p::Role::Miner,
+        );
+        let mut peer = Peer::new(session, &genesis, policy()).unwrap();
+        peer.set_mesh_protocol(2);
+        peer.bind_mesh_uploads(uploads.clone(), p2p::Cancellation::default());
+        let mut claim = peer.reserve_recent_upload(32).unwrap();
+        let deadline = p2p::Deadline::new(Duration::from_secs(2));
+        assert!(
+            peer.send_upload_frame(1, &[1; 39], 32, &deadline, &mut claim)
+                .is_err()
+        );
+        drop(claim);
+        let measured = uploads.snapshot(Instant::now()).unwrap();
+        assert_eq!(measured.recent_block_served_bytes, 13);
+        assert_eq!(measured.used_bytes, 13);
+    }
+
+    #[test]
+    fn mesh_feature_probe_selects_only_the_negotiated_intersection() {
+        let g = genesis();
+        let b = binding(&g);
+        let selected = FEATURE_EXTENDED_BLOCK | FEATURE_RETRY_BUSY;
+        let mut capabilities = vec![MESH_FEATURES, MESH_FEATURE_VERSION];
+        capabilities.extend_from_slice(&KNOWN_FEATURES.to_le_bytes());
+        capabilities.extend_from_slice(&selected.to_le_bytes());
+        let mut ack = vec![MESH_FEATURE_ACK, MESH_FEATURE_VERSION];
+        ack.extend_from_slice(&selected.to_le_bytes());
+        let input = [
+            frame(u64::MAX - 10, &capabilities, b),
+            frame(u64::MAX - 9, &ack, b),
+        ]
+        .concat();
+        let mut peer = Peer::new(session(input, b, p2p::Budget::default()), &g, policy()).unwrap();
+        peer.set_mesh_protocol(2);
+        assert_eq!(
+            peer.probe_mesh_features(
+                u64::MAX - 10,
+                u64::MAX - 9,
+                FEATURE_EXTENDED_BLOCK | FEATURE_RETRY_BUSY,
+                FEATURE_EXTENDED_BLOCK | FEATURE_RETRY_BUSY,
+            )
+            .unwrap(),
+            selected
+        );
+        assert!(peer.announcements_supported());
+        assert!(peer.retry_busy_supported());
+    }
+
+    #[test]
+    fn mesh_feature_selection_is_bound_to_one_advertisement() {
+        let g = genesis();
+        let mut peer = Peer::new(
+            session(vec![], binding(&g), p2p::Budget::default()),
+            &g,
+            policy(),
+        )
+        .unwrap();
+        peer.set_mesh_protocol(2);
+        let features = FEATURE_EXTENDED_BLOCK | FEATURE_RETRY_BUSY;
+        let choose = |peer: &mut Peer<_>, selected| {
+            peer.accept_mesh_feature_selection(2, selected, features, features)
+        };
+
+        assert!(choose(&mut peer, FEATURE_EXTENDED_BLOCK).is_err());
+        peer.send_mesh_feature_capabilities(1, features, features)
+            .unwrap();
+        choose(&mut peer, FEATURE_EXTENDED_BLOCK).unwrap();
+        assert!(choose(&mut peer, FEATURE_RETRY_BUSY).is_err());
+        assert!(
+            peer.send_mesh_feature_capabilities(3, features, features)
+                .is_err()
+        );
+        assert_eq!(peer.mesh_features(), Some(FEATURE_EXTENDED_BLOCK));
+    }
+
+    #[test]
+    fn mesh_feature_probe_keeps_legacy_peer_on_unavailable() {
+        let g = genesis();
+        let b = binding(&g);
+        let mut unavailable = vec![UNAVAILABLE];
+        unavailable.extend_from_slice(&MESH_FEATURE_HEIGHT.to_le_bytes());
+        let mut peer = Peer::new(
+            session(
+                frame(u64::MAX - 10, &unavailable, b),
+                b,
+                p2p::Budget::default(),
+            ),
+            &g,
+            policy(),
+        )
+        .unwrap();
+        peer.set_mesh_protocol(2);
+        assert_eq!(
+            peer.probe_mesh_features(
+                u64::MAX - 10,
+                u64::MAX - 9,
+                FEATURE_EXTENDED_BLOCK | FEATURE_RETRY_BUSY,
+                FEATURE_EXTENDED_BLOCK | FEATURE_RETRY_BUSY,
+            )
+            .unwrap(),
+            0
+        );
+        assert!(!peer.announcements_supported());
     }
     fn start(header: &Header, length: usize) -> Vec<u8> {
         let mut bytes = vec![BODY_START];
@@ -2250,6 +3048,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn optional_lane_accepts_the_full_negotiated_announcement_limit() {
+        let g = genesis();
+        let b = binding(&g);
+        let (_, header) = body_header(&g);
+        let item = Announcement {
+            id: header.id().unwrap(),
+            header,
+            body_len: 512,
+        };
+        let items = vec![item; Announcement::MAX_COUNT];
+        let payload = Announcement::encode_many(&items).unwrap();
+        for enabled in [false, true] {
+            let mut peer = Peer::new(
+                session(frame(7, &payload, b), b, p2p::Budget::default()),
+                &g,
+                policy(),
+            )
+            .unwrap();
+            peer.set_mesh_protocol(2);
+            peer.set_mesh_features(if enabled { FEATURE_EXTENDED_BLOCK } else { 0 })
+                .unwrap();
+            let received = peer.receive_headers();
+            if enabled {
+                assert_eq!(received.unwrap().1.len(), Announcement::MAX_COUNT);
+            } else {
+                assert!(received.is_err());
+            }
+        }
+    }
+
+    #[test]
     fn optional_lane_headers_are_bounded_and_cannot_retain_unsolicited_responses() {
         let g = genesis();
         let binding = binding(&g);
@@ -2436,9 +3265,58 @@ pub(crate) mod tests {
         assert!(origin.elapsed() < std::time::Duration::from_secs(3));
         true
     }
+    #[cfg(feature = "native-p2p")]
+    #[test]
+    fn signed_bootstrap_body_distinguishes_busy_and_matching_unavailable() {
+        let g = genesis();
+        let (_, header) = body_header(&g);
+        let bound = binding(&g);
+        let id = header.id().unwrap();
+        let busy = Busy {
+            kind: 1,
+            reason: 1,
+            retry_ms: 1_500,
+        };
+        let mut unavailable = vec![UNAVAILABLE];
+        unavailable.extend_from_slice(&header.height.to_le_bytes());
+        let wire = [
+            frame(1, &busy.encode().unwrap(), bound),
+            frame(2, &unavailable, bound),
+        ]
+        .concat();
+        let budget = p2p::Budget::new(32 * 1024 * 1024);
+        let deadline = p2p::Deadline::new(BODY_FETCH_TIMEOUT);
+        let scope = budget
+            .resident_body_scope(717, Instant::now() + BODY_FETCH_TIMEOUT)
+            .unwrap();
+        let authorization = budget
+            .authorize_body(&scope, bound, header.height, id, &deadline)
+            .unwrap();
+        let mut client = Peer::new(session(wire, bound, budget), &g, policy()).unwrap();
+        client.set_mesh_protocol(2);
+        for request in 1..=2 {
+            let ownership = client
+                .claim_body_authorized(&header, &authorization, p2p::BodyMode::Legacy)
+                .unwrap();
+            let reply = client
+                .fetch_bootstrap_body(request, &header, ownership)
+                .unwrap();
+            if request == 1 {
+                assert!(matches!(reply, BootstrapResponse::Busy(value) if value == busy));
+            } else {
+                assert!(matches!(reply, BootstrapResponse::Missing));
+            }
+        }
+    }
+
     #[test]
     fn three_unavailable_replies_preserve_the_last_body_query() {
         assert!(fetch_after_unavailable_replies(3));
+    }
+
+    #[test]
+    fn four_unavailable_replies_exhaust_the_ordinary_body_query_budget() {
+        assert!(!fetch_after_unavailable_replies(4));
     }
 
     #[cfg(feature = "eng2-runtime")]

@@ -60,6 +60,41 @@ impl<'a> PreparedActions<'a> {
     }
 }
 
+#[cfg(feature = "eng2-runtime")]
+impl crate::producer::TemplateState for ChainPreview<'_> {
+    fn network(&self) -> crate::wire::Hash {
+        self.delta.context.network
+    }
+    fn height(&self) -> u64 {
+        self.delta.context.height
+    }
+    fn tip(&self) -> crate::wire::Hash {
+        self.delta.snapshot.selector.block_id
+    }
+    fn median_time_past(&self) -> u64 {
+        State::median_of(&self.timestamps)
+    }
+    fn next_target(&self) -> crate::wire::Hash {
+        State::target_after(
+            &self.parent.config,
+            self.delta.context.height,
+            self.delta.context.timestamp,
+        )
+    }
+    fn snapshot_checked(
+        &self,
+        selector: crate::wire::Snapshot,
+    ) -> Result<&crate::state::CanonicalSnapshot, crate::state::SnapshotError> {
+        State::snapshot_at(&self.snapshots, self.delta.context.height, selector)
+    }
+    fn spent(&self, value: &crate::wire::DigestBytes) -> bool {
+        self.delta.spends.contains(value) || self.parent.spent.contains(value)
+    }
+    fn committed(&self, value: &crate::wire::DigestBytes) -> bool {
+        self.delta.outputs.contains(value) || self.parent.commitments.contains(value)
+    }
+}
+
 impl ChainPreview<'_> {
     pub fn versioned_execution(
         &self,
@@ -348,8 +383,44 @@ mod tests {
         );
         assert_eq!(parent.chain.fingerprint(), before);
 
+        #[cfg(feature = "eng2-runtime")]
+        let mining_view = {
+            use crate::producer::TemplateState;
+            let selector = parent.chain.tip_snapshot().selector;
+            let old_root = preview.snapshot_checked(selector).unwrap().recent_root;
+            let spent = *delta.spends.iter().next().unwrap();
+            let output = *delta.outputs.iter().next().unwrap();
+            assert!(preview.spent(&spent));
+            assert!(preview.committed(&output));
+            assert!(!parent.chain.spent.contains(&spent));
+            assert!(!parent.chain.commitments.contains(&output));
+            (
+                preview.height(),
+                preview.tip(),
+                preview.median_time_past(),
+                preview.next_target(),
+                selector,
+                old_root,
+            )
+        };
         let mut committed = parent.clone();
         delta.commit_into(&mut committed.chain).unwrap();
+        #[cfg(feature = "eng2-runtime")]
+        {
+            let (height, tip, median, target, anchor, root) = mining_view;
+            assert_eq!(committed.chain.height, height);
+            assert_eq!(committed.chain.tip, tip);
+            assert_eq!(committed.chain.median_time_past(), median);
+            assert_eq!(committed.chain.next_target(), target);
+            assert_eq!(
+                committed
+                    .chain
+                    .snapshot_checked(anchor)
+                    .unwrap()
+                    .recent_root,
+                root
+            );
+        }
         committed.economics = economics;
         committed.fund = fund;
         committed.governance = governance;

@@ -269,19 +269,7 @@ impl Registry {
 mod tests {
     use super::*;
     fn provider(tag: u8) -> Arc<Provider> {
-        let (_, _, manifest) = super::super::tests::framing_fixture();
-        let encoded = manifest.encode().unwrap();
-        let mut provider = Provider {
-            manifest,
-            encoded,
-            snapshot: b"fixture".to_vec(),
-            _reservation: crate::p2p::Budget::default().reserve(1024 * 1024).unwrap(),
-        };
-        provider.manifest.tip_id = [tag; 32];
-        provider.manifest.certificate.statement.authorization_block = [tag; 32];
-        provider.manifest.bundle = *blake3::hash(&provider.manifest.prefix().unwrap()).as_bytes();
-        provider.encoded = provider.manifest.encode().unwrap();
-        Arc::new(provider)
+        Arc::new(super::super::tests::transport_fixture_tag(tag))
     }
     #[test]
     fn rollover_preserves_exact_peer_bundle_and_preparation_keeps_current() {

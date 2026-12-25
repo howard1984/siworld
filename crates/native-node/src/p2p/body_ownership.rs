@@ -11,6 +11,7 @@ pub(super) const CAPACITY: usize = 32;
 const MESH_ACTIVE_PER_SOURCE: usize = 16;
 const BOOK_CAPACITY: usize = 2048;
 const WINDOW_QUERIES: u64 = 1024;
+const BODY_QUERIES: u8 = 4;
 const MAX_REOPENS_PER_HOUR: usize = 8;
 const REOPEN_HISTORY: Duration = Duration::from_secs(3600);
 const WINDOW_WIRE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -263,6 +264,22 @@ impl Authorization {
     pub(super) fn matches(&self, key: Key, registry: &Arc<Registry>) -> bool {
         self.pin.key == key && Arc::ptr_eq(&self.pin.registry, registry)
     }
+    /// Read the exact and operation query caps without acquiring a lease.
+    pub(crate) fn query_budget_exhausted(&self) -> bool {
+        let Ok(inner) = self.pin.registry.0.lock() else {
+            return false;
+        };
+        let (used, maximum) = inner
+            .resident
+            .as_ref()
+            .map_or((inner.unwindowed_queries, WINDOW_QUERIES), |window| {
+                (window.queries, window.maximum_queries)
+            });
+        used >= maximum
+            || inner.entries.get(&self.pin.key).is_some_and(|entry| {
+                entry.account == self.pin.account && entry.queries >= BODY_QUERIES
+            })
+    }
 }
 impl Registry {
     #[cfg(any(feature = "eng2-runtime", test))]
@@ -500,6 +517,19 @@ impl Registry {
                 || now < entry.expires
                 || entry.retains_retry_history(now)
         });
+        Ok(())
+    }
+    /// Drop finished and failed accounts. An account with a running download or
+    /// a live reader stays, but may be reopened without its old retry history.
+    pub(super) fn forget_idle(&self) -> Result<(), ClaimError> {
+        let mut inner = self.0.lock().map_err(|_| ClaimError::Unavailable)?;
+        inner
+            .entries
+            .retain(|_, entry| entry.owner.is_some() || entry.pins != 0);
+        for entry in inner.entries.values_mut() {
+            entry.reopens = [None; MAX_REOPENS_PER_HOUR];
+            entry.reopen_count = 0;
+        }
         Ok(())
     }
     pub(super) fn authorize(
@@ -764,7 +794,7 @@ impl Registry {
         {
             return Err(ClaimError::PreferUnused);
         }
-        if entry.queries >= 4 {
+        if entry.queries >= BODY_QUERIES {
             return Err(ClaimError::QueryLimit);
         }
         if let Some(owner) = &entry.owner {
@@ -1099,7 +1129,10 @@ impl Lease {
                 .any(|(i, s)| s.is_none() && (peer == owner.source || i + 1 != owner.ordinal));
         source_slot
             && (entry.uses_source(peer) || inner.source_has_room(peer))
-            && entry.queries.checked_add(reserve).is_some_and(|n| n <= 4)
+            && entry
+                .queries
+                .checked_add(reserve)
+                .is_some_and(|n| n <= BODY_QUERIES)
             && used
                 .checked_add(u64::from(reserve))
                 .is_some_and(|n| n <= maximum)
@@ -1164,7 +1197,7 @@ impl Lease {
         {
             return Err(ClaimError::Expired);
         }
-        if entry.queries >= 4 {
+        if entry.queries >= BODY_QUERIES {
             return Err(ClaimError::QueryLimit);
         }
         if entry
@@ -2406,6 +2439,75 @@ mod tests {
         assert!(state.resident.is_none());
         assert_eq!(state.unwindowed_queries, WINDOW_QUERIES);
         assert_eq!(state.active, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "eng2-runtime")]
+    fn a_restarted_search_may_ask_the_only_source_again_and_keeps_running_downloads() {
+        use super::super::{Binding, Budget, Deadline};
+        use crate::eng2::branches::discovery::runtime::{Discovery, resident_limits};
+        let budget = Budget::new(64 * 1024 * 1024);
+        let binding = Binding {
+            network: [1; 32],
+            genesis: [2; 32],
+            verifier: [3; 32],
+        };
+        let mut discovery = Discovery::new(
+            binding.network,
+            binding.genesis,
+            resident_limits(),
+            0,
+            budget.clone(),
+        )
+        .unwrap();
+        let scope = discovery.body_scope();
+        let deadline = || Deadline::new(crate::eng2::transport::BODY_FETCH_TIMEOUT);
+        let authorize =
+            |height| budget.authorize_body(&scope, binding, height, [4; 32], &deadline());
+        // The only server with the block failed until its attempts ran out.
+        let failed = authorize(1).unwrap();
+        for _ in 0..BODY_QUERIES {
+            match budget.claim_body_authorized(&failed, [5; 32], Mode::Legacy) {
+                Ok(lease) => lease.begin_query([5; 32]).unwrap(),
+                Err(_) => break,
+            }
+        }
+        assert!(
+            budget
+                .claim_body_authorized(&failed, [5; 32], Mode::Legacy)
+                .is_err()
+        );
+        drop(failed);
+        let refused = authorize(1).unwrap();
+        assert!(
+            budget
+                .claim_body_authorized(&refused, [5; 32], Mode::Legacy)
+                .is_err()
+        );
+        drop(refused);
+        let running_pin = authorize(2).unwrap();
+        let running = budget
+            .claim_body_authorized(&running_pin, [6; 32], Mode::Legacy)
+            .unwrap();
+        running.begin_query([6; 32]).unwrap();
+
+        discovery.restart(1).unwrap();
+
+        running.check_active().unwrap();
+        assert!(
+            budget
+                .claim_body_authorized(&running_pin, [7; 32], Mode::Legacy)
+                .is_err()
+        );
+        let again = authorize(1).unwrap();
+        let lease = budget
+            .claim_body_authorized(&again, [5; 32], Mode::Legacy)
+            .unwrap();
+        lease.begin_query([5; 32]).unwrap();
+        // Repeating the restart stays valid for as long as the stall lasts.
+        for now in 2..20 {
+            discovery.restart(now).unwrap();
+        }
     }
 
     #[test]

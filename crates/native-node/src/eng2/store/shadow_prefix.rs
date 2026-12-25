@@ -6,6 +6,9 @@
 use super::{generations::Record, *};
 use crate::eng2::snapshot::{ImportLimits, SnapshotState};
 
+/// Rows copied between two disk flushes of an unpublished shadow database.
+const COPY_FLUSH_ROWS: u64 = 64;
+
 pub(in crate::eng2) struct ShadowPrefix {
     source: redb::ReadTransaction,
     selector: Record,
@@ -287,7 +290,15 @@ impl ShadowPrefix {
             .database
             .begin_write()
             .map_err(|_| "shadow prefix write unavailable")?;
-        durable(&mut txn)?;
+        // The target is unpublished scratch: a crash discards it entirely, and
+        // the durable checkpoint commit that ends this copy covers every row.
+        // One disk flush per copied block made a one-block switch take minutes.
+        if height == self.through || height.is_multiple_of(COPY_FLUSH_ROWS) {
+            durable(&mut txn)?;
+        } else {
+            txn.set_durability(Durability::None)
+                .map_err(|_| "shadow durability unavailable")?;
+        }
         {
             let mut table = txn
                 .open_table(INDEX)

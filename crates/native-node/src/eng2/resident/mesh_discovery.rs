@@ -23,11 +23,15 @@ const INTRODUCTION: u8 = 0x61;
 const RECORDS: u8 = 0x62;
 const PROBE: u8 = 0x63;
 const PROBE_REPLY: u8 = 0x64;
+const REFERRAL_PROBE: [u8; 2] = [0x69, 1];
+const REFERRAL_ACK: [u8; 2] = [0x6a, 1];
 const REQUEST: u64 = 1;
 const CHUNK_RECORDS: usize = 8;
 const MAX_RECORDS: usize = 250;
+const MAX_NEW_REFERRALS: usize = 32;
 
 pub(super) const INTRODUCTION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const REFERRAL_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) fn unix_now() -> Result<u64, String> {
@@ -46,13 +50,49 @@ pub(super) fn nonce() -> Result<Hash, String> {
 pub(super) fn sample(
     book: &AddressBook,
     requester: Hash,
+    seeds: &BTreeSet<Hash>,
     maximum: usize,
+    include_new: bool,
 ) -> Result<Vec<SignedEndpoint>, String> {
-    Ok(book.verified(
-        &nonce()?,
-        &BTreeSet::from([requester]),
-        maximum.min(MAX_RECORDS),
-    ))
+    let maximum = maximum.min(MAX_RECORDS);
+    let draw = nonce()?;
+    let mut excluded = seeds.clone();
+    excluded.insert(requester);
+    let new = if include_new {
+        book.referrals(
+            &draw,
+            &excluded,
+            (maximum / 4).min(MAX_NEW_REFERRALS),
+            unix_now()?,
+        )
+    } else {
+        Vec::new()
+    };
+    let maximum = maximum - new.len();
+    let mut records = book.verified(&draw, &excluded, maximum);
+    records.extend(
+        seeds
+            .iter()
+            .filter(|&&seed| seed != requester)
+            .filter_map(|seed| book.verified_record(seed))
+            .take(maximum - records.len())
+            .cloned(),
+    );
+    records.extend(new);
+    Ok(records)
+}
+
+pub(super) fn negotiate_referrals<S: Read + Write>(
+    peer: &mut Peer<S>,
+    deadline: &p2p::Deadline,
+) -> Result<(), p2p::Error> {
+    peer.send_application_before(REQUEST, &REFERRAL_PROBE, deadline)?;
+    let (request, frame, _charge) =
+        peer.receive_application_before(deadline, REFERRAL_ACK.len())?;
+    if request != REQUEST || frame != REFERRAL_ACK {
+        return Err(p2p::Error::InvalidProtocol);
+    }
+    Ok(())
 }
 
 pub(super) fn request<S: Read + Write>(
@@ -61,16 +101,16 @@ pub(super) fn request<S: Read + Write>(
     binding: &p2p::Binding,
     maximum: usize,
     allowed: impl Fn(SocketAddr) -> bool,
+    deadline: &p2p::Deadline,
 ) -> Result<(bool, Vec<SignedEndpoint>), p2p::Error> {
-    let deadline = p2p::Deadline::new(INTRODUCTION_TIMEOUT);
     let mut bytes = Vec::with_capacity(1 + RECORD_BYTES * usize::from(offer.is_some()));
     bytes.push(INTRODUCE);
     if let Some(offer) = offer {
         bytes.extend_from_slice(&offer.encode().map_err(|_| p2p::Error::InvalidProtocol)?);
     }
-    peer.send_application_before(REQUEST, &bytes, &deadline)?;
+    peer.send_application_before(REQUEST, &bytes, deadline)?;
 
-    let (request, header, _charge) = peer.receive_application_before(&deadline, 4)?;
+    let (request, header, _charge) = peer.receive_application_before(deadline, 4)?;
     if request != REQUEST
         || header.len() != 4
         || header[0] != INTRODUCTION
@@ -93,7 +133,7 @@ pub(super) fn request<S: Read + Write>(
     let now = unix_now().map_err(|_| p2p::Error::Unavailable)?;
     for remaining in (0..count).step_by(CHUNK_RECORDS) {
         let expected = 1 + CHUNK_RECORDS.min(count - remaining) * RECORD_BYTES;
-        let (request, frame, _charge) = peer.receive_application_before(&deadline, expected)?;
+        let (request, frame, _charge) = peer.receive_application_before(deadline, expected)?;
         if request != REQUEST || frame.len() != expected || frame[0] != RECORDS {
             return Err(p2p::Error::InvalidProtocol);
         }
@@ -114,13 +154,20 @@ pub(super) fn receive_offer<S: Read + Write>(
     peer: &mut Peer<S>,
     binding: &p2p::Binding,
     deadline: &p2p::Deadline,
-) -> Result<Option<SignedEndpoint>, p2p::Error> {
+) -> Result<(Option<SignedEndpoint>, bool), p2p::Error> {
     let (request, frame, _charge) = peer.receive_application_before(deadline, 1 + RECORD_BYTES)?;
+    let include_new = request == REQUEST && frame == REFERRAL_PROBE;
+    let (request, frame, _charge) = if include_new {
+        peer.send_application_before(REQUEST, &REFERRAL_ACK, deadline)?;
+        peer.receive_application_before(deadline, 1 + RECORD_BYTES)?
+    } else {
+        (request, frame, _charge)
+    };
     if request != REQUEST || frame.first() != Some(&INTRODUCE) {
         return Err(p2p::Error::InvalidProtocol);
     }
     match frame.len() {
-        1 => Ok(None),
+        1 => Ok((None, include_new)),
         length if length == 1 + RECORD_BYTES => {
             let now = unix_now().map_err(|_| p2p::Error::Unavailable)?;
             let record = SignedEndpoint::decode(&frame[1..], binding, now)
@@ -128,7 +175,7 @@ pub(super) fn receive_offer<S: Read + Write>(
             if record.descriptor().fingerprint() != peer.peer() {
                 return Err(p2p::Error::InvalidProtocol);
             }
-            Ok(Some(record))
+            Ok((Some(record), include_new))
         }
         _ => Err(p2p::Error::InvalidProtocol),
     }

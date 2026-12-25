@@ -16,6 +16,7 @@ use crate::{
     proofs::NativeVerifier,
     wire::{Hash, RewardRecord},
 };
+use native::{multi_asset::Digest, settlement::RewardPlan};
 
 #[cfg(feature = "eng2-runtime")]
 fn precommit_failure(original: String) -> super::accept_observation::Failure {
@@ -173,6 +174,39 @@ impl Engine {
         timestamp: u64,
         verifier: &NativeVerifier,
     ) -> Result<Header, String> {
+        self.prepare_work_header(body, timestamp, verifier, |checked| {
+            let staged = checked.legacy_delta(verifier, self.limits)?;
+            Ok((staged.commitment, ()))
+        })
+        .map(|(header, ())| header)
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn prepare_staged_search_header(
+        &self,
+        body: &body::Body,
+        timestamp: u64,
+        verifier: &NativeVerifier,
+    ) -> Result<(Header, SettlementCheck), String> {
+        self.prepare_work_header(body, timestamp, verifier, |checked| {
+            let check = SettlementCheck {
+                inputs: checked.legacy_settlement_inputs()?,
+                proof: body.settlement_proof.clone(),
+            };
+            let staged = checked.legacy_execution_delta(self.limits)?;
+            Ok((staged.commitment, check))
+        })
+    }
+
+    // Only the local template path may choose when to repeat the settlement
+    // check. Network admission and durable application use their original path.
+    fn prepare_work_header<T>(
+        &self,
+        body: &body::Body,
+        timestamp: u64,
+        verifier: &NativeVerifier,
+        finish: impl FnOnce(NativeTransactions<'_>) -> Result<(Hash, T), String>,
+    ) -> Result<(Header, T), String> {
         if !verifier.authenticates(&self.genesis) {
             return Err("native verifier differs from sealed salted genesis".into());
         }
@@ -190,18 +224,19 @@ impl Engine {
             body_commitment: body.commitment(self.body_policy())?,
             nonce: 0,
         };
-        let staged = PreparedBlock::prepare_inner(
-            &self.state,
-            &header,
-            body,
-            self.binding(self.state.tip()),
-            self.body_policy(),
-            HeaderUse::Template,
-        )?
-        .verify_transactions(verifier)?
-        .legacy_delta(verifier, self.limits)?;
-        header.execution_commitment = staged.commitment;
-        Ok(header)
+        let (commitment, result) = finish(
+            PreparedBlock::prepare_inner(
+                &self.state,
+                &header,
+                body,
+                self.binding(self.state.tip()),
+                self.body_policy(),
+                HeaderUse::Template,
+            )?
+            .verify_transactions(verifier)?,
+        )?;
+        header.execution_commitment = commitment;
+        Ok((header, result))
     }
     /// Verify the complete actual native block before changing any chain or
     /// typed-ledger state. All fallible work precedes atomic publication.
@@ -310,6 +345,14 @@ pub(super) struct StagedBlock {
     commitment: Hash,
 }
 impl StagedBlock {
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn template_inputs<'a>(
+        &'a self,
+        parent: &'a SnapshotState,
+    ) -> Result<(crate::chain_transition::ChainPreview<'a>, &'a EconomicState), String> {
+        Ok((self.delta.preview(parent.chain())?, &self.ledgers.economics))
+    }
+
     pub(super) fn restart_image(
         &self,
         parent: &SnapshotState,
@@ -359,7 +402,7 @@ impl PreparationLayout<'_> {
     }
 }
 use crate::eng2_settlement::{FeeSchedule, SettlementPolicy};
-use native::{codec::decode_digest, encryption::PaymentAddress, multi_asset::Digest};
+use native::{codec::decode_digest, encryption::PaymentAddress};
 
 struct CandidateLedgers {
     economics: EconomicState,
@@ -677,6 +720,51 @@ impl<'a> PreparedBlock<'a> {
         })
     }
 }
+struct SettlementInputs {
+    fees: Vec<Digest>,
+    plan: RewardPlan,
+    network: Hash,
+    list_digest: Hash,
+    rewards: Vec<Digest>,
+}
+
+impl SettlementInputs {
+    fn verify(self, verifier: &NativeVerifier, proof: &[u8]) -> Result<(), String> {
+        #[cfg(siworld_native_node)]
+        let _permit = crate::verification_executor::acquire();
+        self.verify_admitted(verifier, proof)
+    }
+
+    fn verify_admitted(self, verifier: &NativeVerifier, proof: &[u8]) -> Result<(), String> {
+        verifier.verify_settlement(
+            &self.fees,
+            &self.plan,
+            self.network,
+            self.list_digest,
+            &self.rewards,
+            proof,
+        )
+    }
+}
+
+/// Owned inputs for the independent local check of one already proved template.
+#[cfg(feature = "eng2-runtime")]
+pub(super) struct SettlementCheck {
+    inputs: SettlementInputs,
+    proof: Vec<u8>,
+}
+
+#[cfg(feature = "eng2-runtime")]
+impl SettlementCheck {
+    pub(super) fn verify(
+        self,
+        verifier: &NativeVerifier,
+        #[cfg(siworld_native_node)] _permit: &crate::verification_executor::Permit,
+    ) -> Result<(), String> {
+        self.inputs.verify_admitted(verifier, &self.proof)
+    }
+}
+
 impl NativeTransactions<'_> {
     pub fn parent(&self) -> &SnapshotState {
         self.parent
@@ -713,6 +801,12 @@ impl NativeTransactions<'_> {
         verifier: &NativeVerifier,
         limits: Limits,
     ) -> Result<StagedBlock, String> {
+        self.legacy_settlement_inputs()?
+            .verify(verifier, &self.body.settlement_proof)?;
+        self.legacy_execution_delta(limits)
+    }
+
+    fn legacy_settlement_inputs(&self) -> Result<SettlementInputs, String> {
         if self.parent.fee_mode() != FeeMode::LegacyMiner
             || self.body.fee_output != legacy_fee_output()
         {
@@ -729,18 +823,16 @@ impl NativeTransactions<'_> {
             .iter()
             .map(|slot| slot.commitment),
         );
-        #[cfg(siworld_native_node)]
-        let verification_permit = crate::verification_executor::acquire();
-        verifier.verify_settlement(
-            &fees,
-            &self.ledgers.settlement.plan,
-            self.header.network,
-            self.body.list_digest(),
-            self.actions.rewards(),
-            &self.body.settlement_proof,
-        )?;
-        #[cfg(siworld_native_node)]
-        drop(verification_permit);
+        Ok(SettlementInputs {
+            fees,
+            plan: self.ledgers.settlement.plan.clone(),
+            network: self.header.network,
+            list_digest: self.body.list_digest(),
+            rewards: self.actions.rewards().to_vec(),
+        })
+    }
+
+    fn legacy_execution_delta(self, limits: Limits) -> Result<StagedBlock, String> {
         let identity = match self.header_use {
             HeaderUse::Mined => self
                 .header

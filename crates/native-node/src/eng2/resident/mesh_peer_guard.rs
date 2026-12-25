@@ -9,6 +9,7 @@ use std::{
 };
 
 const MAX_RECORDS: usize = 4096;
+const INBOUND_SCORE_THRESHOLD: u8 = 8;
 
 #[derive(Clone, Copy)]
 struct Record {
@@ -108,6 +109,19 @@ impl Guard {
         })
     }
 
+    pub(super) fn admits_inbound(&self, peer: Hash, now: Instant) -> bool {
+        self.0.lock().is_ok_and(|state| {
+            state.peers.get(&peer).is_none_or(|record| {
+                record.score < INBOUND_SCORE_THRESHOLD
+                    && record.banned_until.is_none_or(|until| now >= until)
+                    && state
+                        .addresses
+                        .get(&record.address)
+                        .is_none_or(|until| now >= *until)
+            })
+        })
+    }
+
     pub(super) fn invalid(&self, peer: Hash, now: Instant, duration: Duration) {
         let Ok(mut state) = self.0.lock() else {
             return;
@@ -167,6 +181,44 @@ impl Guard {
         }
     }
 
+    pub(super) fn note_timed_download(
+        &self,
+        peer: Hash,
+        timing: Option<super::super::accept_observation::FetchTiming>,
+    ) {
+        if let Some(timing) = timing.filter(|timing| timing.outcome == 1)
+            && let (Some(started), Some(finished)) = (timing.body_start, timing.chunks_end)
+        {
+            self.note_download(
+                peer,
+                timing.bytes,
+                finished.saturating_duration_since(started),
+                finished,
+            );
+        }
+    }
+
+    pub(super) fn rank_recent_sources(&self, peers: &mut Vec<Hash>, minimum: u64, now: Instant) {
+        let Ok(state) = self.0.lock() else {
+            peers.clear();
+            return;
+        };
+        let rate = |id: &Hash| {
+            let record = state.peers.get(id)?;
+            let (sampled, rate) = record.download_rate?;
+            (now.saturating_duration_since(sampled) <= Duration::from_secs(600)
+                && rate >= minimum
+                && record.banned_until.is_none_or(|until| until <= now)
+                && state
+                    .addresses
+                    .get(&record.address)
+                    .is_none_or(|until| *until <= now))
+            .then_some(rate)
+        };
+        peers.retain(|id| rate(id).is_some());
+        peers.sort_unstable_by_key(|id| (std::cmp::Reverse(rate(id)), *id));
+    }
+
     pub(super) fn has_faster_source(
         &self,
         alternatives: &[Hash],
@@ -214,6 +266,7 @@ impl Guard {
         self.0.lock().map_or(
             serde_json::Value::Null,
             |state| serde_json::json!({
+                "scoring_threshold": INBOUND_SCORE_THRESHOLD,
                 "quarantine_events": state.bans,
                 "penalty_events": state.penalties,
                 "rate_penalty_events": state.rate_penalties,
@@ -260,6 +313,21 @@ mod tests {
         assert_eq!(counts["slow_source_events"], 1);
         assert_eq!(counts["rate_penalty_events"], 2);
         assert_eq!(counts["quarantine_events"], 2);
+    }
+
+    #[test]
+    fn optional_scoring_rejects_only_high_penalty_inbound_peers() {
+        let guard = Guard::default();
+        let now = Instant::now();
+        let peer = [9; 32];
+        let address = IpAddr::from([198, 51, 100, 9]);
+        assert!(guard.verified(peer, address, now));
+        assert!(guard.admits_inbound(peer, now));
+        for _ in 0..INBOUND_SCORE_THRESHOLD {
+            guard.rate_violation(peer, now, u8::MAX, Duration::from_secs(1));
+        }
+        assert!(!guard.admits_inbound(peer, now));
+        assert!(!guard.admits_inbound(peer, now + Duration::from_secs(2)));
     }
 
     #[test]

@@ -2,10 +2,13 @@
 
 ## Overview
 
-SIWORLD Miner runs RandomX and an outbound-only validating node on the same
-host. It synchronizes verified chain state before producing work. The miner
+SIWORLD Miner runs RandomX and a validating node on the same host. The node
+accepts inbound peers on TCP port 40201 unless you turn this off with
+`siworld-miner config inbound off`. It synchronizes verified chain state before producing work. The miner
 uses a receiving address for its protocol rewards. Keep wallet credentials
 inside your wallet.
+
+The source is in [`crates/miner-cli/`](../../crates/miner-cli/README.md).
 
 ## Requirements
 

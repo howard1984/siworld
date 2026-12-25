@@ -50,7 +50,9 @@ pub const MAX_HANDSHAKES: usize = 16;
 pub const HANDSHAKE_BYTES: usize = 256 * 1024;
 pub const HANDSHAKE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per-control exchange bound.  This must cover a busy authenticated peer's
+/// cross-region round without making a healthy connection look dead.
+pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,9 +65,44 @@ pub enum Error {
     ResourceExhausted,
     Unconfigured,
 }
-fn io_error(error: io::Error) -> Error {
+#[cfg(feature = "eng2-runtime")]
+#[derive(Clone, Copy)]
+pub(crate) enum PeerIoFailure {
+    ReadEof,
+    Reset,
+    Deadline,
+    BrokenPipe,
+}
+
+#[cfg(feature = "eng2-runtime")]
+thread_local! {
+    // A resident peer worker owns its thread. The caller clears this hint at
+    // each phase boundary, and the existing transport error contract is unchanged.
+    static PEER_IO_FAILURE: std::cell::Cell<Option<PeerIoFailure>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "eng2-runtime")]
+impl PeerIoFailure {
+    pub(crate) fn take() -> Option<Self> {
+        PEER_IO_FAILURE.take()
+    }
+
+    pub(crate) fn last() -> Option<Self> {
+        PEER_IO_FAILURE.get()
+    }
+}
+
+pub(crate) fn io_error(error: io::Error) -> Error {
     #[cfg(all(test, unix, feature = "eng2-runtime", feature = "eng2-rehearsal"))]
     fetch_trace::observe_io(error.kind());
+    #[cfg(feature = "eng2-runtime")]
+    PEER_IO_FAILURE.set(match error.kind() {
+        io::ErrorKind::UnexpectedEof => Some(PeerIoFailure::ReadEof),
+        io::ErrorKind::ConnectionReset => Some(PeerIoFailure::Reset),
+        io::ErrorKind::TimedOut => Some(PeerIoFailure::Deadline),
+        io::ErrorKind::BrokenPipe => Some(PeerIoFailure::BrokenPipe),
+        _ => None,
+    });
     if error.kind() == io::ErrorKind::InvalidData {
         Error::InvalidProtocol
     } else {
@@ -208,6 +245,13 @@ impl Budget {
             expires,
             Some(self.body_book_charge(body_ownership::scope_charge())?),
         )
+    }
+    pub(crate) fn restart_body_window(
+        &self,
+        advance: &crate::eng2::branches::discovery::BodyWindowAdvance,
+    ) -> Result<(), BodyClaimError> {
+        self.advance_body_window(advance)?;
+        self.0.bodies.forget_idle()
     }
     pub(crate) fn advance_body_window(
         &self,
@@ -971,7 +1015,6 @@ impl ExpectedPeer {
         })
     }
     #[cfg(feature = "native-p2p")]
-    #[cfg_attr(not(feature = "eng2-runtime"), allow(dead_code))]
     pub(crate) fn from_signed_endpoint(
         endpoint: &crate::identity::endpoint::SignedEndpoint,
     ) -> Self {
@@ -1363,6 +1406,39 @@ pub enum Packet {
     },
 }
 #[derive(Clone, Copy)]
+pub(crate) struct PayloadWindow {
+    pub(crate) first_read: Instant,
+    pub(crate) last_read: Instant,
+}
+
+fn read_control_payload(
+    reader: &mut impl Read,
+    body: &mut [u8],
+    prefix: usize,
+) -> io::Result<Option<PayloadWindow>> {
+    let (prefix, payload) = body.split_at_mut(prefix.min(body.len()));
+    reader.read_exact(prefix)?;
+    let mut filled = 0;
+    let mut window = None::<PayloadWindow>;
+    while filled < payload.len() {
+        let count = match reader.read(&mut payload[filled..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        filled += count;
+        let now = Instant::now();
+        let window = window.get_or_insert(PayloadWindow {
+            first_read: now,
+            last_read: now,
+        });
+        window.last_read = now;
+    }
+    Ok(window)
+}
+
+#[derive(Clone, Copy)]
 enum FrameTiming {
     Absolute,
     HeaderThenBody,
@@ -1579,7 +1655,24 @@ impl<S: Read + Write> Session<S> {
             Some(&[ENG2_MESSAGE]),
             Some(maximum),
             FrameTiming::Absolute,
+            None,
         )
+    }
+    pub(crate) fn receive_eng2_measured_payload_before(
+        &mut self,
+        deadline: &Deadline,
+        maximum: usize,
+        prefix: usize,
+    ) -> Result<(Packet, Option<PayloadWindow>), Error> {
+        let mut window = None;
+        let packet = self.receive_frame_policy(
+            deadline.clone(),
+            Some(&[ENG2_MESSAGE]),
+            Some(maximum),
+            FrameTiming::Absolute,
+            Some((prefix, &mut window)),
+        )?;
+        Ok((packet, window))
     }
     /// An admitted neighbor may hold the chain owner before it can reply.
     /// Once its first byte arrives the entire frame has one short I/O limit.
@@ -1593,6 +1686,7 @@ impl<S: Read + Write> Session<S> {
             Some(&[ENG2_MESSAGE]),
             Some(maximum),
             FrameTiming::WaitForOwner,
+            None,
         )
     }
     /// A paired sync request may follow synchronous proof verification by the
@@ -1637,6 +1731,7 @@ impl<S: Read + Write> Session<S> {
             permitted_control,
             None,
             FrameTiming::HeaderThenBody,
+            None,
         )
     }
     fn receive_frame_policy(
@@ -1645,6 +1740,7 @@ impl<S: Read + Write> Session<S> {
         permitted_control: Option<&[u8]>,
         maximum: Option<usize>,
         timing: FrameTiming,
+        payload_window: Option<(usize, &mut Option<PayloadWindow>)>,
     ) -> Result<Packet, Error> {
         let mut header = [0; HEADER_BYTES];
         let mut reader = Timed {
@@ -1721,7 +1817,11 @@ impl<S: Read + Write> Session<S> {
                 fence: self.wire_fence.as_deref(),
                 body_wire: self.body_wire.as_deref(),
             };
-            timed.read_exact(&mut body).map_err(io_error)?;
+            if let Some((prefix, window)) = payload_window {
+                *window = read_control_payload(&mut timed, &mut body, prefix).map_err(io_error)?;
+            } else {
+                timed.read_exact(&mut body).map_err(io_error)?;
+            }
             timed.deadline.check().map_err(io_error)?;
             Ok(Packet::Control {
                 kind,

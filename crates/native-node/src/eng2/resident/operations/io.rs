@@ -85,11 +85,7 @@ impl Files {
             }
         }
     }
-    pub(in crate::eng2::resident) fn read(
-        &self,
-        name: &str,
-        limit: usize,
-    ) -> Result<Option<Vec<u8>>, String> {
+    fn checked_file(&self, name: &str, limit: usize) -> Result<Option<File>, String> {
         let fd = match openat(
             &self.0,
             name,
@@ -102,6 +98,23 @@ impl Files {
         };
         let file = File::from(fd);
         Self::check(&file, false, limit)?;
+        Ok(Some(file))
+    }
+    pub(in crate::eng2::resident) fn present(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<bool, String> {
+        Ok(self.checked_file(name, limit)?.is_some())
+    }
+    pub(in crate::eng2::resident) fn read(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(file) = self.checked_file(name, limit)? else {
+            return Ok(None);
+        };
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1)
             .read_to_end(&mut bytes)

@@ -4,20 +4,23 @@ use super::{body::Body, execution::Engine, genesis::FeeMode, header::Header};
 use crate::{
     pool::Padding,
     producer::{
-        CandidateError, MiningSettings, PreparedCandidate, prepare_candidate_with_plan,
-        prove_candidate,
+        CandidateError, CandidatePosition, MiningSettings, PreparedCandidate, TemplateState,
+        prepare_candidate_positions, prove_candidate,
     },
     proofs::{NativeProver, NativeVerifier},
     wire::Hash,
 };
 use zeroize::Zeroizing;
 
-#[cfg(all(feature = "eng2-runtime", target_os = "macos"))]
+#[cfg(all(
+    feature = "eng2-runtime",
+    any(target_os = "macos", all(target_os = "linux", feature = "linux-miner"))
+))]
 pub(super) mod mac_mining;
 #[cfg(feature = "eng2-runtime")]
 mod parallel;
 #[cfg(feature = "eng2-runtime")]
-pub(crate) use parallel::Batch;
+pub(crate) use parallel::{Batch, NonceCursor, SearchControl};
 
 pub struct ProducedBlock {
     pub header: Header,
@@ -97,6 +100,28 @@ pub struct Work {
     randomx: Option<super::proof_of_work::MiningKeys>,
     reward_secret: Zeroizing<Vec<u8>>,
 }
+
+#[cfg(all(test, feature = "eng2-runtime"))]
+pub(super) fn search_fixture(header: Header) -> Work {
+    Work {
+        header,
+        body: crate::eng2::body::tests::body(),
+        pow_iterations: 0,
+        randomx: None,
+        reward_secret: Zeroizing::new(Vec::new()),
+    }
+}
+
+#[cfg(all(test, feature = "eng2-runtime"))]
+pub(super) fn proved_fixture(parent: Hash, timestamp: u64, body: Body) -> ProvedBlock {
+    ProvedBlock {
+        parent,
+        timestamp,
+        body,
+        reward_secret: Zeroizing::new(Vec::new()),
+    }
+}
+
 pub enum Search {
     Found(ProducedBlock),
     Pending(Work),
@@ -146,23 +171,67 @@ pub(crate) fn prepare_checked(
     operations: Option<crate::eng2_operations::PendingOperations>,
     issuances: Vec<crate::issuance::IssuanceRecord>,
 ) -> Result<PreparedBlock, PrepareError> {
+    prepare_positions(
+        engine,
+        positions
+            .into_iter()
+            .map(CandidatePosition::Ready)
+            .collect(),
+        timestamp,
+        settings,
+        operations,
+        issuances,
+    )
+}
+
+pub(super) fn prepare_positions(
+    engine: &Engine,
+    positions: Vec<CandidatePosition>,
+    timestamp: u64,
+    settings: &MiningSettings,
+    operations: Option<crate::eng2_operations::PendingOperations>,
+    issuances: Vec<crate::issuance::IssuanceRecord>,
+) -> Result<PreparedBlock, PrepareError> {
     let state = engine.state();
     if state.fee_mode() != FeeMode::LegacyMiner {
         return Err(PrepareError::FeeMode);
     }
+    prepare_for_state(
+        engine,
+        state.chain(),
+        state.economics(),
+        positions,
+        timestamp,
+        settings,
+        operations,
+        issuances,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_for_state(
+    engine: &Engine,
+    state: &impl TemplateState,
+    economics: &crate::eng2_economics::EconomicState,
+    positions: Vec<CandidatePosition>,
+    timestamp: u64,
+    settings: &MiningSettings,
+    operations: Option<crate::eng2_operations::PendingOperations>,
+    issuances: Vec<crate::issuance::IssuanceRecord>,
+) -> Result<PreparedBlock, PrepareError> {
     let height = state.height().checked_add(1).ok_or(PrepareError::Height)?;
-    let allocation = state
+    let allocation = engine
+        .state()
         .chain()
         .config
         .fund_allocation
         .as_ref()
         .ok_or(PrepareError::FundAllocation)?;
-    let (_, reward) = state
-        .economics()
+    let (_, reward) = economics
         .prepare(height, settings.mode, allocation)
         .map_err(|_| PrepareError::Economics)?;
-    let candidate = prepare_candidate_with_plan(
-        state.chain(),
+    let candidate = prepare_candidate_positions(
+        state,
         positions,
         timestamp,
         settings,
@@ -179,10 +248,28 @@ pub(crate) fn prepare_checked(
         issuances,
     })
 }
+
 impl PreparedBlock {
     /// Run the actual prover without borrowing the live chain owner.
     pub fn prove(self, prover: &NativeProver) -> Result<ProvedBlock, String> {
-        let produced = prove_candidate(prover, self.candidate)?;
+        self.prove_with(|candidate| prove_candidate(prover, candidate))
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn prove_overlapping(
+        self,
+        prover: &NativeProver,
+        workers: &rayon::ThreadPool,
+        parallel_padding: std::num::NonZeroUsize,
+    ) -> Result<ProvedBlock, String> {
+        self.prove_with(|candidate| candidate.prove_overlapping(prover, workers, parallel_padding))
+    }
+
+    fn prove_with(
+        self,
+        prove: impl FnOnce(PreparedCandidate) -> Result<crate::producer::ProducedBlock, String>,
+    ) -> Result<ProvedBlock, String> {
+        let produced = prove(self.candidate)?;
         let mut body = Body {
             network: produced.block.network,
             height: produced.block.height,
@@ -214,12 +301,33 @@ impl ProvedBlock {
     /// Independently verify the real proof and derive the current execution
     /// template. A changed parent rejects the stale candidate before work.
     pub fn prepare_work(self, engine: &Engine, verifier: &NativeVerifier) -> Result<Work, String> {
+        self.check_parent(engine)?;
+        let header = engine.prepare_header(&self.body, self.timestamp, verifier)?;
+        self.into_work(engine, header)
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn prepare_staged_search(
+        self,
+        engine: &Engine,
+        verifier: &NativeVerifier,
+    ) -> Result<(Work, super::execution::SettlementCheck), String> {
+        self.check_parent(engine)?;
+        let (header, check) =
+            engine.prepare_staged_search_header(&self.body, self.timestamp, verifier)?;
+        Ok((self.into_work(engine, header)?, check))
+    }
+
+    fn check_parent(&self, engine: &Engine) -> Result<(), String> {
         if engine.state().tip() != self.parent
             || engine.state().height().checked_add(1) != Some(self.body.height)
         {
             return Err("proved candidate parent changed".into());
         }
-        let header = engine.prepare_header(&self.body, self.timestamp, verifier)?;
+        Ok(())
+    }
+
+    fn into_work(self, engine: &Engine, header: Header) -> Result<Work, String> {
         let config = &engine.state().chain().config;
         let randomx = if config.pow_algorithm() == siworld_core::pow::Algorithm::SiworldRandomX {
             Some(super::proof_of_work::MiningKeys::for_template(

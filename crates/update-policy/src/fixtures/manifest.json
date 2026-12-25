@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "channel": "stable",
+  "revision": 1,
+  "release_commit": "1111111111111111111111111111111111111111",
+  "notes": "Synthetic update; do not install.\nSecond line.",
+  "mandatory": true,
+  "mandatory_reason": "security",
+  "deadline_height": 12345,
+  "rollout_percent": 10,
+  "platforms": {
+    "darwin-aarch64": {
+      "format": "macos-zip",
+      "file": "synthetic-mac.zip",
+      "version": "0.1.3",
+      "cpu": "aarch64-generic",
+      "url": "https://updates.example.invalid/downloads/updates/0.1.3/synthetic-mac.zip",
+      "size": 154,
+      "sha256": "9aa7a5a6f7ec684893f6b60f37ce90edb92c2f5fb2d672a2b97302852f893e5c"
+    },
+    "windows-x86_64": {
+      "format": "nsis",
+      "file": "synthetic-windows.exe",
+      "version": "0.1.3",
+      "cpu": "x86-64",
+      "url": "https://updates.example.invalid/downloads/updates/0.1.3/synthetic-windows.exe",
+      "size": 34,
+      "sha256": "7bb9f491b0207cef65855a73fdef4367cd446445d2db04c7495912a9780a76e1"
+    },
+    "linux-x86_64-baseline": {
+      "format": "linux-tar-gz",
+      "file": "synthetic-linux-baseline.tar.gz",
+      "version": "0.1.2",
+      "cpu": "x86-64",
+      "url": "https://updates.example.invalid/downloads/updates/0.1.2/synthetic-linux-baseline.tar.gz",
+      "size": 155,
+      "sha256": "8ad0b329bd080215540ef2287928a915cec17cf4a6ececf21ce30c633055e6ff"
+    },
+    "linux-x86_64-v3": {
+      "format": "linux-tar-gz",
+      "file": "synthetic-linux-v3.tar.gz",
+      "version": "0.1.2",
+      "cpu": "x86-64-v3",
+      "url": "https://updates.example.invalid/downloads/updates/0.1.2/synthetic-linux-v3.tar.gz",
+      "size": 152,
+      "sha256": "c622e4b3f9ff162175dd7eaa1e19f6f4f8ade7af3e6b90ceddb6018935082aec"
+    },
+    "linux-aarch64": {
+      "format": "linux-tar-gz",
+      "file": "synthetic-linux-arm64.tar.gz",
+      "version": "0.1.2",
+      "cpu": "aarch64-generic",
+      "url": "https://updates.example.invalid/downloads/updates/0.1.2/synthetic-linux-arm64.tar.gz",
+      "size": 149,
+      "sha256": "7672eb2707d1ba707caa7c0f6a74da120dfb4208298449507c41f97657acb166"
+    }
+  }
+}

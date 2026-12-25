@@ -88,6 +88,7 @@ impl Eng2LightState {
         let candidate = Self::open_local_with_state(
             Self::from_context(context, governance, seed, account, self.header_validation)?,
             bytes,
+            false,
         )?;
         if binding(candidate.context()) != binding(self.context())
             || candidate.wallet().address() != self.wallet().address()
@@ -109,7 +110,51 @@ impl Eng2LightState {
         account: u32,
         bytes: &[u8],
     ) -> Result<Self, String> {
-        Self::open_local_with_state(Self::new(genesis, expected, seed, account)?, bytes)
+        Self::open_local_with_state(Self::new(genesis, expected, seed, account)?, bytes, false)
+    }
+
+    /// Open a complete prefix authenticated by the desktop's machine-local
+    /// credential and current rollback marker. Never pass an ordinary scan
+    /// cursor, a backup, or remotely supplied bytes to this entry point.
+    #[doc(hidden)]
+    pub fn open_locally_attested_work(
+        genesis: &[u8],
+        expected: Hash,
+        seed: Zeroizing<[u8; 32]>,
+        account: u32,
+        bytes: &[u8],
+        expected_work: &[u8],
+    ) -> Result<Self, String> {
+        let result =
+            Self::open_local_with_state(Self::new(genesis, expected, seed, account)?, bytes, true)?;
+        if result.local_work_binding()? != expected_work {
+            return Err("eng2 attested work summary differs".into());
+        }
+        Ok(result)
+    }
+
+    #[doc(hidden)]
+    pub fn local_work_binding(&self) -> Result<Vec<u8>, String> {
+        if !self.header_pow_verified() {
+            return Err("eng2 attestation requires full header work".into());
+        }
+        let mut out = self.height().to_le_bytes().to_vec();
+        out.extend(self.tip());
+        out.extend(self.cumulative_work().to_little_endian());
+        let next = self
+            .height()
+            .checked_add(1)
+            .ok_or("eng2 attested height overflow")?;
+        for height in [self.height().max(1), next] {
+            let key = if self.context.config().pow_algorithm() == pow::Algorithm::SiworldRandomX {
+                pow::randomx_epoch_key(self.context.genesis(), height, |at| self.id_at(at).ok())
+                    .ok_or("eng2 attested epoch ancestor unavailable")?
+            } else {
+                [0; 32]
+            };
+            out.extend(key);
+        }
+        Ok(out)
     }
 
     /// Reopen an authenticated browser cache without upgrading provisional
@@ -124,10 +169,64 @@ impl Eng2LightState {
         Self::open_local_with_state(
             Self::new_for_browser(genesis, expected, seed, account)?,
             bytes,
+            false,
         )
     }
 
-    fn open_local_with_state(mut result: Self, bytes: &[u8]) -> Result<Self, String> {
+    /// Same as `open_local`, reporting `(verified headers, total headers)` while the saved
+    /// prefix is re-verified. Verification is unchanged; the callback only observes progress.
+    pub fn open_local_reporting(
+        genesis: &[u8],
+        expected: Hash,
+        seed: Zeroizing<[u8; 32]>,
+        account: u32,
+        bytes: &[u8],
+        report: &mut dyn FnMut(u64, u64),
+    ) -> Result<Self, String> {
+        Self::open_local_with_state_reporting(
+            Self::new(genesis, expected, seed, account)?,
+            bytes,
+            false,
+            report,
+        )
+    }
+
+    /// Reopen a scan prefix that this wallet itself verified and sealed under
+    /// its own wallet key. Header shape, continuity, receipts and wallet state
+    /// are replayed; the per-header proof-of-work hash is not recomputed,
+    /// because every header was fully verified before the prefix was sealed.
+    /// The caller must still match the prefix tip against the current chain.
+    #[doc(hidden)]
+    pub fn open_local_sealed_prefix_reporting(
+        genesis: &[u8],
+        expected: Hash,
+        seed: Zeroizing<[u8; 32]>,
+        account: u32,
+        bytes: &[u8],
+        report: &mut dyn FnMut(u64, u64),
+    ) -> Result<Self, String> {
+        Self::open_local_with_state_reporting(
+            Self::new(genesis, expected, seed, account)?,
+            bytes,
+            true,
+            report,
+        )
+    }
+
+    fn open_local_with_state(
+        result: Self,
+        bytes: &[u8],
+        locally_attested: bool,
+    ) -> Result<Self, String> {
+        Self::open_local_with_state_reporting(result, bytes, locally_attested, &mut |_, _| {})
+    }
+
+    fn open_local_with_state_reporting(
+        mut result: Self,
+        bytes: &[u8],
+        locally_attested: bool,
+        report: &mut dyn FnMut(u64, u64),
+    ) -> Result<Self, String> {
         if bytes.len() < 32 || bytes.len() > MAX_CACHE {
             return Err("eng2 cache byte limit rejected".into());
         }
@@ -141,7 +240,10 @@ impl Eng2LightState {
             HeaderValidation::FullWork => magic == MAGIC || magic == LEGACY_MAGIC,
             HeaderValidation::CheckpointAuthenticated => magic == CHECKPOINT_MAGIC,
         };
-        if !compatible || take(&mut input, 129)? != binding(&result.context) {
+        if !compatible
+            || (locally_attested && magic != MAGIC)
+            || take(&mut input, 129)? != binding(&result.context)
+        {
             return Err("eng2 cache network, genesis, rules, profile or fee mode differs".into());
         }
         let address = result.wallet.address();
@@ -155,18 +257,27 @@ impl Eng2LightState {
         {
             return Err("eng2 cache header history bound rejected".into());
         }
+        let total_headers = (headers.len() / HEADER_BYTES) as u64;
         for raw in headers.as_chunks::<HEADER_BYTES>().0 {
             let header = Header::decode(raw, &result.context.config().network)
                 .map_err(|_| "eng2 cached header rejected")?;
-            verify_header(
-                &result.context,
-                &result.state,
-                &result.headers,
-                &header,
-                result.header_validation,
-            )?;
+            if locally_attested {
+                verify_header_shape(&result.state, &header)?;
+            } else {
+                verify_header(
+                    &result.context,
+                    &result.state,
+                    &result.headers,
+                    &header,
+                    result.header_validation,
+                )?;
+            }
             advance_header(&mut result.state, &header, result.header_validation)?;
             result.headers.push(header);
+            let done = result.headers.len() as u64;
+            if done % 64 == 0 || done == total_headers {
+                report(done, total_headers);
+            }
         }
         let count = u64::from_le_bytes(take(&mut input, 8)?.try_into().expect("fixed leaf count"));
         let root = take(&mut input, 48)?.try_into().expect("fixed tree root");

@@ -9,8 +9,6 @@ use crate::{
     },
     identity::{NativeIdentity, PeerPin},
 };
-use std::net::Ipv4Addr;
-use std::net::SocketAddr;
 use std::{
     net::TcpListener,
     path::{Path, PathBuf},
@@ -75,10 +73,22 @@ fn configuration(
         #[cfg(target_os = "macos")]
         randomx_mode: None,
         peers,
-        mesh_limits: Some(MeshLimits { inbound: 16 }),
+        mesh_limits: Some(MeshLimits {
+            inbound: 16,
+            inbound_ceiling: None,
+        }),
+        mesh_upload_budget: Default::default(),
         mesh_legacy_compatibility: false,
+        mesh_pinned_only: false,
         mesh_advertise: advertise,
+        mesh_port_mapping: false,
         mesh_port_mapping_gateway: None,
+        mesh_hole_punching: false,
+        mesh_peer_scoring: false,
+        #[cfg(unix)]
+        directory_anchor: None,
+        #[cfg(unix)]
+        directory_lookup_socket: None,
         mesh_routes: routes,
         fixed_relay_peers: Default::default(),
         service_relay_peers: Default::default(),
@@ -106,6 +116,52 @@ fn accept(listener: &TcpListener) -> (std::net::TcpStream, SocketAddr) {
 
 #[test]
 fn mesh_introduction_promotes_verified_callback_and_works_after_seed_is_removed() {
+    check_introduction_callback(false);
+}
+
+#[test]
+fn mesh_mapped_endpoint_requires_authentication_and_is_invalidated_on_expiry_or_change() {
+    check_introduction_callback(true);
+}
+
+#[test]
+fn mesh_private_and_shared_router_leases_never_enable_public_advertisement() {
+    use crate::eng2::resident::mesh_port_mapping::Protocol;
+    let workspace = Workspace::new();
+    let binding = p2p::Binding {
+        network: [1; 32],
+        genesis: [2; 32],
+        verifier: [3; 32],
+    };
+    let (directory, identity) = workspace.node("router-lease", binding);
+    let mut config = configuration(p2p::Role::Miner, None, Routes::Public, vec![]);
+    config.mesh_port_mapping = true;
+    let discovery = Discovery::open(&directory, identity, &config).unwrap();
+    let now = Instant::now();
+    for endpoint in ["192.168.2.10:8243", "100.64.2.10:8243"] {
+        discovery
+            .set_mapped_endpoint(
+                Some((
+                    endpoint.parse().unwrap(),
+                    now + Duration::from_secs(10),
+                    Protocol::NatPmp,
+                )),
+                Some("non_public_external_address"),
+            )
+            .unwrap();
+        let status = discovery.status(now).unwrap();
+        assert_eq!(status["port_mapping_lease"], true);
+        assert_eq!(status["port_mapping_reachable"], false);
+        assert_eq!(
+            status["port_mapping_failure_code"],
+            "non_public_external_address"
+        );
+        assert!(!discovery.mapping_active());
+    }
+}
+
+fn check_introduction_callback(mapped: bool) {
+    use crate::eng2::resident::mesh_port_mapping::Protocol;
     let fixture = crate::eng2::snapshot::tests::bootstrap();
     let genesis = Arc::new(
         Genesis::seal(
@@ -120,11 +176,24 @@ fn mesh_introduction_promotes_verified_callback_and_works_after_seed_is_removed(
     let (seed_dir, seed_identity) = workspace.node("seed", binding);
     let (listener_dir, listener_identity) = workspace.node("listener", binding);
     let (learner_dir, learner_identity) = workspace.node("learner", binding);
-    let seed_tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let (_, other_network_identity) = workspace.node(
+        "other-network",
+        p2p::Binding {
+            network: [0xff; 32],
+            ..binding
+        },
+    );
+    let seed_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let seed_address = seed_tcp.local_addr().unwrap();
-    let node_tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let node_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let node_address = node_tcp.local_addr().unwrap();
-    let virtual_address: SocketAddr = "192.0.2.9:8243".parse().unwrap();
+    let virtual_address: SocketAddr = "10.2.0.9:8243".parse().unwrap();
+    let now = unix_now().unwrap();
+    let invalid_referrals = [
+        SignedEndpoint::issue(&other_network_identity, virtual_address, now).unwrap(),
+        SignedEndpoint::issue(&listener_identity, virtual_address, now - 8 * 24 * 60 * 60).unwrap(),
+        SignedEndpoint::issue(&listener_identity, "10.3.0.9:8243".parse().unwrap(), now).unwrap(),
+    ];
     let routes = Routes::Loopback([(virtual_address, node_address)].into());
     let descriptor = seed_identity.descriptor().unwrap();
     let pin = PeerPin::from_trusted_descriptor(&descriptor, &binding).unwrap();
@@ -162,10 +231,10 @@ fn mesh_introduction_promotes_verified_callback_and_works_after_seed_is_removed(
     .unwrap();
     let seed_connection = connector(seed_identity, vec![]);
     let accept_seed = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for attempt in 0..5 {
             let (socket, address) = accept(&seed_tcp);
             let cancel = p2p::Cancellation::default();
-            let (peer, route) = seed_connection
+            let (mut peer, route) = seed_connection
                 .accept_routed(
                     socket,
                     Instant::now(),
@@ -175,6 +244,26 @@ fn mesh_introduction_promotes_verified_callback_and_works_after_seed_is_removed(
                 )
                 .unwrap();
             assert!(route == Some(MeshRoute::Introduction));
+            if attempt == 1 || attempt == 2 {
+                // This is the pre-extension listener: an unknown request closes
+                // its authenticated introduction stream.
+                let deadline = p2p::Deadline::new(INTRODUCTION_TIMEOUT);
+                let (id, frame, _charge) = peer.receive_application_before(&deadline, 2).unwrap();
+                assert_eq!(id, REQUEST);
+                assert_eq!(frame, REFERRAL_PROBE);
+                if attempt == 1 {
+                    peer.send_application_before(REQUEST + 1, &REFERRAL_ACK, &deadline)
+                        .unwrap();
+                }
+                continue;
+            }
+            if attempt == 3 {
+                let deadline = p2p::Deadline::new(INTRODUCTION_TIMEOUT);
+                let (offer, include_new) = receive_offer(&mut peer, &binding, &deadline).unwrap();
+                assert!(offer.is_none() && !include_new);
+                respond(&mut peer, false, &invalid_referrals, &deadline).unwrap();
+                continue;
+            }
             seed.introduce(
                 peer,
                 address.ip(),
@@ -186,22 +275,38 @@ fn mesh_introduction_promotes_verified_callback_and_works_after_seed_is_removed(
         }
     });
 
-    let listener = Discovery::open(
-        &listener_dir,
-        listener_identity.clone(),
-        &configuration(
-            p2p::Role::Wallet,
-            Some(virtual_address),
-            Routes::Loopback(Default::default()),
-            vec![seed_target()],
-        ),
-    )
-    .unwrap();
+    let mut listener_config = configuration(
+        p2p::Role::Wallet,
+        (!mapped).then_some(virtual_address),
+        Routes::Loopback(Default::default()),
+        vec![seed_target()],
+    );
+    listener_config.mesh_port_mapping = mapped;
+    let listener =
+        Discovery::open(&listener_dir, listener_identity.clone(), &listener_config).unwrap();
+    let lease_end = Instant::now() + Duration::from_secs(60);
+    if mapped {
+        listener
+            .set_mapped_endpoint(Some((virtual_address, lease_end, Protocol::Pcp)), None)
+            .unwrap();
+        let status = listener.status(Instant::now()).unwrap();
+        assert_eq!(status["port_mapping_enabled"], true);
+        assert_eq!(status["port_mapping_lease"], true);
+        assert_eq!(status["port_mapping_protocol"], "pcp");
+        assert_eq!(status["port_mapping_reachable"], false);
+        assert_eq!(status["port_mapping_failure_code"], "callback_unverified");
+        assert!(
+            !status
+                .to_string()
+                .contains(&virtual_address.ip().to_string())
+        );
+    }
     let listener_client = connector(listener_identity, vec![expected.clone()]);
     let listener_server = listener_client.clone();
     let genesis_id = genesis.id();
     let accept_node = std::thread::spawn(move || {
-        for index in 0..3 {
+        let probes = if mapped { 2 } else { 3 };
+        for index in 0..=probes {
             let (socket, _) = accept(&node_tcp);
             let (mut peer, route) = listener_server
                 .accept_routed(
@@ -212,7 +317,7 @@ fn mesh_introduction_promotes_verified_callback_and_works_after_seed_is_removed(
                     crate::eng2::connector::RouteAdmission::Mesh,
                 )
                 .unwrap();
-            if index < 2 {
+            if index < probes {
                 assert!(route == Some(MeshRoute::Probe));
                 respond_probe(&mut peer).unwrap();
             } else {
@@ -244,6 +349,24 @@ fn mesh_introduction_promotes_verified_callback_and_works_after_seed_is_removed(
         )
         .unwrap();
     assert_eq!(listener.status(Instant::now()).unwrap()["reachable"], true);
+    if mapped {
+        let status = listener.status(Instant::now()).unwrap();
+        assert_eq!(status["port_mapping_reachable"], true);
+        let expired = listener.status(lease_end).unwrap();
+        assert_eq!(expired["port_mapping_lease"], false);
+        assert_eq!(expired["port_mapping_reachable"], false);
+        assert_eq!(expired["port_mapping_failure_code"], "lease_expired");
+        listener
+            .set_mapped_endpoint(
+                Some(("10.2.0.9:8244".parse().unwrap(), lease_end, Protocol::Pcp)),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            listener.status(Instant::now()).unwrap()["port_mapping_reachable"],
+            false
+        );
+    }
 
     let learner = Discovery::open(
         &learner_dir,
@@ -251,7 +374,42 @@ fn mesh_introduction_promotes_verified_callback_and_works_after_seed_is_removed(
         &configuration(p2p::Role::Wallet, None, routes.clone(), vec![seed_target()]),
     )
     .unwrap();
-    let learner_connection = connector(learner_identity.clone(), vec![expected]);
+    let learner_connection = connector(learner_identity.clone(), vec![expected.clone()]);
+    assert!(learner.candidates(&BTreeSet::new(), 8).unwrap().is_empty());
+    let query = learner
+        .next_query(Instant::now(), &BTreeSet::new())
+        .unwrap()
+        .unwrap();
+    assert!(matches!(query, Query::Introduction { .. }));
+    assert_eq!(
+        learner.query(
+            query,
+            &learner_connection,
+            p2p::Role::Wallet,
+            p2p::Cancellation::default()
+        ),
+        Err("mesh referral acknowledgment rejected".into()),
+    );
+    learner.retry_seeds(Instant::now()).unwrap();
+    let query = learner
+        .next_query(Instant::now(), &BTreeSet::new())
+        .unwrap()
+        .unwrap();
+    learner
+        .query(
+            query,
+            &learner_connection,
+            p2p::Role::Wallet,
+            p2p::Cancellation::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        learner.status(Instant::now()).unwrap()["pending_addresses"],
+        0
+    );
+    assert!(learner.candidates(&BTreeSet::new(), 8).unwrap().is_empty());
+
+    learner.retry_seeds(Instant::now()).unwrap();
     let query = learner
         .next_query(Instant::now(), &BTreeSet::new())
         .unwrap()
@@ -270,12 +428,135 @@ fn mesh_introduction_promotes_verified_callback_and_works_after_seed_is_removed(
     assert_eq!(observation["single_introduction_source"], true);
     assert_eq!(observation["pending_addresses"], 1);
     assert_eq!(observation["verified_addresses"], 0);
+    assert!(learner.candidates(&BTreeSet::new(), 8).unwrap().is_empty());
 
+    if !mapped {
+        let relay_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_address = relay_tcp.local_addr().unwrap();
+        let relay_descriptor = learner_identity.descriptor().unwrap();
+        let pin = PeerPin::from_trusted_descriptor(&relay_descriptor, &binding).unwrap();
+        let relay =
+            p2p::ExpectedPeer::from_pinned_descriptor(binding, relay_descriptor, pin).unwrap();
+        let (_, legacy_identity) = workspace.node("legacy-recipient", binding);
+        let legacy = connector(legacy_identity, vec![relay.clone()]);
+        let (receiver_dir, receiver_identity) = workspace.node("new-referral-recipient", binding);
+        let receiver_connection = connector(receiver_identity.clone(), vec![relay.clone()]);
+        let receiver = Discovery::open(
+            &receiver_dir,
+            receiver_identity,
+            &configuration(
+                p2p::Role::Wallet,
+                None,
+                routes.clone(),
+                vec![Destination {
+                    endpoint: relay_address,
+                    expected: relay.clone(),
+                    ..seed_target()
+                }],
+            ),
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let relay_server = scope.spawn(|| {
+                for _ in 0..2 {
+                    let (socket, source) = accept(&relay_tcp);
+                    let cancel = p2p::Cancellation::default();
+                    let (peer, route) = learner_connection
+                        .accept_routed(
+                            socket,
+                            Instant::now(),
+                            p2p::Role::Bootstrap,
+                            cancel.clone(),
+                            crate::eng2::connector::RouteAdmission::Mesh,
+                        )
+                        .unwrap();
+                    assert!(route == Some(MeshRoute::Introduction));
+                    learner
+                        .introduce(
+                            peer,
+                            source.ip(),
+                            &learner_connection,
+                            p2p::Role::Bootstrap,
+                            cancel,
+                        )
+                        .unwrap();
+                }
+            });
+            let mut legacy_peer = legacy
+                .introduce(
+                    relay_address,
+                    relay,
+                    p2p::Role::Wallet,
+                    p2p::Cancellation::default(),
+                )
+                .unwrap();
+            let (_, records) = request(
+                &mut legacy_peer,
+                None,
+                &binding,
+                MAX_RECORDS,
+                |_| true,
+                &p2p::Deadline::new(INTRODUCTION_TIMEOUT),
+            )
+            .unwrap();
+            assert!(records.is_empty());
+
+            let query = receiver
+                .next_query(Instant::now(), &BTreeSet::new())
+                .unwrap()
+                .unwrap();
+            receiver
+                .query(
+                    query,
+                    &receiver_connection,
+                    p2p::Role::Wallet,
+                    p2p::Cancellation::default(),
+                )
+                .unwrap();
+            relay_server.join().unwrap();
+        });
+        assert_eq!(
+            learner.status(Instant::now()).unwrap()["verified_addresses"],
+            0
+        );
+        assert_eq!(
+            receiver.status(Instant::now()).unwrap()["pending_addresses"],
+            1
+        );
+        assert!(receiver.candidates(&BTreeSet::new(), 8).unwrap().is_empty());
+        let query = receiver
+            .next_query(Instant::now(), &BTreeSet::new())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(query, Query::Probe(_)));
+        receiver
+            .query(
+                query,
+                &receiver_connection,
+                p2p::Role::Wallet,
+                p2p::Cancellation::default(),
+            )
+            .unwrap();
+        let candidates = receiver.candidates(&BTreeSet::new(), 8).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].address(), virtual_address);
+    }
+
+    let probe_started = Instant::now();
+    learner.retry_seeds(probe_started).unwrap();
+    assert_eq!(
+        learner.pending_bootstrap_probe_wait(probe_started).unwrap(),
+        None
+    );
     let probe = learner
-        .next_query(Instant::now(), &BTreeSet::new())
+        .next_query(probe_started, &BTreeSet::new())
         .unwrap()
         .unwrap();
     assert!(matches!(probe, Query::Probe(_)));
+    assert_eq!(
+        learner.pending_bootstrap_probe_wait(probe_started).unwrap(),
+        Some(Duration::from_secs(60))
+    );
     learner
         .query(
             probe,
@@ -288,6 +569,16 @@ fn mesh_introduction_promotes_verified_callback_and_works_after_seed_is_removed(
     assert_eq!(observation["pending_addresses"], 0);
     assert_eq!(observation["verified_addresses"], 1);
     assert_eq!(observation["reachable"], false);
+    assert_eq!(
+        learner.pending_bootstrap_probe_wait(probe_started).unwrap(),
+        None
+    );
+    assert!(matches!(
+        learner
+            .next_query(Instant::now(), &BTreeSet::new())
+            .unwrap(),
+        Some(Query::Introduction { .. })
+    ));
     learner.maintenance(Instant::now()).unwrap();
     assert_eq!(
         learner.status(Instant::now()).unwrap()["address_book_persisted"],
@@ -340,6 +631,118 @@ fn mesh_introduction_promotes_verified_callback_and_works_after_seed_is_removed(
 }
 
 #[test]
+fn mesh_referrals_prefer_verified_non_seed_records() {
+    let workspace = Workspace::new();
+    let binding = p2p::Binding {
+        network: [20; 32],
+        genesis: [21; 32],
+        verifier: [22; 32],
+    };
+    let mut book = AddressBook::new().unwrap();
+    let endpoint = |label: &str, group: u8| {
+        let (_, identity) = workspace.node(label, binding);
+        SignedEndpoint::issue(&identity, SocketAddr::from(([10, group, 0, 1], 8243)), 100).unwrap()
+    };
+    let seed = endpoint("seed", 1);
+    let ordinary = endpoint("ordinary", 2);
+    let pending = endpoint("pending", 3);
+    for record in [&seed, &ordinary] {
+        assert!(book.learn(record.clone()));
+        assert!(book.confirmed(record.clone()));
+    }
+    let pending_id = pending.descriptor().fingerprint();
+    assert!(book.learn(pending));
+    let seed_id = seed.descriptor().fingerprint();
+    let ordinary_id = ordinary.descriptor().fingerprint();
+    let seeds = BTreeSet::from([seed_id]);
+
+    let result = sample(&book, [0; 32], &seeds, 1, false).unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].descriptor().fingerprint(), ordinary_id);
+    let result = sample(&book, ordinary_id, &seeds, 250, false).unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].descriptor().fingerprint(), seed_id);
+    assert!(book.verified_record(&pending_id).is_none());
+}
+
+#[test]
+fn mesh_address_book_bounds_and_preserves_referral_source_groups() {
+    let workspace = Workspace::new();
+    let binding = p2p::Binding {
+        network: [30; 32],
+        genesis: [31; 32],
+        verifier: [32; 32],
+    };
+    let endpoint = |group: u8| {
+        let (_, identity) = workspace.node(&format!("destination-{group}"), binding);
+        SignedEndpoint::issue(&identity, SocketAddr::from(([10, group, 0, 1], 8243)), 100).unwrap()
+    };
+    let mut book = AddressBook::new().unwrap();
+    let shared_source = "11.1.0.1".parse().unwrap();
+    let same_group = "::ffff:11.1.1.2".parse().unwrap();
+    let other_source = "11.2.0.1".parse().unwrap();
+    let first = endpoint(0);
+    assert!(book.learn_from(first.clone(), shared_source));
+    for group in 1..128 {
+        assert!(book.learn_from(endpoint(group), shared_source));
+    }
+    let next = endpoint(128);
+    assert!(!book.learn_from(next.clone(), same_group));
+    let snapshot = workspace.0.join("source-quotas.bin");
+    book.save(&snapshot).unwrap();
+    let mut restored = AddressBook::load(&snapshot, &binding, 100, |_| true).unwrap();
+    assert_eq!(restored.counts(), (0, 128));
+    assert!(!restored.learn_from(next.clone(), same_group));
+    assert!(restored.learn_from(next, other_source));
+    assert!(restored.confirmed(first));
+    assert!(restored.learn_from(endpoint(129), same_group));
+}
+
+#[test]
+fn mesh_feelers_prefer_untried_records_and_bound_repeated_attempts() {
+    let workspace = Workspace::new();
+    let binding = p2p::Binding {
+        network: [33; 32],
+        genesis: [34; 32],
+        verifier: [35; 32],
+    };
+    let (_, first_identity) = workspace.node("first-feeler", binding);
+    let (_, second_identity) = workspace.node("second-feeler", binding);
+    let first =
+        SignedEndpoint::issue(&first_identity, "10.1.0.1:8243".parse().unwrap(), 100).unwrap();
+    let second =
+        SignedEndpoint::issue(&second_identity, "10.2.0.1:8243".parse().unwrap(), 100).unwrap();
+    let mut book = AddressBook::new().unwrap();
+    let now = Instant::now();
+    let excluded = BTreeSet::new();
+    let draw = [9; 32];
+    assert!(book.learn(first.clone()));
+    assert_eq!(
+        book.probe(&draw, &excluded, now).unwrap().address(),
+        first.address()
+    );
+    let refresh = SignedEndpoint::issue(&first_identity, first.address(), 101).unwrap();
+    assert!(book.learn(refresh));
+    assert!(
+        book.probe(&draw, &excluded, now + Duration::from_secs(60))
+            .is_none()
+    );
+    assert!(book.learn(second.clone()));
+    assert_eq!(
+        book.probe(&draw, &excluded, now + Duration::from_secs(60))
+            .unwrap()
+            .address(),
+        second.address(),
+    );
+    assert_eq!(
+        book.probe(&draw, &excluded, now + Duration::from_secs(300))
+            .unwrap()
+            .timestamp(),
+        101,
+    );
+}
+
+#[test]
 fn mesh_address_book_preserves_capacity_for_other_network_groups() {
     let workspace = Workspace::new();
     let binding = p2p::Binding {
@@ -347,58 +750,56 @@ fn mesh_address_book_preserves_capacity_for_other_network_groups() {
         genesis: [18; 32],
         verifier: [19; 32],
     };
-    let endpoint = |index: u8, address: SocketAddr| {
+    let endpoint = |index: u8, group: u8| {
         let (_, identity) = workspace.node(&format!("endpoint-{index}"), binding);
+        let address = SocketAddr::from(([10, group, 0, index + 1], 8243));
         SignedEndpoint::issue(&identity, address, 100).unwrap()
     };
     let mut book = AddressBook::new().unwrap();
-    let same_group: Vec<_> = (0..24)
-        .map(|index| endpoint(index, SocketAddr::from(([192, 0, 2, index + 1], 8243))))
-        .collect();
+    let same_group: Vec<_> = (0..24).map(|index| endpoint(index, 1)).collect();
     for record in &same_group {
         assert!(book.learn(record.clone()));
     }
-    assert!(!book.learn(endpoint(24, "192.0.2.25:8243".parse().unwrap())));
+    assert!(!book.learn(endpoint(24, 1)));
     for (index, record) in same_group.into_iter().enumerate() {
         assert_eq!(book.confirmed(record), index < 8);
     }
     assert_eq!(book.counts(), (8, 16));
 
-    let distinct = endpoint(25, "198.51.100.1:8243".parse().unwrap());
+    let distinct = endpoint(25, 2);
     let fingerprint = distinct.descriptor().fingerprint();
     assert!(book.learn(distinct.clone()));
-    assert!(book.confirmed(distinct.clone()));
-    assert_eq!(book.counts(), (9, 16));
-
-    let pending = endpoint(26, "192.0.2.26:8243".parse().unwrap());
-    let mut persisted = AddressBook::new().unwrap();
-    assert!(persisted.learn(pending));
-    assert!(persisted.learn(distinct.clone()));
-    assert!(persisted.confirmed(distinct));
+    assert!(book.confirmed(distinct));
     let snapshot = workspace.0.join("addresses.bin");
-    persisted.save(&snapshot).unwrap();
+    book.save(&snapshot).unwrap();
     let restored = AddressBook::load(&snapshot, &binding, 100, |_| true).unwrap();
-    assert_eq!(restored.counts(), (1, 1));
+    assert_eq!(restored.counts(), (9, 16));
     assert!(restored.verified_record(&fingerprint).is_some());
+
+    // Version one has the same header followed by records without source groups.
+    let current = std::fs::read(&snapshot).unwrap();
+    let mut legacy = current[..40].to_vec();
+    legacy[..4].copy_from_slice(b"SWB1");
+    for record in current[40..current.len() - 32].chunks_exact(RECORD_BYTES + 5) {
+        legacy.extend_from_slice(&record[5..]);
+    }
+    legacy.extend_from_slice(blake3::hash(&legacy).as_bytes());
+    crate::service::atomic_bytes(&snapshot, &legacy).unwrap();
+    let migrated = AddressBook::load(&snapshot, &binding, 100, |_| true).unwrap();
+    assert_eq!(migrated.counts(), (9, 16));
+    assert!(migrated.verified_record(&fingerprint).is_some());
 }
 
 #[test]
 fn mesh_rehearsal_routes_are_explicit_and_stay_on_loopback() {
-    let sample = serde_json::json!({"192.0.2.1:8243": 24566});
+    let sample = serde_json::json!({"10.12.0.1:8243": 24566});
     assert!(
-        Routes::configured(
-            Some(&sample),
-            Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8243))),
-            true
-        )
-        .is_err()
+        Routes::configured(Some(&sample), Some("0.0.0.0:8243".parse().unwrap()), true).is_err()
     );
     assert!(Routes::configured(Some(&sample), None, false).is_err());
     assert!(
         Routes::configured(
-            Some(&serde_json::json!({
-                (SocketAddr::from((Ipv4Addr::LOCALHOST, 8243)).to_string()): 24566
-            })),
+            Some(&serde_json::json!({"127.0.0.2:8243": 24566})),
             None,
             true
         )
@@ -406,11 +807,11 @@ fn mesh_rehearsal_routes_are_explicit_and_stay_on_loopback() {
     );
     let routes = Routes::configured(Some(&sample), None, true).unwrap();
     assert_eq!(
-        routes.dial("192.0.2.1:8243".parse().unwrap()),
-        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 24566)))
+        routes.dial("10.12.0.1:8243".parse().unwrap()),
+        Some("127.0.0.1:24566".parse().unwrap())
     );
-    assert!(routes.dial("192.0.2.2:8243".parse().unwrap()).is_none());
-    assert!(!routes.accepts_pin("192.0.2.1:8243".parse().unwrap()));
+    assert!(routes.dial("10.12.0.2:8243".parse().unwrap()).is_none());
+    assert!(!routes.accepts_pin("10.12.0.1:8243".parse().unwrap()));
 }
 
 #[cfg(unix)]
@@ -516,11 +917,56 @@ fn native_mesh_policy_replaces_bootstrap_and_admits_fresh_node() {
         .unwrap();
 }
 
+#[cfg(all(unix, feature = "eng2-rehearsal"))]
+#[test]
+#[ignore = "owner-local block relay using two minimum-difficulty synthetic miners"]
+fn outbound_only_miner_receives_and_sends_blocks_over_ordinary_sessions() {
+    assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+    assert!(!matches!(
+        std::env::var("CI").as_deref(),
+        Ok("1") | Ok("true")
+    ));
+    std::thread::Builder::new()
+        .name("outbound-only-mesh-miner".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| run_resident_mesh(1, 3, Scenario::OutboundOnlyMiner))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "owner-local authenticated reconnect on isolated loopback"]
+fn miner_keeps_other_authenticated_seeds_when_one_restarts() {
+    assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+    assert!(!matches!(
+        std::env::var("CI").as_deref(),
+        Ok("1") | Ok("true")
+    ));
+    std::thread::Builder::new()
+        .name("mesh-loopback-seed-refill".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            for pinned in [false, true] {
+                run_resident_mesh(3, 1, Scenario::SeedRefill { pinned });
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[cfg(unix)]
 enum Scenario {
+    SeedRefill {
+        pinned: bool,
+    },
     Anchors,
     ShapedPopulation,
     Blocks,
+    #[cfg(feature = "eng2-rehearsal")]
+    OutboundOnlyMiner,
     Endurance,
     SlowMiner,
     SlowMinerControl,
@@ -707,7 +1153,7 @@ impl Fabric {
                 let (uplink_bps, latency_ms, loss_ppm) = scenario.uplink(index, count);
                 json!({
                     "name": format!("node-{index}"),
-                    "virtual_ip": format!("192.0.2.{}", index + 1),
+                    "virtual_ip": format!("10.{}.0.1", index + 1),
                     "listener_port": listeners.get(index).map(SocketAddr::port),
                     "uplink_bps": uplink_bps,
                     "latency_ms": latency_ms,
@@ -930,6 +1376,10 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
         }
     }
 
+    let seed_refill = match scenario {
+        Scenario::SeedRefill { pinned } => Some(pinned),
+        _ => None,
+    };
     let policy_acceptance = matches!(scenario, Scenario::Policy);
     let rotation = matches!(scenario, Scenario::Rotation);
     let slow_miner = matches!(scenario, Scenario::SlowMiner);
@@ -943,7 +1393,12 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
         _ => None,
     };
     let forks = partition_duration.is_some();
-    let produces = propagation_control
+    #[cfg(feature = "eng2-rehearsal")]
+    let outbound_miner = matches!(scenario, Scenario::OutboundOnlyMiner);
+    #[cfg(not(feature = "eng2-rehearsal"))]
+    let outbound_miner = false;
+    let produces = outbound_miner
+        || propagation_control
         || checkpoint_relay
         || endurance
         || forks
@@ -968,12 +1423,20 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
     } else {
         Genesis::seal(config, fixture.governance, FeeMode::LegacyMiner).unwrap()
     };
+    if seed_refill.is_some() {
+        let started = Instant::now();
+        crate::proofs::NativeVerifier::for_genesis(&genesis).expect("prewarm loopback verifier");
+        eprintln!(
+            "loopback_verifier_prewarm_ms={}",
+            started.elapsed().as_millis()
+        );
+    }
     let expected = crate::local::hex(&genesis.id());
     let genesis_bytes = genesis.encode().unwrap();
     let binding = genesis.peer_binding();
     let miner_index = produces.then_some(seeds_count);
     let existing = seeds_count + surviving_count;
-    let slow_index = slow_miner.then_some(existing - 1);
+    let slow_index = (slow_miner || outbound_miner).then_some(existing - 1);
     let total = existing + usize::from(checkpoint_outage || endurance);
     let listeners_count = if endurance {
         let count = existing / 2;
@@ -986,7 +1449,7 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
     };
 
     let sockets: Vec<_> = (0..listeners_count)
-        .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
     let listeners: Vec<_> = sockets
         .iter()
@@ -997,9 +1460,9 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
         .enumerate()
         .map(|(index, address)| {
             if rotation && index <= seeds_count {
-                format!("203.0.113.{}:{}", index + 1, address.port())
+                format!("11.253.{index}.1:{}", address.port())
             } else {
-                format!("192.0.2.{}:{}", index + 1, address.port())
+                format!("10.{}.0.1:{}", index + 1, address.port())
             }
         })
         .collect();
@@ -1098,7 +1561,7 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
                     resident::pin_peer(&path, &descriptor_path, fingerprint, &expected).unwrap();
                     let endpoint = if shaping {
                         let port = shaped_routes[i][&virtual_addresses[j]].as_u64().unwrap();
-                        SocketAddr::from((Ipv4Addr::LOCALHOST, u16::try_from(port).unwrap()))
+                        SocketAddr::from(([127, 0, 0, 1], u16::try_from(port).unwrap()))
                     } else {
                         listeners[j]
                     };
@@ -1127,7 +1590,7 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
         };
         let role = if i < seeds_count || (rotation && i == seeds_count) {
             "bootstrap"
-        } else if mining {
+        } else if mining || seed_refill.is_some() {
             "miner"
         } else if checkpoint_key.is_some() {
             "validator"
@@ -1138,7 +1601,13 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
             "version": 2, "engineering": true, "role": role,
             "listen": listeners.get(i), "mining": mining, "peers": seeds,
             "checkpoint_key": checkpoint_key,
-            "mesh_limits": { "inbound": if policy_acceptance || (endurance && i < seeds_count) { 128 } else { 16 } },
+            "mesh_limits": { "inbound": if outbound_miner && i == existing - 1 {
+                0
+            } else if policy_acceptance || (endurance && i < seeds_count) {
+                128
+            } else {
+                16
+            } },
             "mesh_simulation_routes": routes,
         });
         if mining {
@@ -1146,6 +1615,20 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
         }
         if let Some(endpoint) = virtual_addresses.get(i) {
             config["mesh_advertise"] = json!(endpoint);
+        }
+        if seed_refill == Some(true) && i >= seeds_count {
+            config["mesh_pinned_only"] = json!(true);
+            config["mesh_limits"]["inbound"] = json!(0);
+            config
+                .as_object_mut()
+                .unwrap()
+                .remove("mesh_simulation_routes");
+            for route in config["peers"].as_array_mut().unwrap() {
+                route
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("checkpoint_reference");
+            }
         }
         let config_path = path.join("resident.json");
         service::atomic_json(&config_path, &config).unwrap();
@@ -1169,6 +1652,49 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
     }
     for seed in seeds.iter() {
         seed.wait(|sample| sample["height"] == 0);
+    }
+    if let Some(pinned) = seed_refill {
+        let client = &mut peers[0];
+        client.start();
+        let authenticated = |sample: &Value| {
+            let observation = &sample["peer_round_observation"];
+            let count = if pinned {
+                observation["pinned_only"]["connected"].as_u64()
+            } else {
+                observation["automatic_bootstrap_sessions"].as_u64()
+            };
+            count.unwrap_or(0)
+        };
+        let ordinals = |sample: &Value| {
+            sample["peer_round_observation"]["connections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["ordinal"].as_u64().unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = client.wait(|sample| authenticated(sample) == 3 && sample["ready"] == true);
+        let original = ordinals(&before);
+        assert_eq!(original.len(), 3);
+        seeds[1].stop();
+        let during = client.wait(|sample| authenticated(sample) == 2 && sample["ready"] == true);
+        let survivors = ordinals(&during);
+        assert_eq!(survivors.len(), 2);
+        assert!(survivors.is_subset(&original));
+        assert!(!during["peer_round_observation"]["last_disconnect"]["phase"].is_null());
+        let public = during["peer_round_observation"].to_string();
+        assert!(!public.contains("127.0.0.1"));
+        assert!(!public.contains("endpoint"));
+        if pinned {
+            assert!(during["peer_round_observation"]["mesh_discovery"].is_null());
+        }
+        seeds[1].start();
+        let after = client.wait(|sample| authenticated(sample) == 3 && sample["ready"] == true);
+        let recovered = ordinals(&after);
+        assert!(survivors.is_subset(&recovered));
+        assert_eq!(recovered.difference(&original).count(), 1);
+        eprintln!("seed_refill pinned={pinned} before=3 during=2 after=3 preserved=2");
+        return;
     }
     let discovery = |sample: &Value| sample["peer_round_observation"]["mesh_discovery"].clone();
     for peer in &mut peers[..listeners_count - seeds_count] {
@@ -1316,6 +1842,52 @@ fn run_resident_mesh(seeds_count: usize, surviving_count: usize, scenario: Scena
         let status = peer.wait(&connected);
         assert_eq!(status["height"], baseline_height);
         assert_eq!(status["tip"], baseline_tip);
+    }
+
+    #[cfg(feature = "eng2-rehearsal")]
+    if outbound_miner {
+        use crate::eng2::rehearsal::partition::set_production_ceiling;
+
+        let outbound = peers.last().unwrap();
+        let status = outbound.wait(|frame| {
+            let observations = &frame["peer_round_observation"];
+            let discovery = &observations["mesh_discovery"];
+            observations["mesh_sessions"]["outbound"] == 1
+                && observations["mesh_sessions"]["reserved"] == 0
+                && discovery["reachable"] == false
+                && discovery["listen_port"].is_null()
+        });
+        eprintln!(
+            "outbound_miner_ordinary_session={}",
+            status["peer_round_observation"]["mesh_sessions"]
+        );
+        for (producer, receiver, height) in [
+            (&peers[0], outbound, baseline_height + 1),
+            (outbound, &peers[0], baseline_height + 2),
+        ] {
+            set_production_ceiling(&producer.path, height).unwrap();
+            let produced = producer.wait_for(Duration::from_secs(120), |frame| {
+                frame["height"] == height
+                    && producer
+                        .find_block_event_ms(frame, "native-block-produced")
+                        .is_some()
+            });
+            let received = receiver.wait_for(Duration::from_secs(120), |frame| {
+                frame["height"] == height
+                    && frame["tip"] == produced["tip"]
+                    && receiver
+                        .find_block_event_ms(frame, "native-block-durably-accepted")
+                        .is_some()
+            });
+            eprintln!(
+                "outbound_miner_durable_relay height={height} tip={}",
+                received["tip"]
+            );
+        }
+        for peer in peers.iter_mut() {
+            peer.stop();
+        }
+        return;
     }
 
     if policy_acceptance {
@@ -1989,7 +2561,7 @@ fn native_mesh_full_listener_evicts_one_peer_and_preserves_reserved_session() {
     .unwrap();
     resident::pin_peer(&seed_dir, &descriptor_path, &fingerprint, &expected_genesis).unwrap();
 
-    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = socket.local_addr().unwrap();
     let config = seed_dir.join("resident.json");
     service::atomic_json(

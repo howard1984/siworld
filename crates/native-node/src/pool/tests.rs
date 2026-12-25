@@ -206,6 +206,51 @@ fn maximum_proof_backpressure_preserves_a_ready_queue_and_resumes_after_consumpt
 }
 
 #[test]
+fn batch_capacity_reserves_both_slots_and_maximum_proof_bytes() {
+    let state = state();
+    let verify = verifier();
+    let mut pool = Pool::new(state.config.network);
+    for index in 0..MAX_ENTRIES - 1 {
+        pool.insert(&state, entry(&state, 1 + index as u32 * 1000), &verify)
+            .unwrap();
+    }
+    assert_eq!(pool.growth_capacity(), 1);
+
+    let mut pool = Pool::new(state.config.network);
+    let capacity = pool.growth_capacity();
+    assert!(capacity < MAX_ENTRIES);
+    for index in 0..capacity {
+        assert_eq!(pool.growth_capacity(), capacity - index);
+        let mut value = entry(&state, 1 + index as u32 * 1000);
+        value.transaction.proof.resize(MAX_TX_PROOF, 1);
+        pool.insert(&state, value, &verify).unwrap();
+    }
+    assert_eq!(pool.growth_capacity(), 0);
+}
+
+#[test]
+fn unused_padding_survives_a_tip_extension_while_its_snapshot_is_canonical() {
+    let mut state = state();
+    let mut pool = Pool::new(state.config.network);
+    let old = state.tip_snapshot().clone();
+    let delayed = entry(&state, 1000);
+    pool.insert(&state, entry(&state, 1), &verifier()).unwrap();
+
+    let mut new = old.clone();
+    new.selector.height += 1;
+    new.selector.block_id = [84; 32];
+    state.height = new.selector.height;
+    state.snapshots.push_back(new);
+    assert_eq!(pool.prune(&state).unwrap(), 0);
+    let reused = pool.take_for_fill(&state, 1).unwrap();
+    assert_eq!(reused[0].transaction.record.snapshot, old.selector);
+
+    // Work completing after the old snapshot is removed cannot be stocked.
+    state.snapshots.pop_front();
+    assert!(pool.insert(&state, delayed, &verifier()).is_err());
+}
+
+#[test]
 fn retained_proof_allocation_discards_unaccounted_spare_capacity() {
     let state = state();
     let verify = verifier();
@@ -317,6 +362,27 @@ fn abandoned_private_templates_do_not_fill_publication_reservations() {
 
 #[cfg(feature = "eng2-runtime")]
 #[test]
+fn reusing_a_private_template_requires_its_unchanged_unspent_reservations() {
+    let mut state = state();
+    let mut pool = Pool::new(state.config.network);
+    pool.insert(&state, entry(&state, 1), &verifier()).unwrap();
+    drop(pool.take_for_fill_with_visibility(&state, 1, true).unwrap());
+    let reservations = pool.private_template_reservations().to_vec();
+    assert!(pool.private_template_is_valid(&state, &reservations));
+    assert!(!pool.private_template_is_valid(&state, &[]));
+
+    let spent = pool.consumed[&reservations[0]].inputs[0];
+    state.spent.insert(spent);
+    assert!(!pool.private_template_is_valid(&state, &reservations));
+    state.spent.remove(&spent);
+    assert!(pool.private_template_is_valid(&state, &reservations));
+
+    pool.mark_template_published();
+    assert!(!pool.private_template_is_valid(&state, &reservations));
+}
+
+#[cfg(feature = "eng2-runtime")]
+#[test]
 fn attempted_publication_is_never_released_by_private_cancellation() {
     let state = state();
     let verify = verifier();
@@ -348,4 +414,70 @@ fn attempted_publication_is_never_released_by_private_cancellation() {
     );
     assert_eq!(pool.len(), 1);
     assert_eq!(pool.consumed.len(), MAX_CONSUMED);
+}
+
+#[cfg(feature = "eng2-runtime")]
+#[test]
+fn independently_proved_stock_requires_the_original_live_verification_context() {
+    for reason in 0..5 {
+        let mut state = state();
+        let verifier = verifier();
+        let value = entry(&state, 1);
+        let public = PublicTransaction::decode(&value.transaction.record.body).unwrap();
+        let root = state.tip_snapshot().recent_root;
+        let verified =
+            VerifiedPadding::verify(value, state.config.network, root, &verifier).unwrap();
+        let mut pool = Pool::new(state.config.network);
+        match reason {
+            0 => state.snapshots.back_mut().unwrap().recent_root = digest(123),
+            1 => state.snapshots.back_mut().unwrap().selector.block_id[0] ^= 1,
+            2 => state.height += 4096,
+            3 => {
+                state.spent.insert(encode_digest(&public.nf[0]));
+            }
+            4 => {
+                state.commitments.insert(encode_digest(&public.cm[2]));
+            }
+            _ => unreachable!(),
+        }
+        assert!(pool.insert_verified(&state, verified).is_err());
+        assert!(pool.is_empty());
+        assert_eq!(verifier.calls.get(), 1);
+    }
+}
+
+#[cfg(feature = "eng2-runtime")]
+#[test]
+fn preview_skips_real_conflicts_and_consumes_only_a_complete_matching_set() {
+    let state = state();
+    let verifier = verifier();
+    let mut pool = Pool::new(state.config.network);
+    let root = state.tip_snapshot().recent_root;
+    let duplicate =
+        VerifiedPadding::verify(entry(&state, 1), state.config.network, root, &verifier).unwrap();
+    pool.insert_verified(&state, duplicate).unwrap();
+    pool.insert(&state, entry(&state, 1000), &verifier).unwrap();
+    let real = vec![entry(&state, 1)];
+    let excluded = SelectionKeys::from_positions(&real).unwrap();
+    let mut budget = usize::MAX;
+    let (ids, _) = pool
+        .preview_positions(&state, 1, &excluded, &mut budget)
+        .unwrap();
+    assert_eq!(
+        ids,
+        [entry(&state, 1000)
+            .transaction
+            .record
+            .statement_id(&state.config.network)]
+    );
+    assert_eq!(pool.len(), 2);
+    assert!(!pool.reserve_preview(&state, &[[0; 32]]));
+    assert_eq!(pool.len(), 2);
+    assert!(pool.reserve_preview(&state, &ids));
+    assert_eq!(pool.len(), 1);
+    pool.mark_template_published();
+    assert!(!pool.reserve_preview(&state, &ids));
+    let spent = VerifiedPadding::verify(entry(&state, 1000), state.config.network, root, &verifier)
+        .unwrap();
+    assert!(pool.insert_verified(&state, spent).is_err());
 }

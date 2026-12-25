@@ -1,11 +1,10 @@
-//! macOS mining backend selection; block validation does not use this module.
+//! Native mining backend selection; block validation does not use this module.
 
 use crate::wire::Hash;
 use siworld_randomx_pow::{Cache, Implementation};
-use std::{
-    process::Command,
-    sync::{Arc, Mutex},
-};
+#[cfg(target_os = "macos")]
+use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -14,6 +13,7 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
+    #[cfg(target_os = "macos")]
     pub(crate) fn parse(
         value: Option<&serde_json::Value>,
         mining: bool,
@@ -34,6 +34,7 @@ impl Mode {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn admit(self) -> Result<(), String> {
         let (previous, available) = effective_available()
             .ok_or("Available memory could not be measured. Mining did not start.")?;
@@ -59,7 +60,8 @@ impl Mode {
     }
 }
 
-fn effective_available() -> Option<(u64, u64)> {
+#[cfg(target_os = "macos")]
+pub(in crate::eng2) fn effective_available() -> Option<(u64, u64)> {
     fn read(program: &str, arguments: &[&str]) -> Option<String> {
         let output = Command::new(program)
             .args(arguments)
@@ -77,6 +79,7 @@ fn effective_available() -> Option<(u64, u64)> {
     available_from_report(&pages, total)
 }
 
+#[cfg(target_os = "macos")]
 fn available_from_report(pages: &str, total: u64) -> Option<(u64, u64)> {
     let page_size: u64 = pages
         .lines()
@@ -106,7 +109,7 @@ fn available_from_report(pages: &str, total: u64) -> Option<(u64, u64)> {
     Some((previous, revised))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[test]
 fn available_memory_counts_speculative_once_and_caps_at_physical_memory() {
     let report = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 30555.\nPages inactive: 394556.\nPages speculative: 60337.\nPages purgeable: 11411.";

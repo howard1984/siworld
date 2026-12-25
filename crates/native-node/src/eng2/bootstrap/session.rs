@@ -1,5 +1,13 @@
 //! Outbound cold-client rounds with the universal phase order. No quarantine
 //! progress is represented as accepted chain state or pending transactions.
+#[cfg(feature = "eng2-runtime")]
+use crate::eng2::{
+    connector::MESH_RENEWAL_VERSION,
+    resident::{
+        mesh_policy_exchange,
+        peers::{POLICY_ROUND_INTERVAL, renewal},
+    },
+};
 use crate::{
     eng2::{
         body::Body,
@@ -66,11 +74,28 @@ pub struct Completed<T> {
     /// Decoded, bounded observations only. Retain the reservations while
     /// staging them; these packets create no signing or state authority.
     pub checkpoints: Vec<OwnedIncoming>,
+    #[cfg(feature = "eng2-runtime")]
+    pub retire_transport: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoundStage {
+    Pull,
+    RoundClose,
+    Checkpoint,
+    Policy,
+    Transactions,
+    Renewal,
 }
 
 pub struct ColdSession {
     owner: Arc<Mutex<ColdOwner>>,
     sequence: Sequence,
+    prelude_requests: usize,
+    #[cfg(feature = "eng2-runtime")]
+    policy_round: u8,
+    #[cfg(feature = "eng2-runtime")]
+    cancel: p2p::Cancellation,
     network: Hash,
     genesis: Hash,
 }
@@ -87,10 +112,37 @@ impl ColdSession {
                 genesis: genesis.id(),
             })),
             sequence: Sequence::default(),
+            prelude_requests: 0,
+            #[cfg(feature = "eng2-runtime")]
+            policy_round: 0,
+            #[cfg(feature = "eng2-runtime")]
+            cancel: p2p::Cancellation::default(),
             network: genesis.config().network,
             genesis: genesis.id(),
         })
     }
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn with_cancellation(mut self, cancel: p2p::Cancellation) -> Self {
+        self.cancel = cancel;
+        self
+    }
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn negotiate_ordinary_source<S: Read + Write>(
+        &mut self,
+        peer: &mut Peer<S>,
+    ) -> Result<bool, Error> {
+        use crate::eng2::transport::{FEATURE_MULTI_BOOTSTRAP, FEATURE_RETRY_BUSY};
+        let supported = FEATURE_MULTI_BOOTSTRAP | FEATURE_RETRY_BUSY;
+        let negotiated = peer.probe_mesh_features(
+            self.sequence.next()?,
+            self.sequence.next()?,
+            supported,
+            supported,
+        )?;
+        self.prelude_requests = if negotiated == 0 { 1 } else { 2 };
+        Ok(negotiated & FEATURE_MULTI_BOOTSTRAP != 0)
+    }
+
     /// Perform finite acquisition, announce only genesis/height zero, finish
     /// reverse pull, consume nonsigning checkpoint packets and complete the
     /// transaction phase. Discard the peer on every error; no phase is skipped.
@@ -100,17 +152,68 @@ impl ColdSession {
         limits: Limits,
         acquire: impl FnOnce(&mut BootstrapPull<'_, S>) -> Result<T, Error>,
     ) -> Result<Completed<T>, Error> {
+        self.round_observed(peer, limits, acquire, |_| {})
+    }
+
+    pub(crate) fn round_observed<S: Read + Write, T>(
+        &mut self,
+        peer: &mut Peer<S>,
+        limits: Limits,
+        acquire: impl FnOnce(&mut BootstrapPull<'_, S>) -> Result<T, Error>,
+        mut stage: impl FnMut(RoundStage),
+    ) -> Result<Completed<T>, Error> {
+        stage(RoundStage::Pull);
         if peer.genesis_id() != self.genesis {
             return Err(Error::Protocol);
         }
-        let (round, acquired) =
-            network::initiate_bootstrap(peer, &self.owner, &mut self.sequence, limits, acquire)?;
+        #[cfg(feature = "eng2-runtime")]
+        if peer.is_mesh_session() {
+            peer.begin_mesh_main_round(
+                crate::eng2::mesh_policy::Limits::default().receipt_ceiling_seconds,
+            );
+        }
+        let prelude_requests = std::mem::take(&mut self.prelude_requests);
+        let (round, acquired) = network::initiate_bootstrap_with_prelude(
+            peer,
+            &self.owner,
+            &mut self.sequence,
+            limits,
+            prelude_requests,
+            |pull| {
+                let acquired = acquire(pull)?;
+                stage(RoundStage::RoundClose);
+                Ok(acquired)
+            },
+        )?;
+        stage(RoundStage::Checkpoint);
         let checkpoints = checkpoint_exchange::initiate(peer, &[], self.network)?;
+        #[cfg(feature = "eng2-runtime")]
+        if peer.is_mesh_session() {
+            if self.policy_round == 0 {
+                stage(RoundStage::Policy);
+                // A quarantined client has no admitted policy state.
+                mesh_policy_exchange::exchange(peer, true, 0, &[])?;
+            }
+            self.policy_round = (self.policy_round + 1) % POLICY_ROUND_INTERVAL;
+        }
+        stage(RoundStage::Transactions);
         transaction_exchange::initiate(peer, &self.owner)?;
+        #[cfg(feature = "eng2-runtime")]
+        let retire_transport = if peer
+            .mesh_protocol()
+            .is_some_and(|version| version >= MESH_RENEWAL_VERSION)
+        {
+            stage(RoundStage::Renewal);
+            renewal::decline(peer, &self.cancel)?
+        } else {
+            false
+        };
         Ok(Completed {
             round,
             acquired,
             checkpoints,
+            #[cfg(feature = "eng2-runtime")]
+            retire_transport,
         })
     }
 }

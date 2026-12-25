@@ -9,7 +9,7 @@ use crate::{eng2_governance::GovernanceState, state::Config};
 use native::{encryption::PaymentAddress, multi_asset::F};
 use p3_field::PrimeCharacteristicRing;
 use siworld_core::{pow::Work, v1_economics::FundAllocation};
-use std::path::PathBuf;
+use std::{net::IpAddr, path::PathBuf};
 
 // Synthetic public framing and ephemeral governance-signature fixtures only.
 // No wallet custody, identity initialization or native proof generation occurs.
@@ -116,7 +116,7 @@ fn selected_with_governance(
     let sources = (1..=3)
         .map(|id| SourceObservation {
             authenticated_identity: [id; 32],
-            transport_address: crate::eng2::selection::fixture_source_address(id),
+            transport_address: IpAddr::from([10, id, 0, 1]),
             chain: &chain,
         })
         .collect::<Vec<_>>();
@@ -160,6 +160,43 @@ fn test_governance(owners: [u8; 2], roster: [u8; 3]) -> GovernanceState {
         vec![address],
     )
     .unwrap()
+}
+
+pub(in crate::eng2) fn bootstrap_checkpoint_fixture(
+    bad_authorization: bool,
+) -> (Genesis, AdmissionPlan, AuthorizationWitness, Certificate) {
+    use libcrux_ml_dsa::ml_dsa_65;
+    let base = genesis();
+    let address = PaymentAddress::new([F::ZERO; 12], [0; 1184]).unwrap();
+    let governance = GovernanceState::new(
+        base.config().network,
+        *pair(1).verification_key.as_ref(),
+        *pair(2).verification_key.as_ref(),
+        [3, 4, 5].map(|seed| *pair(seed).verification_key.as_ref()),
+        address.clone(),
+        vec![address.clone(), address],
+    )
+    .unwrap();
+    let genesis = Genesis::seal(base.config().clone(), governance, FeeMode::LegacyMiner).unwrap();
+    let (plan, witness) = selected(&genesis, 96);
+    let mut certificate = certificate(&plan, &genesis);
+    if bad_authorization {
+        certificate.statement.roster_sequence += 1;
+    }
+    for vote in &mut certificate.votes {
+        vote.signature = *ml_dsa_65::sign(
+            &pair(3 + vote.slot).signing_key,
+            &certificate.statement.encode().unwrap(),
+            Statement::signing_context(),
+            [71; 32],
+        )
+        .unwrap()
+        .as_ref();
+    }
+    certificate
+        .check_signatures(genesis.initial_governance().active_roster().keys())
+        .unwrap();
+    (genesis, plan, witness, certificate)
 }
 
 #[test]
@@ -299,7 +336,7 @@ fn signed_selection_keeps_automatic_source_rule_and_rejects_equal_work_forks() {
     assert_eq!(selected.pin().tip_id, long.pin().tip_id);
     let one_source = [SourceObservation {
         authenticated_identity: [1; 32],
-        transport_address: crate::eng2::selection::fixture_source_address(1),
+        transport_address: IpAddr::from([10, 1, 0, 1]),
         chain: long.headers(),
     }];
     assert!(AdmissionPlan::select(&one_source, Work::one()).is_err());

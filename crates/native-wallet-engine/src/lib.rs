@@ -13,6 +13,8 @@ pub(crate) mod chain_transition;
 
 #[path = "../../native-node/src/audit.rs"]
 pub mod audit;
+#[path = "../../native-node/src/eng2_economics.rs"]
+pub mod eng2_economics;
 #[path = "../../native-node/src/fund_spend.rs"]
 pub mod fund_spend;
 #[path = "../../native-node/src/issuance.rs"]
@@ -38,13 +40,32 @@ pub mod local {
 }
 pub mod commitment;
 pub mod compact;
+pub mod consolidation_auth;
+pub mod consolidation_budget;
+pub mod consolidation_lease;
+pub mod consolidation_reservations;
+pub mod consolidation_settlement;
 pub mod eng2_history;
 pub mod eng2_light;
 pub mod history;
 pub mod light;
 pub mod ranges;
+mod sip_batch;
+mod sip_spend;
+pub use sip_batch::{
+    CoordinatedSipBatchReplan, MAX_SIP_BATCH_INDEX_BYTES, SipBatchAttempt, SipBatchConfirmation,
+    SipBatchDetachedAttempt, SipBatchFinalization, SipBatchIndex, SipBatchOriginal, SipBatchPacket,
+    SipBatchReplacement, SipBatchReservation,
+};
+pub use sip_spend::{SipBatchQuote, SipPaymentPart, SipPaymentPlanError, SipSpendQuote};
 #[path = "../../native-node/src/eng2/header.rs"]
 mod wallet_eng2_header;
+use wallet_eng2_header as header;
+mod wallet_history {
+    pub(crate) use crate::eng2_history as codec;
+}
+#[path = "wallet_generation_adapter.rs"]
+pub mod wallet_generation;
 
 pub mod paths;
 
@@ -55,3 +76,6 @@ pub mod receipt_scan;
 pub mod eng2_certificate;
 #[path = "../../native-node/src/eng2_governance.rs"]
 pub mod eng2_governance;
+
+// Expose the pinned maturity constant to the desktop adapter.
+pub use siworld_core::v1_economics::COINBASE_MATURITY;

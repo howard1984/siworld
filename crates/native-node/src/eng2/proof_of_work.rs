@@ -22,12 +22,19 @@ pub(super) fn epoch_from_state(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static VERIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn verify(
     algorithm: Algorithm,
     iterations: u64,
     header: &Header,
     epoch: impl FnOnce() -> Option<Hash>,
 ) -> Result<bool, &'static str> {
+    #[cfg(test)]
+    VERIFIED.with(|count| count.set(count.get() + 1));
     let seed = header
         .pow_seed()
         .map_err(|_| "header work input rejected")?;
@@ -112,7 +119,10 @@ pub(super) struct MiningKeys {
 }
 
 impl MiningKeys {
-    #[cfg(all(feature = "eng2-runtime", target_os = "macos"))]
+    #[cfg(all(
+        feature = "eng2-runtime",
+        any(target_os = "macos", all(target_os = "linux", feature = "linux-miner"))
+    ))]
     pub(super) fn current(self) -> Hash {
         self.current
     }

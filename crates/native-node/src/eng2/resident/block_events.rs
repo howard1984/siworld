@@ -14,7 +14,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const SEGMENTS: usize = 4;
@@ -22,9 +22,36 @@ const SEGMENT_BYTES: u64 = 1024 * 1024;
 const RECORD_BYTES: usize = 2048;
 const HEADER_TIMING_SLOTS: usize = 128;
 
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub(super) struct TemplateTiming {
+    pub(super) accepted_to_peer_ready_us: Option<u64>,
+    pub(super) peer_ready_to_assembly_us: Option<u64>,
+    pub(super) assembly_us: u64,
+    pub(super) assembly_to_prover_wait_us: u64,
+    pub(super) prover_wait_us: u64,
+    pub(super) proving_us: u64,
+    pub(super) proof_to_prepare_work_us: u64,
+    pub(super) prepare_work_us: u64,
+    pub(super) prepare_work_to_first_hash_us: Option<u64>,
+}
+
+pub(super) fn micros(duration: Duration) -> u64 {
+    duration.as_micros().try_into().unwrap_or(u64::MAX)
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
-    Produced,
+    Produced {
+        template: Hash,
+    },
+    SolutionDiscarded {
+        template: Hash,
+        reason: &'static str,
+    },
+    SolutionUnresolved {
+        template: Hash,
+        reason: &'static str,
+    },
     Accepted,
     HeaderQualified,
     HeaderForwarded,
@@ -39,6 +66,16 @@ enum Kind {
         timing: FetchTiming,
         outcome: &'static str,
     },
+    #[cfg(any(test, feature = "eng2-rehearsal"))]
+    PieceIo {
+        peer: Hash,
+        session: u64,
+        parent_generation: Option<u64>,
+        request: u64,
+        assigned: usize,
+        span: super::super::transport::propagation::PieceIo,
+        outbound: bool,
+    },
     DirectPush {
         peer: Hash,
         outcome: &'static str,
@@ -46,21 +83,54 @@ enum Kind {
         sent_application_bytes: u64,
     },
     TemplateReady {
+        template: Hash,
         micros: u64,
         parent: Hash,
         body: Hash,
+        timing: Option<TemplateTiming>,
+    },
+    TemplateFirstHash {
+        template: Hash,
+        parent: Hash,
+        timing: TemplateTiming,
+    },
+    #[cfg(feature = "eng2-rehearsal")]
+    SettlementSelfCheck {
+        template: Hash,
+        started: Instant,
+        finished: Instant,
+        accepted: bool,
+    },
+    #[cfg(feature = "eng2-rehearsal")]
+    StockTask {
+        started: Instant,
+        finished: Instant,
+        proof_current_at_exit: bool,
     },
 }
 impl Kind {
     fn name(self) -> &'static str {
         match self {
-            Self::Produced => "native-block-produced",
+            Self::Produced { .. } => "native-block-produced",
+            Self::SolutionDiscarded { .. } => "native-solution-discarded",
+            Self::SolutionUnresolved { .. } => "native-solution-unresolved",
             Self::Accepted => "native-block-durably-accepted",
             Self::HeaderQualified => "native-header-qualified",
             Self::HeaderForwarded => "native-header-forwarded",
             Self::BodyFetch { .. } => "native-body-fetch-observed",
             Self::TemplateReady { .. } => "native-template-ready",
+            Self::TemplateFirstHash { .. } => "native-template-first-hash",
+            #[cfg(feature = "eng2-rehearsal")]
+            Self::StockTask { .. } => "native-padding-stock-task-exit",
+            #[cfg(feature = "eng2-rehearsal")]
+            Self::SettlementSelfCheck { .. } => "native-template-settlement-self-check",
             Self::PieceSource { .. } => "native-piece-source-observed",
+            #[cfg(any(test, feature = "eng2-rehearsal"))]
+            Self::PieceIo {
+                outbound: false, ..
+            } => "native-piece-payload-read",
+            #[cfg(any(test, feature = "eng2-rehearsal"))]
+            Self::PieceIo { outbound: true, .. } => "native-piece-payload-written",
             Self::DirectPush { .. } => "native-miner-direct-push",
         }
     }
@@ -89,6 +159,7 @@ pub(super) struct Recorder {
     started: Instant,
     state: Mutex<State>,
     reported: AtomicBool,
+    accepted: Mutex<Option<(Hash, Instant)>>,
 }
 
 impl Recorder {
@@ -135,6 +206,7 @@ impl Recorder {
                 header_times: VecDeque::with_capacity(HEADER_TIMING_SLOTS),
             }),
             reported: AtomicBool::new(false),
+            accepted: Mutex::new(None),
         };
         if let Some(error) = error {
             result.report(error);
@@ -153,20 +225,121 @@ impl Recorder {
             .then(|| std::sync::Arc::from(self.binding.run.as_str()))
     }
 
-    pub(super) fn produced(&self, header: &Header) {
-        self.header(Kind::Produced, header);
+    pub(super) fn produced(&self, header: &Header, template: Hash) {
+        self.header(Kind::Produced { template }, header);
     }
 
-    pub(super) fn template_ready(&self, header: &Header, elapsed: std::time::Duration) {
+    pub(super) fn solution_discarded(&self, header: &Header, template: Hash, reason: &'static str) {
+        self.header(Kind::SolutionDiscarded { template, reason }, header);
+    }
+
+    pub(super) fn solution_unresolved(
+        &self,
+        header: &Header,
+        template: Hash,
+        reason: &'static str,
+    ) {
+        self.header(Kind::SolutionUnresolved { template, reason }, header);
+    }
+
+    pub(super) fn template_ready(
+        &self,
+        header: &Header,
+        template: Hash,
+        elapsed: Duration,
+        timing: Option<TemplateTiming>,
+    ) {
         self.header(
             Kind::TemplateReady {
-                micros: elapsed.as_micros().try_into().unwrap_or(u64::MAX),
+                template,
+                micros: micros(elapsed),
                 parent: header.parent,
                 body: header.body_commitment,
+                timing,
             },
             header,
         );
     }
+    pub(super) fn template_first_hash(
+        &self,
+        header: &Header,
+        template: Hash,
+        at: Instant,
+        timing: TemplateTiming,
+    ) {
+        let elapsed = at
+            .saturating_duration_since(self.started)
+            .as_nanos()
+            .to_string();
+        self.record(
+            Kind::TemplateFirstHash {
+                template,
+                parent: header.parent,
+                timing,
+            },
+            header.height,
+            header
+                .id()
+                .ok()
+                .filter(|_| header.network == self.binding.network),
+            None,
+            elapsed,
+        );
+    }
+
+    #[cfg(feature = "eng2-rehearsal")]
+    pub(super) fn settlement_self_check(
+        &self,
+        header: &Header,
+        started: Instant,
+        finished: Instant,
+        accepted: bool,
+    ) {
+        if let Ok(template) = header.pow_seed() {
+            self.header(
+                Kind::SettlementSelfCheck {
+                    template,
+                    started,
+                    finished,
+                    accepted,
+                },
+                header,
+            );
+        }
+    }
+
+    #[cfg(feature = "eng2-rehearsal")]
+    pub(super) fn stock_task_exit(
+        &self,
+        parent: (u64, Hash),
+        started: Instant,
+        finished: Instant,
+        proof_current_at_exit: bool,
+    ) {
+        self.record(
+            Kind::StockTask {
+                started,
+                finished,
+                proof_current_at_exit,
+            },
+            parent.0,
+            Some(parent.1),
+            None,
+            finished
+                .saturating_duration_since(self.started)
+                .as_nanos()
+                .to_string(),
+        );
+    }
+
+    pub(super) fn accepted_at(&self, parent: Hash) -> Option<Instant> {
+        self.accepted
+            .lock()
+            .ok()?
+            .filter(|(id, _)| *id == parent)
+            .map(|(_, at)| at)
+    }
+
     pub(super) fn header_qualified(&self, header: &Header) {
         self.header(Kind::HeaderQualified, header);
     }
@@ -209,6 +382,32 @@ impl Recorder {
             header,
         );
     }
+    #[cfg(any(test, feature = "eng2-rehearsal"))]
+    pub(super) fn piece_io(
+        &self,
+        header: &Header,
+        peer: Hash,
+        session: u64,
+        parent_generation: Option<u64>,
+        request: u64,
+        assigned: usize,
+        span: super::super::transport::propagation::PieceIo,
+        outbound: bool,
+    ) {
+        self.header(
+            Kind::PieceIo {
+                peer,
+                session,
+                parent_generation,
+                request,
+                assigned,
+                span,
+                outbound,
+            },
+            header,
+        );
+    }
+
     pub(super) fn direct_push(
         &self,
         header: &Header,
@@ -369,7 +568,15 @@ impl Recorder {
             "deduplication_key":[kind.name(),node_id,self.binding.run,block_id],
         });
         match kind {
-            Kind::Produced => value["produced_unix_ms"] = json!(wall),
+            Kind::Produced { template } => {
+                value["produced_unix_ms"] = json!(wall);
+                value["template_id"] = json!(crate::local::hex(&template));
+            }
+            Kind::SolutionDiscarded { template, reason }
+            | Kind::SolutionUnresolved { template, reason } => {
+                value["template_id"] = json!(crate::local::hex(&template));
+                value["reason_code"] = json!(reason);
+            }
             Kind::Accepted => {
                 value["accepted_unix_ms"] = json!(wall);
                 if let Some(index) = state.header_times.iter().position(|(id, _)| *id == block)
@@ -440,9 +647,19 @@ impl Recorder {
                     "decoded":monotonic_ns(timing.decoded,self.started),
                     "end":monotonic_ns(timing.end,self.started),
                 });
+                if let Some(piece) = source.contribution {
+                    value["unique_piece_span"] =
+                        json!([piece.minimum_index, piece.maximum_index, piece.count]);
+                    value["unique_piece_times_ns"] = json!([
+                        monotonic_ns(Some(piece.first_verified_at), self.started),
+                        monotonic_ns(Some(piece.last_verified_at), self.started),
+                    ]);
+                }
                 value["outcome"] = json!(outcome);
                 value["native_acceptance_implied"] = json!(false);
-                value["deduplication_key"] = json!([
+                // Keep the existing logical identity without repeating every
+                // fixed-width hash in the bounded event record.
+                let logical_key = json!([
                     kind.name(),
                     node_id,
                     self.binding.run,
@@ -451,6 +668,38 @@ impl Recorder {
                     timing.attempt,
                     outcome,
                 ]);
+                let key = blake3::derive_key(
+                    "siworld native piece source observation v1",
+                    logical_key.to_string().as_bytes(),
+                );
+                value["deduplication_key"] = json!([kind.name(), crate::local::hex(&key)]);
+            }
+            #[cfg(any(test, feature = "eng2-rehearsal"))]
+            Kind::PieceIo {
+                peer,
+                session,
+                parent_generation,
+                request,
+                assigned,
+                span,
+                ..
+            } => {
+                use crate::eng2::accept_observation::monotonic_ns;
+                value["peer_id"] = json!(crate::local::hex(&peer));
+                value["body_session_id"] = json!(session);
+                value["parent_generation"] = json!(parent_generation);
+                value["request_sequence"] = json!(request);
+                value["assigned_piece_count"] = json!(assigned);
+                value["payload_piece_span"] = json!([span.minimum, span.maximum, span.pieces]);
+                value["payload_bytes"] = json!(span.bytes);
+                value["payload_first_call_ns"] =
+                    json!(monotonic_ns(Some(span.first_start), self.started));
+                value["payload_times_ns"] = json!([
+                    monotonic_ns(Some(span.first), self.started),
+                    monotonic_ns(Some(span.last), self.started),
+                ]);
+                value["deduplication_key"] =
+                    json!([kind.name(), self.binding.run, session, request]);
             }
             Kind::DirectPush {
                 peer,
@@ -468,15 +717,61 @@ impl Recorder {
                     json!([kind.name(), node_id, self.binding.run, block_id, peer_id,]);
             }
             Kind::TemplateReady {
+                template,
                 micros,
                 parent,
                 body,
+                timing,
             } => {
                 value["assembly_excluding_pow_us"] = json!(micros);
+                value["template_id"] = json!(crate::local::hex(&template));
                 value["parent_id"] = json!(crate::local::hex(&parent));
                 value["body_commitment"] = json!(crate::local::hex(&body));
                 value["validity_basis"] = json!("fully_verified_current_parent_state");
                 value["template_header_id_is_mined_block_id"] = json!(false);
+                if let Some(timing) = timing {
+                    value["template_timing_us"] = json!(timing);
+                }
+            }
+            Kind::TemplateFirstHash {
+                template,
+                parent,
+                timing,
+            } => {
+                value["template_id"] = json!(crate::local::hex(&template));
+                value["parent_id"] = json!(crate::local::hex(&parent));
+                value["template_header_id_is_mined_block_id"] = json!(false);
+                value["template_timing_us"] = json!(timing);
+                value["event_timestamp_basis"] = json!("first_hash_start_monotonic");
+            }
+            #[cfg(feature = "eng2-rehearsal")]
+            Kind::SettlementSelfCheck {
+                template,
+                started,
+                finished,
+                accepted,
+            } => {
+                use crate::eng2::accept_observation::monotonic_ns;
+                value["template_id"] = json!(crate::local::hex(&template));
+                value["self_check_times_ns"] = json!([
+                    monotonic_ns(Some(started), self.started),
+                    monotonic_ns(Some(finished), self.started),
+                ]);
+                value["accepted"] = json!(accepted);
+            }
+            #[cfg(feature = "eng2-rehearsal")]
+            Kind::StockTask {
+                started,
+                finished,
+                proof_current_at_exit,
+            } => {
+                use crate::eng2::accept_observation::monotonic_ns;
+                value["stock_task_times_ns"] = json!([
+                    monotonic_ns(Some(started), self.started),
+                    monotonic_ns(Some(finished), self.started),
+                ]);
+                value["proof_current_at_exit"] = json!(proof_current_at_exit);
+                value["deduplication_key"] = json!([kind.name(), self.binding.run, sequence]);
             }
         }
         let encoded = serde_json::to_vec(&value).map_err(|_| "native_event_encoding_failed");
@@ -572,6 +867,12 @@ impl Recorder {
 }
 impl CommitObserver for Recorder {
     fn committed(&self, header: &Header) {
+        let at = Instant::now();
+        if cfg!(all(target_os = "linux", feature = "linux-miner"))
+            && let Ok(mut accepted) = self.accepted.lock()
+        {
+            *accepted = header.id().ok().map(|id| (id, at));
+        }
         self.header(Kind::Accepted, header);
     }
 }

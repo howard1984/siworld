@@ -47,7 +47,7 @@ fn read_snapshot(directory: &Path, binding: &Binding) -> Result<Value, String> {
         return Err("expected an outbound-only ordinary rehearsal resident".into());
     }
     let routes = Routes::configured(config.get("mesh_simulation_routes"), None, true)?;
-    let maximum = HEADER_BYTES + (VERIFIED_LIMIT + PENDING_LIMIT) * RECORD_BYTES + 32;
+    let maximum = MAXIMUM_SNAPSHOT_BYTES;
     let mut bytes = Vec::new();
     crate::local::regular_read(&path, true, maximum)?
         .take(maximum as u64 + 1)

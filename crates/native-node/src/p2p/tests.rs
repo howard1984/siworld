@@ -67,6 +67,51 @@ fn frames_are_network_bound_and_preserve_request_identity() {
     }
 }
 #[test]
+fn control_payload_window_excludes_the_prefix_and_a_single_read_cannot_overlap() {
+    let mut body = [0; 7];
+    let mut prefix_only = Cursor::new(b"prefix");
+    assert!(
+        read_control_payload(&mut prefix_only, &mut body[..6], 6)
+            .unwrap()
+            .is_none()
+    );
+    let mut input = Cursor::new(b"prefix!");
+    let window = read_control_payload(&mut input, &mut body, 6)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&body, b"prefix!");
+    assert_eq!(input.position(), 7);
+    assert_eq!(window.first_read, window.last_read);
+}
+
+#[test]
+fn control_payload_window_rejects_truncation_and_tracks_multiple_short_reads() {
+    struct ByteReads<'a>(&'a [u8]);
+
+    impl Read for ByteReads<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.0.read(&mut bytes[..1])
+        }
+    }
+
+    let mut body = [0; 8];
+    let mut truncated = ByteReads(b"prefix!");
+    assert_eq!(
+        read_control_payload(&mut truncated, &mut body, 6)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    let mut input = ByteReads(b"prefix!?");
+    let window = read_control_payload(&mut input, &mut body, 6)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&body, b"prefix!?");
+    assert!(window.last_read >= window.first_read);
+}
+
+#[test]
 fn unavailable_stream_is_not_an_invalid_proof() {
     struct Timeout;
     impl Read for Timeout {

@@ -11,14 +11,17 @@ use super::{
 };
 use crate::{
     admission::{Mempool, PeerId},
-    pool::{FillError, Padding, Pool},
+    pool::{FillError, Padding, Pool, SelectionKeys},
     producer::{MiningSettings, PreparedPadding, prepare_padding_witness},
     proofs::NativeVerifier,
+    state::State,
     wire::Hash,
 };
 
 #[cfg(feature = "eng2-runtime")]
 mod history;
+#[cfg(all(test, feature = "eng2-runtime"))]
+mod padding_selection_tests;
 mod reorganization;
 pub use reorganization::SwitchEvent;
 
@@ -34,6 +37,57 @@ fn pending_pool(network: Hash) -> Result<Mempool, String> {
         },
     )
     .map_err(|_| "pending admission limits rejected".into())
+}
+
+fn select_template_positions(
+    pending: &mut Mempool,
+    padding: &mut Pool,
+    state: &State,
+    count: usize,
+    private: bool,
+) -> Result<Vec<Padding>, PrepareBlockError> {
+    let mut positions = pending
+        .select(state, count)
+        .map_err(|_| PrepareBlockError::Pending)?;
+    let excluded =
+        SelectionKeys::from_positions(&positions).map_err(|_| PrepareBlockError::Pending)?;
+    positions.extend(
+        padding
+            .take_compatible(state, count - positions.len(), private, &excluded)
+            .map_err(PrepareBlockError::Padding)?,
+    );
+    Ok(positions)
+}
+
+#[cfg(feature = "eng2-runtime")]
+pub(super) struct PreviewedPositions {
+    pub(super) real: Vec<Hash>,
+    pub(super) padding: Vec<Hash>,
+    pub(super) positions: Vec<Padding>,
+}
+
+#[cfg(feature = "eng2-runtime")]
+pub(super) fn preview_template_positions(
+    pending: &Mempool,
+    padding: &Pool,
+    state: &impl crate::producer::TemplateState,
+    count: usize,
+    mut remaining_bytes: usize,
+) -> Option<PreviewedPositions> {
+    let (real, mut positions) = pending.preview_positions(state, count, &mut remaining_bytes)?;
+    let excluded = SelectionKeys::from_positions(&positions).ok()?;
+    let (padding, stock) = padding.preview_positions(
+        state,
+        count - positions.len(),
+        &excluded,
+        &mut remaining_bytes,
+    )?;
+    positions.extend(stock);
+    Some(PreviewedPositions {
+        real,
+        padding,
+        positions,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +106,8 @@ pub(crate) enum PrepareBlockError {
     SlotCount,
     Pending,
     Padding(FillError),
+    #[cfg(feature = "eng2-runtime")]
+    DeferredPadding,
     Candidate(producer::PrepareError),
 }
 impl PrepareBlockError {
@@ -62,6 +118,8 @@ impl PrepareBlockError {
             Self::SlotCount => "production position count rejected",
             Self::Pending => "pending transaction selection rejected",
             Self::Padding(error) => error.message(),
+            #[cfg(feature = "eng2-runtime")]
+            Self::DeferredPadding => "deferred padding preparation rejected",
             Self::Candidate(error) => error.code(),
         }
     }
@@ -81,6 +139,7 @@ impl PrepareBlockError {
             Self::Padding(FillError::PrivateTemplateActive) => {
                 "production_private_template_still_owned"
             }
+            Self::DeferredPadding => "production_deferred_padding_rejected",
             Self::Candidate(error) => error.code(),
         }
     }
@@ -155,6 +214,9 @@ pub struct Driver {
     last_archive_error: Option<String>,
     bootstrap: super::bootstrap::leases::Registry,
     bootstrap_receipt_height: u64,
+    bootstrap_mesh_only: bool,
+    bootstrap_mesh_ready: bool,
+    bootstrap_refresh_failed: bool,
     reorganization: Option<reorganization::Reorganization>,
     forward_discovery: Option<super::branches::discovery::runtime::Discovery>,
     template_generation: u64,
@@ -162,6 +224,8 @@ pub struct Driver {
     header_hub: Option<std::sync::Arc<super::resident::header_lane::Hub>>,
     #[cfg(feature = "eng2-runtime")]
     accept_observation: super::accept_observation::Observation,
+    #[cfg(feature = "eng2-runtime")]
+    staged_mining: Option<std::sync::Arc<super::resident::MiningStaging>>,
 }
 impl Driver {
     /// The caller explicitly creates or resumes the store and loads only the
@@ -192,6 +256,9 @@ impl Driver {
             last_archive_error: None,
             bootstrap: super::bootstrap::leases::Registry::default(),
             bootstrap_receipt_height: 0,
+            bootstrap_mesh_only: false,
+            bootstrap_mesh_ready: false,
+            bootstrap_refresh_failed: false,
             reorganization: None,
             forward_discovery: None,
             template_generation: 0,
@@ -199,6 +266,8 @@ impl Driver {
             header_hub: None,
             #[cfg(feature = "eng2-runtime")]
             accept_observation: super::accept_observation::Observation::default(),
+            #[cfg(feature = "eng2-runtime")]
+            staged_mining: None,
         })
     }
     #[cfg(feature = "eng2-runtime")]
@@ -242,8 +311,69 @@ impl Driver {
     ) {
         self.store.observe_commits(observer);
     }
-    /// Explicit service-role maintenance. At most one missing permanent receipt
-    /// is materialized per tick; this preserves bodies and all accepted state.
+    fn leased_bootstrap_chunk(
+        &mut self,
+        authenticated_peer: Hash,
+        query: super::transport::ChunkRequest,
+        descriptor: Option<super::bootstrap::Descriptor>,
+    ) -> Result<Option<super::bootstrap::Chunk>, String> {
+        if self.bootstrap_mesh_only && !self.bootstrap_mesh_ready {
+            return Ok(None);
+        }
+        self.ensure_activities_allowed()?;
+        let now = std::time::Instant::now();
+        self.bootstrap
+            .reconcile(now, |provider| provider.check_current(&self.store).is_ok());
+        let Some(provider) = self
+            .bootstrap
+            .chunk_provider(authenticated_peer, query.bundle, now)
+        else {
+            return Ok(None);
+        };
+        let chunk = provider.chunk_checked(
+            &self.store,
+            query.bundle,
+            query.object,
+            query.offset,
+            query.maximum as usize,
+            descriptor,
+        )?;
+        match chunk {
+            Some(chunk)
+                if self.bootstrap.charge_chunk(
+                    authenticated_peer,
+                    query.bundle,
+                    chunk.bytes.len(),
+                    now,
+                ) =>
+            {
+                Ok(Some(chunk))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn enable_mesh_bootstrap_provider(&mut self) {
+        self.bootstrap_mesh_only = true;
+    }
+
+    pub(crate) fn refresh_mesh_bootstrap(
+        &mut self,
+        ready: bool,
+        certified: Option<&super::runtime_export::CertifiedCheckpoint>,
+        budget: &crate::p2p::Budget,
+    ) {
+        self.bootstrap_mesh_ready = ready;
+        if ready {
+            self.bootstrap_refresh_failed = self.refresh_bootstrap(certified, budget).is_err();
+        }
+    }
+
+    pub(crate) fn bootstrap_refresh_failed(&self) -> bool {
+        self.bootstrap_refresh_failed
+    }
+
+    /// At most one missing permanent receipt is materialized per tick.
     pub fn refresh_bootstrap(
         &mut self,
         certified: Option<&super::runtime_export::CertifiedCheckpoint>,
@@ -281,8 +411,16 @@ impl Driver {
         {
             return Ok(());
         }
-        let provider =
-            super::bootstrap::Provider::capture(&self.store, certified, self.imports, budget)?;
+        let provider = if self.bootstrap_mesh_only {
+            super::bootstrap::Provider::capture_for_mesh(
+                &self.store,
+                certified,
+                self.imports,
+                budget,
+            )?
+        } else {
+            super::bootstrap::Provider::capture(&self.store, certified, self.imports, budget)?
+        };
         // Capacity was checked under this same owner lock. Publication replaces
         // current atomically; old valid leased offers remain exact-addressable.
         if !self.bootstrap.publish(std::sync::Arc::new(provider), now) {
@@ -320,6 +458,7 @@ impl Driver {
     }
     pub fn bootstrap_available(&self) -> bool {
         self.activities_allowed()
+            && (!self.bootstrap_mesh_only || self.bootstrap_mesh_ready)
             && self
                 .bootstrap
                 .current()
@@ -468,12 +607,19 @@ impl Driver {
         }
         let attempt = frame.and_then(|frame| self.accept_observation.begin(header, Some(frame)));
         let mut timing = super::accept_observation::ValidationTiming::default();
+        let staging = frame.and(self.staged_mining.as_deref());
+        let mut draft = None;
         let committed = match self.store.append_diagnosed_with_receipts(
             header,
             body,
             self.verifier.as_ref(),
             &mut timing,
             receipts,
+            |engine, staged| {
+                draft = staging.and_then(|staging| {
+                    staging.start_verified(engine, staged, header, &self.pending, &self.padding)
+                });
+            },
             #[cfg(all(test, unix, feature = "eng2-rehearsal"))]
             self.stage_trace.as_ref().map(|binding| (binding, produced)),
         ) {
@@ -497,6 +643,21 @@ impl Driver {
             }
         };
         let result = self.finish_accepted(header, body, committed);
+        if let (Ok(committed), Some(draft), Some(staging), Some(hub)) =
+            (&result, draft, &self.staged_mining, &self.header_hub)
+            && hub
+                .tip()
+                .is_ok_and(|tip| tip == (committed.height(), committed.id()))
+            && self.activities_allowed()
+        {
+            staging.published(
+                draft,
+                committed.id(),
+                committed.execution_commitment(),
+                self.template_generation(),
+                hub.canonical_revision(),
+            );
+        }
         self.accept_observation.completed(
             attempt.as_ref(),
             timing,
@@ -504,6 +665,14 @@ impl Driver {
         );
         result
     }
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn observe_mining(
+        &mut self,
+        staging: std::sync::Arc<super::resident::MiningStaging>,
+    ) {
+        self.staged_mining = Some(staging);
+    }
+
     #[cfg(feature = "eng2-runtime")]
     pub(crate) fn accept_timing_json(&self, origin: std::time::Instant) -> serde_json::Value {
         self.accept_observation.timing_json(origin)
@@ -695,13 +864,20 @@ impl Driver {
     /// A single bounded producer worker calls this, proves outside its owner
     /// lock, then returns the completed padding for independent admission.
     pub fn prepare_padding(&mut self) -> Result<Option<PreparedPadding>, String> {
+        self.prepare_padding_batch(1).map(|mut batch| batch.pop())
+    }
+
+    pub(super) fn prepare_padding_batch(
+        &mut self,
+        maximum: usize,
+    ) -> Result<Vec<PreparedPadding>, String> {
         self.ensure_activities_allowed()?;
         self.store.ensure_exportable()?;
-        self.padding.prune(self.store.engine().state().chain())?;
-        if !self.padding.can_grow() {
-            return Ok(None);
-        }
-        prepare_padding_witness(self.store.engine().state().chain()).map(Some)
+        let state = self.store.engine().state().chain();
+        self.padding.prune(state)?;
+        (0..maximum.min(self.padding.growth_capacity()))
+            .map(|_| prepare_padding_witness(state))
+            .collect()
     }
     pub fn insert_padding(&mut self, padding: Padding) -> Result<(), String> {
         self.ensure_activities_allowed()?;
@@ -712,6 +888,32 @@ impl Driver {
             self.verifier.as_ref(),
         )
     }
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn padding_can_grow(&self) -> bool {
+        self.padding.can_grow()
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn native_verifier(&self) -> std::sync::Arc<NativeVerifier> {
+        self.verifier.clone()
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn insert_verified_padding(
+        &mut self,
+        padding: crate::pool::VerifiedPadding,
+    ) -> Result<(), String> {
+        self.ensure_activities_allowed()?;
+        self.store.ensure_exportable()?;
+        self.padding
+            .insert_verified(self.store.engine().state().chain(), padding)
+    }
+
     pub fn prepare_block(
         &mut self,
         count: usize,
@@ -729,6 +931,7 @@ impl Driver {
         issuances: Vec<crate::issuance::IssuanceRecord>,
     ) -> Result<PreparedBlock, String> {
         self.prepare_block_inner(count, timestamp, settings, operations, issuances, false)
+            .map(|(prepared, _)| prepared)
             .map_err(|error| error.message().into())
     }
 
@@ -742,8 +945,122 @@ impl Driver {
         settings: &MiningSettings,
         operations: Option<crate::eng2_operations::PendingOperations>,
         issuances: Vec<crate::issuance::IssuanceRecord>,
-    ) -> Result<PreparedBlock, PrepareBlockError> {
+    ) -> Result<(PreparedBlock, Vec<Hash>), PrepareBlockError> {
         self.prepare_block_inner(count, timestamp, settings, operations, issuances, true)
+    }
+
+    /// Select the real transactions and exact stock under the canonical owner.
+    /// Deferred witnesses are private one-use reservations in the same pool.
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn prepare_overlapping_template(
+        &mut self,
+        count: usize,
+        timestamp: u64,
+        settings: &MiningSettings,
+        operations: Option<crate::eng2_operations::PendingOperations>,
+        issuances: Vec<crate::issuance::IssuanceRecord>,
+    ) -> Result<(PreparedBlock, Vec<Hash>), PrepareBlockError> {
+        use crate::producer::{CandidatePosition, prepare_deferred_padding};
+
+        self.ensure_activities_allowed()
+            .map_err(|_| PrepareBlockError::Activities)?;
+        self.store
+            .ensure_exportable()
+            .map_err(|_| PrepareBlockError::Store)?;
+        if !self.store.engine().genesis().slot_rule().permits(count) {
+            return Err(PrepareBlockError::SlotCount);
+        }
+        let state = self.store.engine().state().chain();
+        let real = self
+            .pending
+            .select(state, count)
+            .map_err(|_| PrepareBlockError::Pending)?;
+        let selected = real
+            .iter()
+            .map(|value| value.transaction.record.statement_id(&state.config.network))
+            .collect();
+        let needed = count - real.len();
+        let excluded =
+            SelectionKeys::from_positions(&real).map_err(|_| PrepareBlockError::Pending)?;
+        self.padding
+            .prune(state)
+            .map_err(|_| PrepareBlockError::Padding(FillError::Network))?;
+        let missing = needed.saturating_sub(self.padding.compatible_count(&excluded));
+        if missing > crate::wire::GROUP || missing > self.padding.growth_capacity() {
+            return Err(PrepareBlockError::Padding(FillError::Insufficient {
+                required: needed,
+            }));
+        }
+        let deferred = if missing == 0 {
+            Vec::new()
+        } else {
+            prepare_deferred_padding(state, missing)
+                .map_err(|_| PrepareBlockError::DeferredPadding)?
+        };
+        let ready = self
+            .padding
+            .take_compatible(state, needed - missing, true, &excluded)
+            .map_err(PrepareBlockError::Padding)?;
+        self.padding
+            .reserve_private_padding(&deferred)
+            .map_err(|_| PrepareBlockError::DeferredPadding)?;
+        let positions = real
+            .into_iter()
+            .chain(ready)
+            .map(CandidatePosition::Ready)
+            .chain(
+                deferred
+                    .into_iter()
+                    .map(Box::new)
+                    .map(CandidatePosition::Deferred),
+            )
+            .collect();
+        let prepared = producer::prepare_positions(
+            self.store.engine(),
+            positions,
+            timestamp,
+            settings,
+            operations,
+            issuances,
+        )
+        .map_err(PrepareBlockError::Candidate)?;
+        Ok((prepared, selected))
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn template_pending_revision(&self) -> u64 {
+        self.pending.revision()
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn template_selection_matches(&mut self, count: usize, selected: &[Hash]) -> bool {
+        self.pending
+            .selected_ids(self.store.engine().state().chain(), count)
+            .is_ok_and(|current| current == selected)
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn reserve_staged_template(
+        &mut self,
+        count: usize,
+        real: &[Hash],
+        padding: &[Hash],
+    ) -> bool {
+        self.template_selection_matches(count, real)
+            && self
+                .padding
+                .reserve_preview(self.store.engine().state().chain(), padding)
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn private_template_reservations(&self) -> &[Hash] {
+        self.padding.private_template_reservations()
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn private_template_is_valid(&self, reservations: &[Hash]) -> bool {
+        self.padding
+            .private_template_is_valid(self.engine().state().chain(), reservations)
     }
 
     #[cfg(feature = "eng2-runtime")]
@@ -764,7 +1081,7 @@ impl Driver {
         operations: Option<crate::eng2_operations::PendingOperations>,
         issuances: Vec<crate::issuance::IssuanceRecord>,
         private: bool,
-    ) -> Result<PreparedBlock, PrepareBlockError> {
+    ) -> Result<(PreparedBlock, Vec<Hash>), PrepareBlockError> {
         self.ensure_activities_allowed()
             .map_err(|_| PrepareBlockError::Activities)?;
         self.store
@@ -774,15 +1091,18 @@ impl Driver {
             return Err(PrepareBlockError::SlotCount);
         }
         let state = self.store.engine().state().chain();
-        let mut positions = self
-            .pending
-            .select(state, count)
-            .map_err(|_| PrepareBlockError::Pending)?;
-        positions.extend(
-            self.padding
-                .take_for_fill_with_visibility(state, count - positions.len(), private)
-                .map_err(PrepareBlockError::Padding)?,
-        );
+        let positions =
+            select_template_positions(&mut self.pending, &mut self.padding, state, count, private)?;
+        let selected = positions
+            .iter()
+            .filter(|position| !position.opening.dummy)
+            .map(|position| {
+                position
+                    .transaction
+                    .record
+                    .statement_id(&state.config.network)
+            })
+            .collect();
         producer::prepare_checked(
             self.store.engine(),
             positions,
@@ -791,12 +1111,32 @@ impl Driver {
             operations,
             issuances,
         )
+        .map(|prepared| (prepared, selected))
         .map_err(PrepareBlockError::Candidate)
     }
     pub fn prepare_work(&self, proved: ProvedBlock) -> Result<Work, String> {
         self.ensure_activities_allowed()?;
         self.store.ensure_exportable()?;
         proved.prepare_work(self.store.engine(), self.verifier.as_ref())
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn prepare_staged_work(
+        &mut self,
+        proved: ProvedBlock,
+    ) -> Option<(Work, super::execution::SettlementCheck)> {
+        let result = (|| {
+            self.ensure_activities_allowed()?;
+            self.store.ensure_exportable()?;
+            proved.prepare_staged_search(self.store.engine(), self.verifier.as_ref())
+        })();
+        match result {
+            Ok(work) => Some(work),
+            Err(_) => {
+                self.discard_unpublished_template();
+                None
+            }
+        }
     }
 }
 
@@ -927,6 +1267,21 @@ impl super::network::Owner for Driver {
             .discovery
             .next(&mut state.branches, &self.store, remote, peer, now_ms)
     }
+    fn leads_branch(&self, tip: Hash) -> Result<Option<(u64, Hash)>, String> {
+        let Some(state) = &self.reorganization else {
+            return Ok(None);
+        };
+        let chain = self.store.engine().state();
+        let work = chain.chain().cumulative_work;
+        let leads = state
+            .discovery
+            .claimed_work(tip)
+            .is_some_and(|claimed| claimed <= work)
+            || state.branches.entry(tip)?.is_some_and(|entry| {
+                entry.status != super::branches::Status::Invalid && entry.cumulative_work <= work
+            });
+        Ok(leads.then(|| (chain.height(), chain.tip())))
+    }
     #[cfg(feature = "eng2-runtime")]
     fn mesh_branch_discovery_next(
         &mut self,
@@ -1019,11 +1374,18 @@ impl super::network::Owner for Driver {
     fn branch_block(&self, id: Hash) -> Result<(Header, Body), String> {
         Driver::branch_block(self, id)
     }
+    fn bootstrap_requires_mesh_feature(&self) -> bool {
+        self.bootstrap_mesh_only
+    }
+
     fn bootstrap_manifest(
         &mut self,
         authenticated_peer: Hash,
         requested_bundle: Option<Hash>,
     ) -> Result<Option<Vec<u8>>, String> {
+        if self.bootstrap_mesh_only && !self.bootstrap_mesh_ready {
+            return Ok(None);
+        }
         self.ensure_activities_allowed()?;
         let now = std::time::Instant::now();
         self.bootstrap
@@ -1038,36 +1400,14 @@ impl super::network::Owner for Driver {
         authenticated_peer: Hash,
         query: super::transport::ChunkRequest,
     ) -> Result<Option<super::bootstrap::Chunk>, String> {
-        self.ensure_activities_allowed()?;
-        let now = std::time::Instant::now();
-        self.bootstrap
-            .reconcile(now, |provider| provider.check_current(&self.store).is_ok());
-        let Some(provider) = self
-            .bootstrap
-            .chunk_provider(authenticated_peer, query.bundle, now)
-        else {
-            return Ok(None);
-        };
-        let chunk = provider.chunk(
-            &self.store,
-            query.bundle,
-            query.object,
-            query.offset,
-            query.maximum as usize,
-        )?;
-        match chunk {
-            Some(chunk)
-                if self.bootstrap.charge_chunk(
-                    authenticated_peer,
-                    query.bundle,
-                    chunk.bytes.len(),
-                    now,
-                ) =>
-            {
-                Ok(Some(chunk))
-            }
-            _ => Ok(None),
-        }
+        self.leased_bootstrap_chunk(authenticated_peer, query, None)
+    }
+    fn bootstrap_range(
+        &mut self,
+        authenticated_peer: Hash,
+        query: super::transport::RangeRequest,
+    ) -> Result<Option<super::bootstrap::Chunk>, String> {
+        self.leased_bootstrap_chunk(authenticated_peer, query.chunk, Some(query.descriptor))
     }
     fn head(&self) -> Result<(u64, Hash), String> {
         let head = Driver::head(self)?;
@@ -1087,6 +1427,10 @@ impl super::network::Owner for Driver {
             }
             super::store::BodyAvailability::Unavailable => Ok(None),
         }
+    }
+    #[cfg(feature = "eng2-rehearsal")]
+    fn body_retention_floor(&self) -> Option<u64> {
+        self.store.proof_retention_floor().ok()
     }
     fn block(&self, height: u64) -> Result<(Header, Body), String> {
         Driver::block(self, height)

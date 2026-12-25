@@ -248,6 +248,8 @@ impl Driver {
             && branches.has_deep_refusal(height, self.store.engine().state().tip())?;
         branches.archive_canonical_suffix(&self.store, height)?;
         self.archive_reorganization_boundary()?;
+        #[cfg(all(unix, feature = "eng2-runtime"))]
+        self.store.remove_superseded_generations();
         let discovery = match self.forward_discovery.take() {
             Some(discovery) => discovery,
             None => crate::eng2::branches::discovery::runtime::Discovery::new(
@@ -343,6 +345,11 @@ impl Driver {
             .as_ref()?
             .depth_warning?
             .status_at(Instant::now())
+    }
+
+    #[cfg(all(unix, feature = "eng2-runtime"))]
+    pub(crate) fn reorganization_last_failure(&self) -> Option<&str> {
+        self.reorganization.as_ref()?.shadow.last_failure()
     }
 
     /// One bounded numeric admission observation, independent of completed switches.
@@ -672,7 +679,7 @@ impl Driver {
         #[cfg(feature = "eng2-runtime")]
         self.invalidate_verification();
         self.template_generation = generation;
-        self.padding = Pool::new(self.store.engine().state().network());
+        self.padding.discard_unpublished_template();
         // Do not automatically resurrect transactions from the removed suffix.
         self.pending = match pending_pool(self.store.engine().state().network()) {
             Ok(pool) => pool,
@@ -777,6 +784,10 @@ impl Driver {
             state.active = Some(active);
             return Err(error);
         }
+        // Unused private proofs can retain an ancestor anchor across a switch.
+        // Prune only against the complete authenticated replacement, while the
+        // activity gate still excludes producers and wallet admissions.
+        self.padding.prune(self.store.engine().state().chain())?;
         let now = Instant::now();
         while state
             .recent
@@ -811,6 +822,21 @@ impl Driver {
         Ok(true)
     }
 
+    /// Search for other branches as if the node had just started. The selected
+    /// chain, retained blocks and a running switch are not changed.
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn restart_branch_search(&mut self) -> Result<(), String> {
+        let Some(state) = &mut self.reorganization else {
+            return Ok(());
+        };
+        state
+            .discovery
+            .restart(crate::eng2::network::discovery_now_ms())?;
+        #[cfg(unix)]
+        state.shadow.retry_now();
+        Ok(())
+    }
+
     /// This inspects only persisted, qualified candidates. Raw discovery and
     /// complete body acquisition remain separately bounded network operations.
     pub fn reorganization_tick(
@@ -824,6 +850,9 @@ impl Driver {
         }
         #[cfg(all(unix, feature = "eng2-runtime"))]
         if self.store.engine().genesis().checkpoint_fork_choice() {
+            if self.extend_from_retained()? {
+                return Ok(());
+            }
             let Some(mut state) = self.reorganization.take() else {
                 return Ok(());
             };

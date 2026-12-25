@@ -4,7 +4,9 @@
 use crate::pool::Padding;
 use crate::proofs::NativeProver;
 use crate::state::{SnapshotError, State, base_fee};
-use crate::wire::{Block, GROUP, MAX_SLOTS, MIN_SLOTS, PublicRecord, RewardRecord, Transaction};
+use crate::wire::{
+    Block, GROUP, Hash, MAX_SLOTS, MIN_SLOTS, PublicRecord, RewardRecord, Transaction,
+};
 use native::codec::{ProofContext, PublicTransaction, decode_digest, encode_digest};
 use native::confidential_fees::{FeeOpening, SettlementError, SettlementSlot};
 use native::encryption::{
@@ -243,8 +245,20 @@ fn check_count(count: usize) -> Result<(), String> {
 /// inputs still get fresh independent nullifiers; all outputs use the complete
 /// native encryption format and are locally decrypted before proof generation.
 fn prepare_empty(state: &State, roots: &AnchorTree) -> Result<PreparedTransaction, String> {
+    prepare_empty_for_snapshot(state.config.network, state.tip_snapshot(), roots)
+}
+
+fn prepare_empty_for_snapshot(
+    network: Hash,
+    snapshot: &crate::state::CanonicalSnapshot,
+    roots: &AnchorTree,
+) -> Result<PreparedTransaction, String> {
     let h = Hasher::new();
-    let snapshot = state.tip_snapshot();
+    let context = ProofContext::for_snapshot(
+        network,
+        snapshot.selector.height,
+        snapshot.selector.block_id,
+    );
     if encode_digest(&roots.root()) != snapshot.recent_root {
         return Err("local recent-root tree does not match the canonical tip snapshot".into());
     }
@@ -292,7 +306,7 @@ fn prepare_empty(state: &State, roots: &AnchorTree) -> Result<PreparedTransactio
         .map_err(|_| "empty-output KEM key generation failed")?;
     let change_secret =
         SenderChangeSecret::generate().map_err(|_| "empty-output change key generation failed")?;
-    let ec = EncryptionContext::new(state.config.network);
+    let ec = EncryptionContext::new(network);
     let (payment, opening) = encrypt_payment_with_opening(&recipient.address(), &notes[0], &ec)
         .map_err(|_| "empty-output payment encryption failed")?;
     let public = PublicTransaction {
@@ -330,7 +344,7 @@ fn prepare_empty(state: &State, roots: &AnchorTree) -> Result<PreparedTransactio
         }
     }
     witness = public
-        .bind_witness(&witness, &context(state))
+        .bind_witness(&witness, &context)
         .map_err(|_| "empty-position statement binding failed")?;
     witness.check(&h, &roots.root()).map_err(str::to_owned)?;
     let record = PublicRecord::new(
@@ -378,19 +392,19 @@ fn prepare_rewards(
 }
 
 fn prepare_rewards_with_plan(
-    state: &State,
+    state: &impl TemplateState,
     total_fees: u64,
     settings: &MiningSettings,
     plan: &native::settlement::RewardPlan,
 ) -> Result<PreparedRewards, CandidateError> {
     plan.validate().map_err(|_| CandidateError::RewardPlan)?;
-    if state.height.checked_add(1) != Some(plan.block_height)
+    if state.height().checked_add(1) != Some(plan.block_height)
         || settings.mode.to_byte() != plan.mode as u8
     {
         return Err(CandidateError::RewardContext);
     }
     let h = Hasher::new();
-    let ec = EncryptionContext::new(state.config.network);
+    let ec = EncryptionContext::new(state.network());
     let mut records = Vec::with_capacity(plan.allocations.len());
     let mut notes = Vec::with_capacity(plan.allocations.len());
     let mut secret = Zeroizing::new(Vec::with_capacity(
@@ -398,7 +412,7 @@ fn prepare_rewards_with_plan(
     ));
     secret.extend_from_slice(REWARD_SECRET_MAGIC);
     secret.extend_from_slice(&REWARD_SECRET_VERSION.to_le_bytes());
-    secret.extend_from_slice(&state.config.network);
+    secret.extend_from_slice(&state.network());
     secret.extend_from_slice(&plan.block_height.to_le_bytes());
     secret.push(settings.mode.to_byte());
     secret.push(plan.allocations.len() as u8);
@@ -580,12 +594,55 @@ pub struct PreparedPadding {
 }
 pub fn prepare_padding_witness(state: &State) -> Result<PreparedPadding, String> {
     let roots = state.recent_roots()?.tree(&Hasher::new());
+    prepare_padding_with_roots(state, &roots)
+}
+
+fn prepare_padding_with_roots(
+    state: &State,
+    roots: &AnchorTree,
+) -> Result<PreparedPadding, String> {
     Ok(PreparedPadding {
-        transaction: prepare_empty(state, &roots)?,
+        transaction: prepare_empty(state, roots)?,
         context: context(state),
     })
 }
+
+#[cfg(feature = "eng2-runtime")]
+pub(crate) fn prepare_stock_padding(
+    network: Hash,
+    snapshots: &std::collections::VecDeque<crate::state::CanonicalSnapshot>,
+) -> Result<PreparedPadding, String> {
+    let snapshot = snapshots
+        .back()
+        .ok_or("missing canonical padding snapshot")?;
+    let context = ProofContext::for_snapshot(
+        network,
+        snapshot.selector.height,
+        snapshot.selector.block_id,
+    );
+    let roots = State::roots_for_snapshots(snapshots)?.tree(&Hasher::new());
+    Ok(PreparedPadding {
+        transaction: prepare_empty_for_snapshot(network, snapshot, &roots)?,
+        context,
+    })
+}
+
+#[cfg(feature = "eng2-runtime")]
+pub(crate) fn prepare_deferred_padding(
+    state: &State,
+    count: usize,
+) -> Result<Vec<PreparedPadding>, String> {
+    let roots = state.recent_roots()?.tree(&Hasher::new());
+    (0..count)
+        .map(|_| prepare_padding_with_roots(state, &roots))
+        .collect()
+}
 impl PreparedPadding {
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn record(&self) -> &PublicRecord {
+        &self.transaction.record
+    }
+
     pub fn prove(self, prover: &NativeProver) -> Result<Padding, String> {
         let prepared = self.transaction;
         let proof = prover.transaction(&prepared.witness, &prepared.public, &self.context)?;
@@ -604,6 +661,24 @@ pub(crate) struct PreparedCandidate {
     slot_rule: crate::wire::SlotRule,
     settlement: FixedSettlementWitness,
     reward_secret: Zeroizing<Vec<u8>>,
+    #[cfg(feature = "eng2-runtime")]
+    deferred: Vec<(usize, Box<PreparedPadding>)>,
+}
+
+pub(crate) enum CandidatePosition {
+    Ready(Padding),
+    #[cfg(feature = "eng2-runtime")]
+    Deferred(Box<PreparedPadding>),
+}
+
+impl CandidatePosition {
+    fn record(&self) -> &PublicRecord {
+        match self {
+            Self::Ready(value) => &value.transaction.record,
+            #[cfg(feature = "eng2-runtime")]
+            Self::Deferred(value) => value.record(),
+        }
+    }
 }
 
 /// Validate all prepared positions and fee openings before preparing the
@@ -629,7 +704,74 @@ fn prepare_candidate(
 
 pub(crate) fn prepare_candidate_with_plan(
     state: &State,
-    mut positions: Vec<Padding>,
+    positions: Vec<Padding>,
+    timestamp: u64,
+    settings: &MiningSettings,
+    plan: native::settlement::RewardPlan,
+    slot_rule: crate::wire::SlotRule,
+) -> Result<PreparedCandidate, CandidateError> {
+    prepare_candidate_positions(
+        state,
+        positions
+            .into_iter()
+            .map(CandidatePosition::Ready)
+            .collect(),
+        timestamp,
+        settings,
+        plan,
+        slot_rule,
+    )
+}
+
+/// Chain data required for candidate preparation. A checked append preview
+/// implements the same read-only interface without copying permanent rows.
+pub(crate) trait TemplateState {
+    fn network(&self) -> crate::wire::Hash;
+    fn height(&self) -> u64;
+    fn tip(&self) -> crate::wire::Hash;
+    fn median_time_past(&self) -> u64;
+    fn next_target(&self) -> crate::wire::Hash;
+    fn snapshot_checked(
+        &self,
+        selector: crate::wire::Snapshot,
+    ) -> Result<&crate::state::CanonicalSnapshot, SnapshotError>;
+    fn spent(&self, value: &crate::wire::DigestBytes) -> bool;
+    fn committed(&self, value: &crate::wire::DigestBytes) -> bool;
+}
+
+impl TemplateState for State {
+    fn network(&self) -> crate::wire::Hash {
+        self.config.network
+    }
+    fn height(&self) -> u64 {
+        self.height
+    }
+    fn tip(&self) -> crate::wire::Hash {
+        self.tip
+    }
+    fn median_time_past(&self) -> u64 {
+        self.median_time_past()
+    }
+    fn next_target(&self) -> crate::wire::Hash {
+        self.next_target()
+    }
+    fn snapshot_checked(
+        &self,
+        selector: crate::wire::Snapshot,
+    ) -> Result<&crate::state::CanonicalSnapshot, SnapshotError> {
+        self.snapshot_checked(selector)
+    }
+    fn spent(&self, value: &crate::wire::DigestBytes) -> bool {
+        self.spent.contains(value)
+    }
+    fn committed(&self, value: &crate::wire::DigestBytes) -> bool {
+        self.commitments.contains(value)
+    }
+}
+
+pub(crate) fn prepare_candidate_positions(
+    state: &impl TemplateState,
+    mut positions: Vec<CandidatePosition>,
     timestamp: u64,
     settings: &MiningSettings,
     plan: native::settlement::RewardPlan,
@@ -641,68 +783,85 @@ pub(crate) fn prepare_candidate_with_plan(
     if timestamp <= state.median_time_past() {
         return Err(CandidateError::Timestamp);
     }
-    let height = state.height.checked_add(1).ok_or(CandidateError::Height)?;
+    let height = state
+        .height()
+        .checked_add(1)
+        .ok_or(CandidateError::Height)?;
     let count = positions.len();
     let h = Hasher::new();
-    positions
-        .sort_unstable_by_key(|value| value.transaction.record.statement_id(&state.config.network));
+    positions.sort_unstable_by_key(|value| value.record().statement_id(&state.network()));
     let mut spends = BTreeSet::new();
     let mut commitments = BTreeSet::new();
     let mut identities = BTreeSet::new();
     let mut slots = Vec::with_capacity(MAX_SLOTS);
     let mut transactions = Vec::with_capacity(count);
+    #[cfg(feature = "eng2-runtime")]
+    let mut deferred = Vec::new();
     let mut total_fees = 0u64;
     for value in positions {
         state
-            .snapshot_checked(value.transaction.record.snapshot)
+            .snapshot_checked(value.record().snapshot)
             .map_err(CandidateError::Snapshot)?;
-        if value.transaction.proof.is_empty()
-            || value.transaction.proof.len() > crate::wire::MAX_TX_PROOF
-        {
-            return Err(CandidateError::PositionProofSize);
-        }
-        let public = PublicTransaction::decode(&value.transaction.record.body)
+        let (transaction, opening) = match value {
+            CandidatePosition::Ready(value) => {
+                if !valid_position_proof_size(&value.transaction.proof) {
+                    return Err(CandidateError::PositionProofSize);
+                }
+                (value.transaction, value.opening)
+            }
+            #[cfg(feature = "eng2-runtime")]
+            CandidatePosition::Deferred(witness) => {
+                let transaction = Transaction {
+                    record: witness.record().clone(),
+                    proof: Vec::new(),
+                };
+                let opening = witness.transaction.opening.clone();
+                deferred.push((transactions.len(), witness));
+                (transaction, opening)
+            }
+        };
+        let public = PublicTransaction::decode(&transaction.record.body)
             .map_err(|_| CandidateError::PositionPublicFields)?;
         for nf in public.nf {
             let nf = encode_digest(&nf);
-            if state.spent.contains(&nf) || !spends.insert(nf) {
+            if state.spent(&nf) || !spends.insert(nf) {
                 return Err(CandidateError::NullifierCollision);
             }
         }
         for cm in public.cm {
             let cm = encode_digest(&cm);
-            if state.commitments.contains(&cm) || !commitments.insert(cm) {
+            if state.committed(&cm) || !commitments.insert(cm) {
                 return Err(CandidateError::OutputCollision);
             }
         }
-        if !identities.insert(value.transaction.record.statement_id(&state.config.network)) {
+        if !identities.insert(transaction.record.statement_id(&state.network())) {
             return Err(CandidateError::IdentityCollision);
         }
-        let commitment = h.fee_commit(value.opening.fee, &value.opening.blind);
-        if encode_digest(&commitment) != value.transaction.record.fee_commit {
+        let commitment = h.fee_commit(opening.fee, &opening.blind);
+        if encode_digest(&commitment) != transaction.record.fee_commit {
             return Err(CandidateError::OpeningMismatch);
         }
         // The transaction relation already checks its private anchored fee
         // schedule. Settlement consumes only the exact opening; reference-model
         // tier/classification flags must not reinterpret older valid proofs.
         total_fees = total_fees
-            .checked_add(value.opening.fee)
+            .checked_add(opening.fee)
             .ok_or(CandidateError::FeeSumOverflow)?;
         slots.push(SettlementSlot {
             commitment,
-            opening: value.opening,
+            opening,
         });
-        transactions.push(value.transaction);
+        transactions.push(transaction);
     }
     slots.extend(
-        crate::state::tail_slots_for(state.config.network, height, count, slot_rule)
+        crate::state::tail_slots_for(state.network(), height, count, slot_rule)
             .map_err(|_| CandidateError::SettlementTail)?,
     );
     let reward = prepare_rewards_with_plan(state, total_fees, settings, &plan)?;
     let block = Block {
-        network: state.config.network,
+        network: state.network(),
         height,
-        parent: state.tip,
+        parent: state.tip(),
         timestamp,
         target: state.next_target(),
         nonce: 0,
@@ -737,7 +896,13 @@ pub(crate) fn prepare_candidate_with_plan(
         slot_rule,
         settlement: witness,
         reward_secret: reward.secret,
+        #[cfg(feature = "eng2-runtime")]
+        deferred,
     })
+}
+
+fn valid_position_proof_size(proof: &[u8]) -> bool {
+    !proof.is_empty() && proof.len() <= crate::wire::MAX_TX_PROOF
 }
 
 /// Assemble current-height settlement around previously verified positions.
@@ -758,15 +923,89 @@ pub fn assemble(
 
 pub(crate) fn prove_candidate(
     prover: &NativeProver,
-    mut prepared: PreparedCandidate,
+    prepared: PreparedCandidate,
 ) -> Result<ProducedBlock, String> {
-    prepared.block.settlement_proof = prover.settlement(&prepared.settlement)?;
-    prepared.block.validate_shape_for(prepared.slot_rule)?;
-    validate_reward_secret(&prepared.block, &prepared.reward_secret)?;
-    Ok(ProducedBlock {
-        block: prepared.block,
-        reward_secret: prepared.reward_secret,
-    })
+    #[cfg(feature = "eng2-runtime")]
+    if !prepared.deferred.is_empty() {
+        return Err("deferred positions require bounded template proving".into());
+    }
+    let proof = prover.settlement(&prepared.settlement)?;
+    prepared.finish(proof)
+}
+
+impl PreparedCandidate {
+    fn finish(mut self, settlement_proof: Vec<u8>) -> Result<ProducedBlock, String> {
+        self.block.settlement_proof = settlement_proof;
+        self.block.validate_shape_for(self.slot_rule)?;
+        validate_reward_secret(&self.block, &self.reward_secret)?;
+        Ok(ProducedBlock {
+            block: self.block,
+            reward_secret: self.reward_secret,
+        })
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn prove_overlapping(
+        mut self,
+        prover: &NativeProver,
+        workers: &rayon::ThreadPool,
+        parallel_padding: std::num::NonZeroUsize,
+    ) -> Result<ProducedBlock, String> {
+        use rayon::prelude::*;
+
+        if self.deferred.is_empty() {
+            return prove_candidate(prover, self);
+        }
+        // One settlement task and at most `parallel_padding` transaction
+        // tasks share the existing bounded proof pool. The work joins before
+        // any finalized block or searchable work can be constructed.
+        let deferred = std::mem::take(&mut self.deferred);
+        let (settlement, positions) = run_proof_jobs(
+            workers,
+            || prover.settlement(&self.settlement),
+            || {
+                let mut deferred = deferred.into_iter();
+                let mut proved = Vec::new();
+                loop {
+                    let batch: Vec<_> = deferred.by_ref().take(parallel_padding.get()).collect();
+                    if batch.is_empty() {
+                        return Ok::<_, String>(proved);
+                    }
+                    let batch = batch
+                        .into_par_iter()
+                        .map(|(index, witness)| Ok((index, witness.prove(prover)?.transaction)))
+                        .collect::<Result<Vec<_>, String>>()?;
+                    proved.extend(batch);
+                }
+            },
+        );
+        let settlement = settlement?;
+        for (index, transaction) in positions? {
+            attach_deferred_proof(&mut self.block.transactions[index], transaction)?;
+        }
+        self.finish(settlement)
+    }
+}
+
+#[cfg(feature = "eng2-runtime")]
+fn run_proof_jobs<A: Send, B: Send>(
+    workers: &rayon::ThreadPool,
+    settlement: impl FnOnce() -> A + Send,
+    padding: impl FnOnce() -> B + Send,
+) -> (A, B) {
+    workers.install(|| rayon::join(settlement, padding))
+}
+
+#[cfg(feature = "eng2-runtime")]
+fn attach_deferred_proof(target: &mut Transaction, transaction: Transaction) -> Result<(), String> {
+    if target.record != transaction.record
+        || !target.proof.is_empty()
+        || !valid_position_proof_size(&transaction.proof)
+    {
+        return Err("deferred proof does not match the prepared position".into());
+    }
+    target.proof = transaction.proof;
+    Ok(())
 }
 
 /// One-shot fixture/engineering operation. Continuous production instead reuses
@@ -999,6 +1238,112 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    #[test]
+    fn deferred_settlement_binds_records_before_proofs_arrive() {
+        let state = State::new(Config::development([44; 32], 0).unwrap()).unwrap();
+        let settings = settings(RewardMode::Voyager);
+        let mut deferred = prepare_deferred_padding(&state, 2).unwrap();
+        let mut positions: Vec<_> = fee_positions(&state, &[1; 14])
+            .into_iter()
+            .map(CandidatePosition::Ready)
+            .collect();
+        positions.extend(
+            deferred
+                .drain(..)
+                .map(Box::new)
+                .map(CandidatePosition::Deferred),
+        );
+        let mut prepared = prepare_candidate_positions(
+            &state,
+            positions,
+            state.timestamp() + 1,
+            &settings,
+            state.reward_plan(settings.mode).unwrap(),
+            crate::wire::SlotRule::PublicGenesis,
+        )
+        .unwrap();
+        assert_eq!(prepared.deferred.len(), 2);
+        let digest = prepared.settlement.transaction_list_digest;
+        assert_eq!(digest, prepared.block.list_digest());
+        prepared.block.settlement_proof = vec![1];
+        assert!(
+            prepared
+                .block
+                .validate_shape_for(prepared.slot_rule)
+                .unwrap_err()
+                .contains("transaction")
+        );
+        let wrong_record = prepared.deferred[1].1.record().clone();
+        let (first, witness) = &prepared.deferred[0];
+        let target = &mut prepared.block.transactions[*first];
+        assert!(
+            attach_deferred_proof(
+                target,
+                Transaction {
+                    record: wrong_record,
+                    proof: vec![1]
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            attach_deferred_proof(
+                target,
+                Transaction {
+                    record: witness.record().clone(),
+                    proof: Vec::new()
+                }
+            )
+            .is_err()
+        );
+        for (index, witness) in &prepared.deferred {
+            let transaction = Transaction {
+                record: witness.record().clone(),
+                proof: vec![1],
+            };
+            attach_deferred_proof(
+                &mut prepared.block.transactions[*index],
+                transaction.clone(),
+            )
+            .unwrap();
+            assert!(
+                attach_deferred_proof(&mut prepared.block.transactions[*index], transaction)
+                    .is_err()
+            );
+        }
+        assert_eq!(digest, prepared.block.list_digest());
+        assert_eq!(
+            prepared.finish(vec![1]).unwrap().block.transactions.len(),
+            16
+        );
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    #[test]
+    fn settlement_and_padding_jobs_start_before_either_can_finish() {
+        use std::{sync::mpsc, time::Duration};
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let (settlement_started, wait_for_settlement) = mpsc::channel();
+        let (padding_started, wait_for_padding) = mpsc::channel();
+        let (settlement, padding) = run_proof_jobs(
+            &workers,
+            move || {
+                settlement_started.send(()).unwrap();
+                wait_for_padding.recv_timeout(Duration::from_secs(2))
+            },
+            move || {
+                padding_started.send(()).unwrap();
+                wait_for_settlement.recv_timeout(Duration::from_secs(2))
+            },
+        );
+        assert_eq!(settlement, Ok(()));
+        assert_eq!(padding, Ok(()));
     }
 
     #[test]

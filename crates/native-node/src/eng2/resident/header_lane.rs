@@ -4,10 +4,11 @@ use crate::eng2::{
     body::{Body, Policy},
     header::Header,
     selection::HeaderRules,
+    transport::Announcement,
 };
 use siworld_core::pow::{self, Work};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 const MAX_HEADERS: usize = 128;
 fn cache_charge() -> usize {
@@ -18,7 +19,17 @@ const MAX_BODY_SOURCE_HINTS: usize = 8;
 #[cfg(test)]
 const MAX_ATTEMPTS: usize = 4;
 const RETENTION: Duration = Duration::from_secs(30);
+// Provisional: keep a stalled source's slot for less than the cache retention.
+// An episode never acquires more time than the existing body lease ceiling.
+const BODY_PROGRESS_WINDOW: Duration = Duration::from_secs(20);
+const BODY_EPISODE_LIMIT: Duration = crate::eng2::transport::BODY_FETCH_TIMEOUT;
+/// Longest pause of local mining for one branch whose blocks have not arrived.
+const MINING_WAIT_LIMIT: Duration = Duration::from_secs(60);
+const BODY_SOURCE_COOLDOWN: Duration = crate::eng2::transport::BODY_MISS_RETRY;
 const PIECE_LANE_START_ALLOWANCE: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+mod mining_continuity_tests;
 
 #[derive(Clone)]
 struct Context {
@@ -35,15 +46,34 @@ struct Entry {
     context: Context,
     source: Hash,
     first: Instant,
+    retry_until: Option<Instant>,
     sequence: u64,
     sent: std::collections::BTreeSet<Hash>,
     relay_sent: std::collections::BTreeSet<Hash>,
+    mesh_announced: std::collections::BTreeSet<Hash>,
+    mesh_push_targets: Option<Vec<Hash>>,
+    mesh_push_sent: std::collections::BTreeSet<Hash>,
     offered_sources: [Option<Hash>; 8],
     downloads: BTreeMap<Hash, DownloadState>,
+    ordinary_reads: BTreeMap<Hash, OrdinaryRead>,
     forwarding_revoked: p2p::Cancellation,
     authorization: Option<p2p::BodyAuthorization>,
     complete: bool,
+    admitted_body_len: Option<usize>,
+    body_progress: bool,
     body: Option<Arc<LocalBody>>,
+}
+impl Entry {
+    fn cancel_reads(&self) {
+        for download in self.downloads.values() {
+            download.cancel.cancel();
+        }
+        for read in self.ordinary_reads.values() {
+            if read.progress.strong_count() != 0 {
+                read.cancel.cancel();
+            }
+        }
+    }
 }
 struct Inner {
     progress_owner: Option<super::progress_runs::OwnerContext>,
@@ -58,6 +88,9 @@ struct Inner {
     offers: usize,
     body_tips: BTreeMap<Hash, BodyTip>,
     missing_bodies: VecDeque<(Hash, Hash, Instant)>,
+    body_source_demotions: u64,
+    /// First local sighting of recent headers; a repeated offer keeps its time.
+    first_seen: VecDeque<(Hash, Instant)>,
 }
 struct BodyTip {
     session: u64,
@@ -83,6 +116,15 @@ impl LocalBody {
         self.length
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum SearchGate {
+    Open,
+    HeaderOnly,
+    ReceivingBody,
+    Blocked,
+}
+
 pub(crate) struct Hub {
     binding: p2p::Binding,
     progress_runs: super::progress_runs::Recorder,
@@ -94,7 +136,9 @@ pub(crate) struct Hub {
     active_downloads: AtomicUsize,
     rules: HeaderRules,
     inner: Mutex<Inner>,
-    waiting: AtomicBool,
+    search_gate: AtomicU8,
+    yield_search: AtomicBool,
+    stock_epoch: AtomicU64,
     canonical_revision: AtomicU64,
     failed: AtomicBool,
     _charge: p2p::Reservation,
@@ -105,6 +149,12 @@ struct DownloadState {
     deadline: p2p::Deadline,
     progress: Arc<DownloadProgress>,
     forwarding_candidate: p2p::ForwardingCandidate,
+}
+#[derive(Clone)]
+struct OrdinaryRead {
+    cancel: p2p::Cancellation,
+    deadline: p2p::Deadline,
+    progress: std::sync::Weak<DownloadProgress>,
 }
 struct DownloadProgress {
     attempt_index: usize,
@@ -130,21 +180,38 @@ impl DownloadProgress {
             }),
         }
     }
-    fn received(&self, bytes: usize, total: usize) {
+    fn received_at(&self, bytes: usize, total: usize, now: Instant) -> bool {
         if let Ok(mut state) = self.state.lock() {
             let bytes = bytes as u64;
             let total = total as u64;
-            if bytes > state.received_bytes && bytes <= total {
+            let previous = state.last_progress.unwrap_or(self.started);
+            if state.phase != "decoded_awaiting_admission"
+                && bytes > state.received_bytes
+                && bytes <= total
+                && (state.total_bytes == 0 || state.total_bytes == total)
+                && now
+                    .checked_duration_since(previous)
+                    .is_some_and(|elapsed| elapsed < BODY_PROGRESS_WINDOW)
+            {
                 state.received_bytes = bytes;
                 state.total_bytes = total;
-                state.last_progress = Some(Instant::now());
+                state.last_progress = Some(now);
                 state.phase = "receiving_body";
+                return true;
             }
         }
+        false
+    }
+    fn stalled_at(&self, now: Instant) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.phase != "decoded_awaiting_admission"
+                && (state.total_bytes == 0 || state.received_bytes < state.total_bytes)
+                && now.saturating_duration_since(state.last_progress.unwrap_or(self.started))
+                    >= BODY_PROGRESS_WINDOW
+        })
     }
     fn decoded(&self) {
         if let Ok(mut state) = self.state.lock() {
-            state.last_progress = Some(Instant::now());
             state.phase = "decoded_awaiting_admission";
         }
     }
@@ -159,6 +226,9 @@ impl DownloadProgress {
             "received_bytes":state.received_bytes,
             "total_bytes":state.total_bytes,
             "last_progress_age_ms":state.last_progress.map(|at| now.saturating_duration_since(at).as_millis()),
+            "progress_window_remaining_ms":BODY_PROGRESS_WINDOW
+                .saturating_sub(now.saturating_duration_since(state.last_progress.unwrap_or(self.started)))
+                .as_millis(),
         })
     }
 }
@@ -166,13 +236,20 @@ struct ProgressObservation {
     hub: Arc<Hub>,
     candidate: super::progress_runs::Candidate,
     deadline: p2p::Deadline,
+    progress: Arc<DownloadProgress>,
+    reported_progress: AtomicBool,
 }
 impl ProgressObservation {
     fn received(&self, bytes: usize, total: usize) {
         let token = self.hub.progress_runs.token(self.candidate.clone());
         if self.deadline.check().is_ok() && !self.hub.failed.load(Ordering::Acquire) {
-            if let Some(token) = token {
-                self.hub.progress_runs.received(token, bytes, total);
+            if self.progress.received_at(bytes, total, Instant::now()) {
+                if !self.reported_progress.swap(true, Ordering::Relaxed) {
+                    self.hub.note_body_progress(&self.candidate);
+                }
+                if let Some(token) = token {
+                    self.hub.progress_runs.received(token, bytes, total);
+                }
             }
         } else {
             self.hub
@@ -196,6 +273,7 @@ pub(crate) struct Download {
     pub deadline: p2p::Deadline,
     pub(crate) forwarding_candidate: p2p::ForwardingCandidate,
     progress: Arc<DownloadProgress>,
+    reported_progress: AtomicBool,
     peer: Hash,
     hub: Arc<Hub>,
 }
@@ -218,10 +296,12 @@ impl Download {
 
     pub(crate) fn received(&self, bytes: usize, total: usize) {
         let token = self.hub.progress_runs.token(self.candidate.clone());
-        self.progress.received(bytes, total);
         if self.deadline.check().is_ok() && !self.hub.failed.load(Ordering::Acquire) {
-            if let Some(token) = token {
-                self.hub.progress_runs.received(token, bytes, total);
+            if self.progress.received_at(bytes, total, Instant::now()) {
+                self.note_body_progress();
+                if let Some(token) = token {
+                    self.hub.progress_runs.received(token, bytes, total);
+                }
             }
         } else {
             self.hub
@@ -229,7 +309,18 @@ impl Download {
                 .end(self.candidate.id, self.candidate.attempt_index);
         }
     }
+    fn note_body_progress(&self) {
+        if !self.cancel.is_cancelled()
+            && !self.forwarding_candidate.is_revoked()
+            && !self.reported_progress.swap(true, Ordering::Relaxed)
+        {
+            self.hub.note_body_progress(&self.candidate);
+        }
+    }
     pub(crate) fn decoded(&self) {
+        if self.deadline.check().is_ok() {
+            self.note_body_progress();
+        }
         self.progress.decoded();
         self.hub
             .progress_runs
@@ -244,7 +335,12 @@ impl Drop for Download {
             .end(self.candidate.id, self.candidate.attempt_index);
         if let Ok(mut inner) = self.hub.inner.lock() {
             for entry in &mut inner.entries {
-                if entry.header == self.header {
+                if entry.sequence == self.candidate.sequence
+                    && entry
+                        .downloads
+                        .get(&self.peer)
+                        .is_some_and(|download| Arc::ptr_eq(&download.progress, &self.progress))
+                {
                     entry.downloads.remove(&self.peer);
                 }
             }
@@ -302,8 +398,12 @@ impl Hub {
                 offers: 0,
                 body_tips: BTreeMap::new(),
                 missing_bodies: VecDeque::new(),
+                body_source_demotions: 0,
+                first_seen: VecDeque::new(),
             }),
-            waiting: AtomicBool::new(false),
+            search_gate: AtomicU8::new(SearchGate::Open as u8),
+            yield_search: AtomicBool::new(false),
+            stock_epoch: AtomicU64::new(0),
             canonical_revision: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             _charge: budget
@@ -327,13 +427,12 @@ impl Hub {
         if update().is_err() {
             self.invalidate_progress_context();
             self.failed.store(true, Ordering::Release);
-            self.waiting.store(true, Ordering::Release);
+            self.search_gate
+                .store(SearchGate::Blocked as u8, Ordering::Release);
             self.revoke_forwarding_context();
             if let Ok(mut inner) = self.inner.lock() {
                 for entry in &inner.entries {
-                    for download in entry.downloads.values() {
-                        download.cancel.cancel();
-                    }
+                    entry.cancel_reads();
                 }
                 inner.entries.clear();
             }
@@ -352,6 +451,16 @@ impl Hub {
             })
             .map_err(|_| "canonical header revision exhausted")?;
         let head = owner.head()?;
+        let body_len = if head.height == 0 {
+            None
+        } else {
+            match owner.store().body_availability(head.height)? {
+                crate::eng2::store::BodyAvailability::Full { encoded_body_bytes } => {
+                    Some(encoded_body_bytes)
+                }
+                crate::eng2::store::BodyAvailability::Unavailable => None,
+            }
+        };
         let mut contexts = Vec::new();
         let mut work = head.work;
         for height in (head.height.saturating_sub(24)..=head.height).rev() {
@@ -423,9 +532,7 @@ impl Hub {
                     && let Some(evicted) = inner.entries.pop_front()
                 {
                     evicted.forwarding_revoked.cancel();
-                    for download in evicted.downloads.values() {
-                        download.cancel.cancel();
-                    }
+                    evicted.cancel_reads();
                 }
                 inner.sequence = inner
                     .sequence
@@ -437,14 +544,21 @@ impl Hub {
                     context: canonical,
                     source: [0; 32],
                     first: Instant::now(),
+                    retry_until: None,
                     sequence,
                     sent: Default::default(),
                     relay_sent: Default::default(),
+                    mesh_announced: Default::default(),
+                    mesh_push_targets: None,
+                    mesh_push_sent: Default::default(),
                     offered_sources: Default::default(),
                     downloads: Default::default(),
+                    ordinary_reads: Default::default(),
                     forwarding_revoked: Default::default(),
                     authorization: None,
                     complete: true,
+                    admitted_body_len: body_len,
+                    body_progress: false,
                     body: None,
                 });
             }
@@ -456,6 +570,13 @@ impl Hub {
             head_changed,
             Instant::now(),
         );
+        if let Some(entry) = inner
+            .entries
+            .iter_mut()
+            .find(|entry| entry.context.id == head.id)
+        {
+            entry.admitted_body_len = body_len;
+        }
         self.reconcile(&mut inner, Instant::now());
         Ok(())
     }
@@ -476,9 +597,7 @@ impl Hub {
                 if entry.source != local {
                     entry.body = None;
                 }
-                for download in entry.downloads.values() {
-                    download.cancel.cancel();
-                }
+                entry.cancel_reads();
             }
         }
     }
@@ -533,33 +652,116 @@ impl Hub {
                 return true;
             }
             entry.forwarding_revoked.cancel();
-            for download in entry.downloads.values() {
-                download.cancel.cancel();
-            }
+            entry.cancel_reads();
             false
         });
     }
 
     fn reconcile(&self, inner: &mut Inner, now: Instant) {
-        inner.entries.retain(|entry| {
+        let mut stalled_sources = Vec::new();
+        inner.entries.retain_mut(|entry| {
+            let age = now.saturating_duration_since(entry.first);
+            let episode_expired = !entry.complete && age >= BODY_EPISODE_LIMIT;
             let mut active = false;
-            for download in entry.downloads.values() {
-                if download.deadline.check_at(now).is_ok() {
-                    active = true;
-                } else {
+            let mut stalled = false;
+            for (&peer, download) in &entry.downloads {
+                if download.deadline.check_at(now).is_err() || episode_expired {
                     download.cancel.cancel();
+                } else if !entry.complete && download.progress.stalled_at(now) {
+                    download.cancel.cancel();
+                    stalled_sources.push((peer, entry.context.id));
+                    stalled = true;
+                } else {
+                    active = true;
                 }
             }
-            // A cache sweep cannot shorten an existing transfer's fixed budget.
-            // Expired leases still own their slots until their consumers drop.
-            now.saturating_duration_since(entry.first) < RETENTION || active
+            entry.ordinary_reads.retain(|&peer, read| {
+                let Some(progress) = read.progress.upgrade() else {
+                    return false;
+                };
+                if episode_expired {
+                    read.cancel.cancel();
+                } else if read.deadline.check_at(now).is_ok() {
+                    if !entry.complete && progress.stalled_at(now) {
+                        read.cancel.cancel();
+                        stalled_sources.push((peer, entry.context.id));
+                        stalled = true;
+                    } else {
+                        active = true;
+                    }
+                }
+                !read.cancel.is_cancelled()
+            });
+            if stalled && !active {
+                entry.body_progress = false;
+                entry.retry_until = Some(now + BODY_PROGRESS_WINDOW);
+            }
+            if episode_expired {
+                entry.forwarding_revoked.cancel();
+            }
+            // A cancelled consumer owns its slot until its Download drops.
+            !episode_expired
+                && (age < RETENTION || active || entry.retry_until.is_some_and(|until| now < until))
         });
-        self.waiting.store(
-            inner.entries.iter().any(|entry| {
-                entry.source != self.local && entry.context.work > inner.canonical.work
-            }),
-            Ordering::Release,
-        );
+        for (peer, block) in stalled_sources {
+            inner.body_source_demotions = inner.body_source_demotions.saturating_add(1);
+            Self::cool_body_source(inner, peer, block, now, BODY_SOURCE_COOLDOWN);
+        }
+        self.update_search_gate(inner, now);
+    }
+
+    fn update_search_gate(&self, inner: &Inner, now: Instant) {
+        let mut gate = SearchGate::Open;
+        for entry in &inner.entries {
+            if entry.source == self.local || entry.context.work <= inner.canonical.work {
+                continue;
+            }
+            // Missing blocks cannot hold miners indefinitely. A complete body is
+            // already local and only waits for its validation.
+            if !entry.complete
+                && inner.first_seen.iter().any(|(id, first)| {
+                    *id == entry.context.id
+                        && now.saturating_duration_since(*first) >= MINING_WAIT_LIMIT
+                })
+            {
+                continue;
+            }
+            if entry.header.parent != inner.canonical.id
+                || inner.canonical.height.checked_add(1) != Some(entry.header.height)
+            {
+                gate = SearchGate::Blocked;
+                break;
+            }
+            if entry.body_progress || entry.complete {
+                gate = SearchGate::ReceivingBody;
+            } else if gate == SearchGate::Open {
+                gate = SearchGate::HeaderOnly;
+            }
+        }
+        let before = self.search_gate.load(Ordering::Relaxed);
+        if matches!(gate, SearchGate::ReceivingBody | SearchGate::Blocked)
+            && (before == SearchGate::Open as u8 || before == SearchGate::HeaderOnly as u8)
+        {
+            // A rejected or abandoned body may reopen this same parent. Its
+            // abandoned background work must stay revoked across that reopen.
+            self.stock_epoch.fetch_add(1, Ordering::Release);
+        }
+        self.search_gate.store(gate as u8, Ordering::Release);
+    }
+
+    fn note_body_progress(&self, candidate: &super::progress_runs::Candidate) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if let Some(entry) = inner
+            .entries
+            .iter_mut()
+            .find(|entry| entry.context.id == candidate.id && entry.sequence == candidate.sequence)
+            && !entry.body_progress
+        {
+            entry.body_progress = true;
+            self.update_search_gate(&inner, Instant::now());
+        }
     }
     pub(crate) fn tip(&self) -> Result<(u64, Hash), String> {
         self.ensure_available()?;
@@ -573,7 +775,73 @@ impl Hub {
         self.canonical_revision.load(Ordering::Acquire)
     }
     pub(crate) fn waiting(&self) -> bool {
-        self.failed.load(Ordering::Acquire) || self.waiting.load(Ordering::Acquire)
+        self.search_gate() != SearchGate::Open
+    }
+
+    /// Serialize a short, local template change with header and body updates.
+    pub(super) fn with_open_search_gate(&self, action: impl FnOnce()) -> Result<bool, String> {
+        let _inner = self
+            .inner
+            .lock()
+            .map_err(|_| "header cache lock poisoned")?;
+        if self.waiting() {
+            return Ok(false);
+        }
+        action();
+        Ok(true)
+    }
+
+    /// Serialize an optional proof start with body progress and canonical updates.
+    pub(super) fn try_authorize_stock_proof(&self, revision: u64) -> Option<u64> {
+        let _inner = self.inner.try_lock().ok()?;
+        (self.search_gate() == SearchGate::Open && self.canonical_revision() == revision)
+            .then(|| self.stock_epoch.load(Ordering::Acquire))
+    }
+
+    pub(super) fn stock_proof_current(&self, revision: u64, epoch: u64) -> bool {
+        self.search_gate() == SearchGate::Open
+            && self.canonical_revision() == revision
+            && self.stock_epoch.load(Ordering::Acquire) == epoch
+    }
+
+    pub(super) fn with_current_stock_proof(
+        &self,
+        revision: u64,
+        epoch: u64,
+        insert: impl FnOnce(),
+    ) {
+        if let Ok(_inner) = self.inner.lock()
+            && self.stock_proof_current(revision, epoch)
+        {
+            insert();
+        }
+    }
+
+    /// Pause the nonce search so a machine with little CPU can finish moving to
+    /// the chain the bootstrap servers follow. The caller limits the time.
+    pub(super) fn yield_search(&self, enabled: bool) {
+        self.yield_search.store(enabled, Ordering::Release);
+    }
+
+    pub(super) fn search_gate(&self) -> SearchGate {
+        let gate = self.stored_search_gate();
+        if self.yield_search.load(Ordering::Acquire) && gate != SearchGate::Blocked {
+            SearchGate::ReceivingBody
+        } else {
+            gate
+        }
+    }
+
+    fn stored_search_gate(&self) -> SearchGate {
+        if self.failed.load(Ordering::Acquire) {
+            return SearchGate::Blocked;
+        }
+        match self.search_gate.load(Ordering::Acquire) {
+            value if value == SearchGate::Open as u8 => SearchGate::Open,
+            value if value == SearchGate::HeaderOnly as u8 => SearchGate::HeaderOnly,
+            value if value == SearchGate::ReceivingBody as u8 => SearchGate::ReceivingBody,
+            _ => SearchGate::Blocked,
+        }
     }
     pub(crate) fn sync_progress(&self) -> serde_json::Value {
         if self.failed.load(Ordering::Acquire) {
@@ -598,10 +866,17 @@ impl Hub {
         let downloads: Vec<_> = entry
             .downloads
             .values()
+            .map(|read| (read.progress.clone(), &read.deadline))
+            .chain(
+                entry
+                    .ordinary_reads
+                    .values()
+                    .filter_map(|read| Some((read.progress.upgrade()?, &read.deadline))),
+            )
             .take(2)
-            .map(|download| {
-                let mut value = download.progress.diagnostic(now);
-                value["active"] = json!(download.deadline.check_at(now).is_ok());
+            .map(|(progress, deadline)| {
+                let mut value = progress.diagnostic(now);
+                value["active"] = json!(deadline.check_at(now).is_ok());
                 value
             })
             .collect();
@@ -617,6 +892,11 @@ impl Hub {
             "canonical_work":inner.canonical.work.to_string(),
             "lag_blocks":entry.context.height.checked_sub(inner.canonical.height),
             "downloads":downloads,
+            "source_demotions":inner.body_source_demotions,
+            "body_progress_window_ms":BODY_PROGRESS_WINDOW.as_millis(),
+            "body_episode_limit_ms":BODY_EPISODE_LIMIT.as_millis(),
+            "body_episode_remaining_ms":BODY_EPISODE_LIMIT
+                .saturating_sub(now.saturating_duration_since(entry.first)).as_millis(),
         })
     }
     /// The canonical owner calls this immediately after its state transition.
@@ -678,8 +958,23 @@ impl Hub {
         self.offer(header.clone(), peer).ok()?;
         let id = header.id().ok()?;
         let attempt_index = claim.source_ordinal()?;
-        let inner = self.inner.lock().ok()?;
-        let entry = inner.entries.iter().find(|e| e.context.id == id)?;
+        let mut inner = self.inner.lock().ok()?;
+        let entry = inner.entries.iter_mut().find(|e| e.context.id == id)?;
+        let progress = entry
+            .ordinary_reads
+            .get(&peer)
+            .and_then(|read| read.progress.upgrade())
+            .filter(|read| read.attempt_index == attempt_index)
+            .unwrap_or_else(|| Arc::new(DownloadProgress::new(attempt_index)));
+        let deadline = claim.deadline().clone();
+        entry.ordinary_reads.insert(
+            peer,
+            OrdinaryRead {
+                cancel: claim.cancellation(),
+                deadline: deadline.clone(),
+                progress: Arc::downgrade(&progress),
+            },
+        );
         Some(ProgressObservation {
             hub: self.clone(),
             candidate: super::progress_runs::Candidate {
@@ -689,7 +984,9 @@ impl Hub {
                 work: entry.context.work,
                 attempt_index,
             },
-            deadline: claim.deadline().clone(),
+            deadline,
+            progress,
+            reported_progress: AtomicBool::new(false),
         })
     }
     pub(crate) fn sync_progress_runs(&self) -> serde_json::Value {
@@ -767,6 +1064,59 @@ impl Hub {
         }
         Ok(())
     }
+    pub(super) fn mesh_push_claim(
+        &self,
+        peer: Hash,
+        qualified: &[Hash],
+        now: Instant,
+    ) -> Result<Option<(Header, p2p::Deadline)>, String> {
+        const MIN_TARGETS: usize = 2;
+        const MAX_TARGETS: usize = 3;
+        const FRESHNESS: Duration = Duration::from_secs(30);
+
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "header cache lock poisoned")?;
+        let canonical = inner.canonical.id;
+        let Some(entry) = inner.entries.iter_mut().find(|entry| {
+            entry.context.id == canonical
+                && entry.complete
+                && entry.admitted_body_len.is_some()
+                && now.saturating_duration_since(entry.first) < FRESHNESS
+        }) else {
+            return Ok(None);
+        };
+        if entry.mesh_push_targets.is_none() {
+            let targets: Vec<_> = qualified
+                .iter()
+                .copied()
+                .filter(|target| *target != entry.source)
+                .take(MAX_TARGETS)
+                .collect();
+            if targets.len() >= MIN_TARGETS {
+                entry.mesh_push_targets = Some(targets);
+            }
+        }
+        if !entry
+            .mesh_push_targets
+            .as_ref()
+            .is_some_and(|targets| targets.contains(&peer))
+            || !qualified.contains(&peer)
+            || !entry.mesh_push_sent.insert(peer)
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            entry.header.clone(),
+            p2p::Deadline::from_started(
+                entry.first,
+                crate::eng2::transport::BODY_FETCH_TIMEOUT,
+                p2p::Cancellation::default(),
+            ),
+        )))
+    }
+
     pub(crate) fn relay_body(
         &self,
         peer: Hash,
@@ -941,19 +1291,32 @@ impl Hub {
             times,
             epoch_blocks,
         };
+        if !inner.first_seen.iter().any(|(known, _)| *known == id) {
+            if inner.first_seen.len() >= 256 {
+                inner.first_seen.pop_front();
+            }
+            inner.first_seen.push_back((id, now));
+        }
         inner.entries.push_back(Entry {
             header,
             context,
             source: peer,
             first: now,
+            retry_until: None,
             sequence,
             sent: Default::default(),
             relay_sent: Default::default(),
+            mesh_announced: Default::default(),
+            mesh_push_targets: None,
+            mesh_push_sent: Default::default(),
             offered_sources: std::array::from_fn(|i| (i == 0).then_some(peer)),
             downloads: Default::default(),
+            ordinary_reads: Default::default(),
             forwarding_revoked: Default::default(),
             authorization: None,
             complete: body.is_some(),
+            admitted_body_len: None,
+            body_progress: false,
             body,
         });
         self.reconcile(&mut inner, now);
@@ -990,6 +1353,37 @@ impl Hub {
                 e.header.clone()
             })
             .collect())
+    }
+
+    /// Notify a peer once that the canonical body is available. An earlier
+    /// header-only notice does not imply that this body can be requested.
+    pub(super) fn outgoing_announcements(&self, peer: Hash) -> Result<Vec<Announcement>, String> {
+        self.ensure_available()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "header cache lock poisoned")?;
+        self.reconcile(&mut inner, Instant::now());
+        let canonical = inner.canonical.id;
+        let Some(entry) = inner.entries.iter_mut().find(|entry| {
+            entry.context.id == canonical
+                && entry.source != peer
+                && !entry.mesh_announced.contains(&peer)
+        }) else {
+            return Ok(Vec::new());
+        };
+        let Some(body_len) = entry.admitted_body_len else {
+            return Ok(Vec::new());
+        };
+        let body_len = u32::try_from(body_len)
+            .map_err(|_| "header announcement body length exceeds wire limit")?;
+        entry.mesh_announced.insert(peer);
+        entry.sent.insert(peer);
+        Ok(vec![Announcement {
+            header: entry.header.clone(),
+            id: canonical,
+            body_len,
+        }])
     }
     #[cfg(test)]
     pub(crate) fn download(self: &Arc<Self>, peer: Hash) -> Result<Option<Download>, String> {
@@ -1118,23 +1512,31 @@ impl Hub {
     }
     /// Remember a fully framed miss on this source without changing peer admission or score.
     pub(crate) fn body_missing(&self, peer: Hash, block: Hash) -> Result<(), String> {
+        self.body_source_busy(peer, block, BODY_SOURCE_COOLDOWN)
+    }
+
+    pub(crate) fn body_source_busy(
+        &self,
+        peer: Hash,
+        block: Hash,
+        retry_after: Duration,
+    ) -> Result<(), String> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| "header cache lock poisoned")?;
-        let now = Instant::now();
+        Self::cool_body_source(&mut inner, peer, block, Instant::now(), retry_after);
+        Ok(())
+    }
+
+    fn cool_body_source(inner: &mut Inner, peer: Hash, block: Hash, now: Instant, delay: Duration) {
         inner
             .missing_bodies
             .retain(|&(source, id, until)| until > now && (source, id) != (peer, block));
         if inner.missing_bodies.len() == MAX_BODY_SOURCE_HINTS * MAX_HEADERS {
             inner.missing_bodies.pop_front();
         }
-        inner.missing_bodies.push_back((
-            peer,
-            block,
-            now + crate::eng2::transport::BODY_MISS_RETRY,
-        ));
-        Ok(())
+        inner.missing_bodies.push_back((peer, block, now + delay));
     }
 
     pub(crate) fn waiting_for_source(&self, peer: Hash, block: Hash) -> Result<bool, String> {
@@ -1195,12 +1597,24 @@ impl Hub {
             inner.body_tips.remove(&peer);
         }
     }
+    #[cfg(test)]
     pub(super) fn piece_sources(
         &self,
         id: Hash,
         peer: Hash,
         session: u64,
         connected: &std::collections::BTreeSet<Hash>,
+    ) -> Result<std::collections::BTreeSet<Hash>, String> {
+        self.qualified_piece_sources(id, connected, |source, observed| {
+            source != peer || observed == session
+        })
+    }
+
+    pub(super) fn qualified_piece_sources(
+        &self,
+        id: Hash,
+        connected: &std::collections::BTreeSet<Hash>,
+        current_session: impl Fn(Hash, u64) -> bool,
     ) -> Result<std::collections::BTreeSet<Hash>, String> {
         let inner = self
             .inner
@@ -1220,7 +1634,7 @@ impl Hub {
                 inner
                     .body_tips
                     .get(source)
-                    .is_some_and(|tip| tip.pieces && (*source != peer || tip.session == session))
+                    .is_some_and(|tip| tip.pieces && current_session(*source, tip.session))
                     && Self::source_can_serve(&inner, *source, entry, None)
             })
             .collect())
@@ -1316,6 +1730,7 @@ impl Hub {
             .filter(|(_, e)| {
                 target.is_none_or(|id| id == e.context.id)
                     && !e.complete
+                    && !Self::source_waits_for_body(&inner, peer, e.context.id)
                     && (if announced_only {
                         Self::source_can_serve(&inner, peer, e, offer)
                     } else {
@@ -1343,14 +1758,15 @@ impl Hub {
                     .flatten()
                     .copied()
                     .filter(|p| connected.contains(p))
+                    .filter(|p| {
+                        !Self::source_waits_for_body(&inner, *p, inner.entries[index].context.id)
+                    })
                     .collect()
             };
             let entry = &mut inner.entries[index];
             let cancel = p2p::Cancellation::default();
-            let deadline = p2p::Deadline::cancellable(
-                crate::eng2::transport::BODY_FETCH_TIMEOUT,
-                cancel.clone(),
-            );
+            let deadline =
+                p2p::Deadline::from_started(entry.first, BODY_EPISODE_LIMIT, cancel.clone());
             if entry.authorization.is_none() {
                 match self.budget.authorize_body(
                     &self.body_scope,
@@ -1434,6 +1850,7 @@ impl Hub {
             progress,
             peer,
             hub: self.clone(),
+            reported_progress: AtomicBool::new(false),
         }))
     }
     pub(crate) fn path(&self, header: &Header) -> Result<Vec<Header>, String> {
@@ -1472,9 +1889,7 @@ impl Hub {
                 if entry.source != self.local {
                     entry.body = None;
                 }
-                for download in entry.downloads.values() {
-                    download.cancel.cancel();
-                }
+                entry.cancel_reads();
             }
         }
         self.reconcile(&mut inner, Instant::now());
@@ -1505,9 +1920,7 @@ impl Hub {
         inner.entries.retain(|entry| {
             if rejected.contains(&entry.context.id) {
                 entry.forwarding_revoked.cancel();
-                for download in entry.downloads.values() {
-                    download.cancel.cancel();
-                }
+                entry.cancel_reads();
                 false
             } else {
                 true
@@ -1768,8 +2181,12 @@ mod tests {
                 offers: 0,
                 body_tips: BTreeMap::new(),
                 missing_bodies: VecDeque::new(),
+                body_source_demotions: 0,
+                first_seen: VecDeque::new(),
             }),
-            waiting: AtomicBool::new(false),
+            search_gate: AtomicU8::new(SearchGate::Open as u8),
+            yield_search: AtomicBool::new(false),
+            stock_epoch: AtomicU64::new(0),
             canonical_revision: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             _charge: p2p::Budget::new(1024 * 1024)
@@ -1922,6 +2339,273 @@ mod tests {
         hub.completed(&first).unwrap();
         assert!(hub.sync_progress().is_null());
     }
+    #[test]
+    fn direct_competitors_pause_search_only_on_matching_body_progress() {
+        let hub = hub();
+        let first = header([2; 32], 1, 3);
+        let other = header([2; 32], 1, 6);
+        let revision = hub.canonical_revision();
+        assert!(hub.offer(first.clone(), [7; 32]).unwrap());
+        assert!(hub.offer(other.clone(), [8; 32]).unwrap());
+        assert_eq!(hub.search_gate(), SearchGate::HeaderOnly);
+        assert!(hub.waiting()); // Synchronization and publication keep their strict gate.
+
+        let download = hub.advertised_download([7; 32]).unwrap().unwrap();
+        assert_eq!(download.header, first);
+        download.received(0, 2048);
+        download.received(2049, 2048);
+        assert_eq!(hub.search_gate(), SearchGate::HeaderOnly);
+        download.received(1024, 2048);
+        assert_eq!(hub.search_gate(), SearchGate::ReceivingBody);
+        drop(download);
+
+        // A different candidate has no body progress. Retain the pause for
+        // the first candidate until its cache expiry even after its lease ends.
+        let mut inner = hub.inner.lock().unwrap();
+        inner.entries[0].first -= RETENTION;
+        hub.reconcile(&mut inner, Instant::now());
+        assert_eq!(hub.search_gate(), SearchGate::HeaderOnly);
+        hub.reconcile(&mut inner, Instant::now() + RETENTION);
+        assert_eq!(hub.search_gate(), SearchGate::Open);
+        assert_eq!(hub.canonical_revision(), revision);
+    }
+
+    #[test]
+    fn template_refresh_waits_for_open_at_different_heights_and_source_counts() {
+        use super::super::production::search_control;
+        use crate::eng2::producer::SearchControl;
+
+        for (start_height, sources) in [(2, &[7][..]), (17, &[7, 8, 9][..])] {
+            let hub = hub();
+            let mut parent = hub.rules.genesis;
+            for height in 1..=start_height {
+                let block = header(parent, height, 3);
+                parent = block.id().unwrap();
+                assert!(hub.offer(block, [10; 32]).unwrap());
+            }
+            {
+                let mut inner = hub.inner.lock().unwrap();
+                let canonical = inner.entries.back().unwrap().context.clone();
+                assert_eq!(canonical.id, parent);
+                inner.anchors.insert(parent, canonical.clone());
+                inner.canonical = canonical;
+                inner.entries.clear();
+                hub.update_search_gate(&inner, Instant::now());
+            }
+            let revision = hub.canonical_revision();
+            let mut refreshes = 0;
+            assert_eq!(hub.search_gate(), SearchGate::Open);
+            let stock_epoch = hub.try_authorize_stock_proof(revision).unwrap();
+            assert!(hub.try_authorize_stock_proof(revision + 1).is_none());
+            {
+                let _gate = hub.inner.lock().unwrap();
+                assert!(hub.try_authorize_stock_proof(revision).is_none());
+            }
+            let candidates = sources
+                .iter()
+                .map(|&source| {
+                    let candidate = header(parent, start_height + 1, source);
+                    assert!(hub.offer(candidate.clone(), [source; 32]).unwrap());
+                    candidate
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(hub.search_gate(), SearchGate::HeaderOnly);
+            assert!(matches!(
+                search_control(&hub, revision, false),
+                SearchControl::Continue
+            ));
+            assert!(!hub.with_open_search_gate(|| refreshes += 1).unwrap());
+
+            let download = hub.download([sources[0]; 32]).unwrap().unwrap();
+            assert_eq!(download.header, candidates[0]);
+            download.received(512, 4096);
+            assert_eq!(hub.search_gate(), SearchGate::ReceivingBody);
+            assert!(matches!(
+                search_control(&hub, revision, false),
+                SearchControl::Pause
+            ));
+            assert!(hub.try_authorize_stock_proof(revision).is_none());
+            assert!(!hub.with_open_search_gate(|| refreshes += 1).unwrap());
+            drop(download);
+            for candidate in &candidates {
+                hub.rejected(candidate).unwrap();
+            }
+
+            assert_eq!(hub.canonical_revision(), revision);
+            assert_eq!(hub.tip().unwrap(), (start_height, parent));
+            assert!(!hub.stock_proof_current(revision, stock_epoch));
+            let mut inserted = 0;
+            hub.with_current_stock_proof(revision, stock_epoch, || inserted += 1);
+            assert_eq!(inserted, 0);
+            let fresh = hub.try_authorize_stock_proof(revision).unwrap();
+            hub.with_current_stock_proof(revision, fresh, || inserted += 1);
+            assert_eq!(inserted, 1);
+            assert_eq!(refreshes, 0);
+            assert!(matches!(
+                search_control(&hub, revision, false),
+                SearchControl::Continue
+            ));
+            assert!(hub.with_open_search_gate(|| refreshes += 1).unwrap());
+            assert_eq!(refreshes, 1);
+        }
+    }
+
+    #[test]
+    fn same_head_body_progress_releases_mining_gate_without_replacing_the_candidate() {
+        let hub = hub();
+        let candidate = header([2; 32], 1, 3);
+        let candidate_id = candidate.id().unwrap();
+        let revision = hub.canonical_revision();
+        assert!(hub.offer(candidate.clone(), [7; 32]).unwrap());
+        assert_eq!(hub.search_gate(), SearchGate::HeaderOnly);
+
+        let download = hub.advertised_download([7; 32]).unwrap().unwrap();
+        download.received(512, 4096);
+        assert_eq!(hub.search_gate(), SearchGate::ReceivingBody);
+        assert_eq!(hub.canonical_revision(), revision);
+
+        hub.completed(&candidate).unwrap();
+        assert_eq!(hub.search_gate(), SearchGate::ReceivingBody);
+        assert_eq!(hub.canonical_revision(), revision);
+        assert!(hub.advertised_download(candidate_id).unwrap().is_none());
+        hub.rejected(&candidate).unwrap();
+        assert_eq!(hub.search_gate(), SearchGate::Open);
+    }
+
+    #[test]
+    fn header_wait_replay_preserves_search_and_reuses_work_on_the_same_parent() {
+        use super::super::production::search_control;
+        use crate::eng2::producer::{Batch, NonceCursor, search_fixture};
+
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for body_progress in [false, true] {
+            let hub = hub();
+            let revision = hub.canonical_revision();
+            let peer = [7; 32];
+            let higher_work = header([2; 32], 1, 3);
+            let mut local = header([2; 32], 1, 4);
+            // Select a nonzero target below the exact hashes in this bounded
+            // fixture, so a completed range has no probabilistic outcome.
+            local.target = [0; 32];
+            local.target[31] = 1;
+            let seed = local.pow_seed().unwrap();
+            assert!(
+                (0..1024).all(|nonce| !pow::meets_target(
+                    &pow::pow_hash(&seed, nonce, 0),
+                    &local.target,
+                ))
+            );
+            let search = |work: crate::eng2::producer::Work, cursor: &mut NonceCursor| {
+                work.search_parallel(
+                    &workers,
+                    #[cfg(any(
+                        target_os = "macos",
+                        all(target_os = "linux", feature = "linux-miner")
+                    ))]
+                    crate::eng2::producer::mac_mining::Mode::Fast,
+                    cursor,
+                    || search_control(&hub, revision, false),
+                )
+                .unwrap()
+            };
+
+            assert!(hub.offer(higher_work.clone(), peer).unwrap());
+            let mut cursor = NonceCursor::new(&workers);
+            let (batch, attempts, _) = search(search_fixture(local), &mut cursor);
+            let Batch::Pending(mut work) = batch else {
+                panic!("a qualified header alone must not stop the bounded search");
+            };
+            assert_eq!(attempts, 256);
+
+            if body_progress {
+                let download = hub.advertised_download(peer).unwrap().unwrap();
+                download.received(512, 4096);
+                assert_eq!(hub.search_gate(), SearchGate::ReceivingBody);
+                let (batch, attempts, _) = search(work, &mut cursor);
+                let Batch::Paused(paused) = batch else {
+                    panic!("body progress must pause without discarding the work");
+                };
+                assert_eq!(attempts, 0);
+                work = paused;
+                drop(download);
+            }
+
+            {
+                let mut inner = hub.inner.lock().unwrap();
+                hub.reconcile(&mut inner, Instant::now() + RETENTION);
+            }
+            assert_eq!(hub.canonical_revision(), revision);
+            assert_eq!(hub.search_gate(), SearchGate::Open);
+            assert_eq!(work.header().nonce, 256);
+            assert_eq!(work.header().pow_seed().unwrap(), seed);
+            let (batch, attempts, _) = search(work, &mut cursor);
+            let Batch::Pending(next) = batch else {
+                panic!("the unchanged parent must resume the existing nonce range");
+            };
+            assert_eq!(attempts, 256);
+            assert_eq!(next.header().nonce, 512);
+        }
+    }
+
+    #[test]
+    fn a_reorganization_candidate_or_extra_height_blocks_old_head_search() {
+        let hub = hub();
+        let first = header([2; 32], 1, 3);
+        let child = header(first.id().unwrap(), 2, 6);
+        hub.offer(first.clone(), [7; 32]).unwrap();
+        assert_eq!(hub.search_gate(), SearchGate::HeaderOnly);
+        hub.offer(child, [8; 32]).unwrap();
+        assert_eq!(hub.search_gate(), SearchGate::Blocked);
+        hub.rejected(&first).unwrap();
+        assert_eq!(hub.search_gate(), SearchGate::Open);
+
+        hub.after_commit(|| Err("header lane error".into()));
+        assert_eq!(hub.search_gate(), SearchGate::Blocked);
+    }
+
+    #[test]
+    fn a_yielded_search_pauses_and_resumes_without_reopening_a_blocked_one() {
+        let hub = hub();
+        assert_eq!(hub.search_gate(), SearchGate::Open);
+        hub.yield_search(true);
+        assert_eq!(hub.search_gate(), SearchGate::ReceivingBody);
+        assert!(!hub.with_open_search_gate(|| unreachable!()).unwrap());
+        hub.yield_search(false);
+        assert_eq!(hub.search_gate(), SearchGate::Open);
+        hub.yield_search(true);
+        hub.after_commit(|| Err("header lane error".into()));
+        assert_eq!(hub.search_gate(), SearchGate::Blocked);
+    }
+
+    #[test]
+    fn a_withheld_branch_cannot_pause_mining_beyond_the_limit() {
+        let hub = hub();
+        let first = header([2; 32], 1, 3);
+        let child = header(first.id().unwrap(), 2, 6);
+        hub.offer(first.clone(), [7; 32]).unwrap();
+        hub.offer(child.clone(), [8; 32]).unwrap();
+        assert_eq!(hub.search_gate(), SearchGate::Blocked);
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            hub.reconcile(
+                &mut inner,
+                Instant::now() + MINING_WAIT_LIMIT - Duration::from_secs(1),
+            );
+            for (_, first) in &mut inner.first_seen {
+                *first -= MINING_WAIT_LIMIT;
+            }
+            hub.reconcile(&mut inner, Instant::now());
+        }
+        assert_eq!(hub.search_gate(), SearchGate::Open);
+        // Offering the same headers again does not start another pause.
+        hub.offer(first, [9; 32]).unwrap();
+        hub.offer(child, [9; 32]).unwrap();
+        assert_eq!(hub.search_gate(), SearchGate::Open);
+    }
+
     #[test]
     fn diagnostic_does_not_refresh_progress_or_reuse_a_failed_attempt_identity() {
         let hub = hub();
@@ -2084,30 +2768,207 @@ mod tests {
         drop(cached);
         assert_eq!(hub.budget.available().unwrap(), available);
     }
+
     #[test]
-    fn active_download_survives_cache_retention_but_not_its_fixed_body_budget() {
+    fn ordinary_authenticated_peers_can_receive_headers_and_verified_announcements() {
+        let hub = hub();
+        let mut body = crate::eng2::body::tests::body();
+        body.network = hub.rules.network;
+        body.height = 1;
+        body.profile = hub.policy.profile;
+        body.governance.clear();
+        body.fund_claims.clear();
+        body.transactions
+            .sort_by_key(|tx| tx.record.statement_id(&body.network));
+        let mut header = header([2; 32], 1, 3);
+        header.body_commitment = body.commitment(hub.policy).unwrap();
+        hub.produced(header.clone(), Arc::new(body)).unwrap();
+
+        let ordinary_headers = [44; 32];
+        assert_eq!(
+            hub.outgoing_headers(ordinary_headers, false).unwrap(),
+            vec![header.clone()]
+        );
+        let ordinary_announcements = ordinary_headers;
+        assert!(
+            hub.outgoing_announcements(ordinary_announcements)
+                .unwrap()
+                .is_empty()
+        );
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            let entry = inner.entries.front_mut().unwrap();
+            entry.admitted_body_len = entry.body.as_ref().map(|body| body.length());
+            inner.canonical = entry.context.clone();
+        }
+        let announcements = hub.outgoing_announcements(ordinary_announcements).unwrap();
+        assert_eq!(announcements.len(), 1);
+        assert_eq!(announcements[0].id, header.id().unwrap());
+        assert_eq!(announcements[0].header, header);
+        assert!(
+            hub.outgoing_announcements(ordinary_announcements)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn mesh_push_claim_requires_a_committed_head_and_caps_distinct_targets() {
+        let hub = hub();
+        let h = header([2; 32], 1, 3);
+        let peers = [[5; 32], [6; 32], [7; 32], [8; 32], [9; 32]];
+        let now = Instant::now();
+        hub.offer(h.clone(), peers[0]).unwrap();
+        assert!(
+            hub.mesh_push_claim(peers[1], &peers, now)
+                .unwrap()
+                .is_none()
+        );
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            let entry = inner.entries.front_mut().unwrap();
+            entry.complete = true;
+            entry.admitted_body_len = Some(1);
+            inner.canonical = entry.context.clone();
+        }
+        assert!(
+            hub.mesh_push_claim(peers[1], &peers[..2], now)
+                .unwrap()
+                .is_none()
+        );
+        for peer in peers[1..4].iter().copied() {
+            assert_eq!(
+                hub.mesh_push_claim(peer, &peers, now).unwrap().unwrap().0,
+                h
+            );
+            assert!(hub.mesh_push_claim(peer, &peers, now).unwrap().is_none());
+        }
+        assert!(
+            hub.mesh_push_claim(peers[0], &peers, now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            hub.mesh_push_claim(peers[4], &peers, now)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn progressing_download_keeps_its_lease_only_until_the_episode_ceiling() {
         let hub = hub();
         let first = header([2; 32], 1, 3);
         hub.offer(first, [8; 32]).unwrap();
         let download = hub.advertised_download([1; 32]).unwrap().unwrap();
-        let now = Instant::now();
-        {
-            let mut inner = hub.inner.lock().unwrap();
-            hub.reconcile(&mut inner, now + RETENTION + Duration::from_secs(1));
+        let now = download.progress.started;
+        let mut inner = hub.inner.lock().unwrap();
+        for step in 1..=11 {
+            let at = now + Duration::from_secs(step * 15);
+            assert!(download.progress.received_at(step as usize, 20, at));
+            hub.reconcile(&mut inner, at);
             assert_eq!(inner.entries.len(), 1);
             assert!(!download.cancel.is_cancelled());
-            hub.reconcile(&mut inner, now + Duration::from_secs(179));
-            assert_eq!(inner.entries.len(), 1);
-            assert!(!download.cancel.is_cancelled());
-            hub.reconcile(&mut inner, now + crate::eng2::transport::BODY_FETCH_TIMEOUT);
-            assert!(inner.entries.is_empty());
         }
+        hub.reconcile(&mut inner, download.deadline.expires_at());
+        assert!(inner.entries.is_empty());
         assert!(download.cancel.is_cancelled());
-        assert!(download.deadline.check().is_err());
         assert_eq!(hub.active_downloads(), 1);
+        drop(inner);
         drop(download);
         assert_eq!(hub.active_downloads(), 0);
     }
+
+    #[test]
+    fn stagnant_download_releases_source_priority_and_another_source_can_claim() {
+        let hub = hub();
+        let first = header([2; 32], 1, 3);
+        let id = first.id().unwrap();
+        let first_source = [1; 32];
+        let alternate = [2; 32];
+        let connected = std::collections::BTreeSet::from([first_source, alternate]);
+        hub.offer(first, first_source).unwrap();
+        hub.observe_body_tip(first_source, 1, 1, id).unwrap();
+        hub.observe_body_tip(alternate, 2, 1, id).unwrap();
+        let claim = |source| {
+            hub.download_preferred(source, p2p::BodyMode::Legacy, Some(id), &connected)
+                .unwrap()
+        };
+        let download = claim(first_source).unwrap();
+        download
+            .ownership()
+            .unwrap()
+            .begin_query(first_source)
+            .unwrap();
+        let started = download.progress.started;
+        assert!(download.progress.received_at(1, 4, started));
+        let near_timeout = started + BODY_PROGRESS_WINDOW - Duration::from_millis(1);
+        assert!(!download.progress.received_at(1, 4, near_timeout));
+        assert!(!download.progress.received_at(2, 5, near_timeout));
+        let stalled = started + BODY_PROGRESS_WINDOW;
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            hub.reconcile(&mut inner, near_timeout);
+            assert!(!download.cancel.is_cancelled());
+            hub.reconcile(&mut inner, stalled);
+            hub.reconcile(&mut inner, stalled);
+            assert_eq!(inner.body_source_demotions, 1);
+            assert_eq!(
+                inner.missing_bodies.front(),
+                Some(&(first_source, id, stalled + BODY_SOURCE_COOLDOWN))
+            );
+        }
+        assert!(download.cancel.is_cancelled());
+        drop(download);
+        assert!(claim(first_source).is_none());
+        assert!(claim(alternate).is_some());
+    }
+
+    #[test]
+    fn ordinary_body_progress_refreshes_the_same_bounded_source_window() {
+        let hub = hub();
+        let first = header([2; 32], 1, 3);
+        let id = first.id().unwrap();
+        let peer = [7; 32];
+        let claim = hub
+            .budget
+            .claim_body(
+                hub.binding,
+                first.height,
+                id,
+                peer,
+                p2p::BodyMode::Legacy,
+                &p2p::Deadline::new(BODY_EPISODE_LIMIT),
+            )
+            .unwrap();
+        let read = hub.body_observation(&first, peer, &claim).unwrap();
+        let half_window = BODY_PROGRESS_WINDOW / 2;
+        let last_progress = read.progress.started + half_window;
+        assert!(read.progress.received_at(1, 2, last_progress));
+        assert!(!read.progress.received_at(1, 2, last_progress + half_window));
+        let mut inner = hub.inner.lock().unwrap();
+        hub.reconcile(&mut inner, last_progress + half_window);
+        assert!(!claim.cancellation().is_cancelled());
+        hub.reconcile(&mut inner, last_progress + BODY_PROGRESS_WINDOW);
+        assert!(claim.cancellation().is_cancelled());
+        assert_eq!(inner.body_source_demotions, 1);
+        assert_eq!(inner.canonical.height, 0);
+        assert_eq!(inner.entries.len(), 1);
+    }
+
+    #[test]
+    fn full_read_waiting_for_local_decode_does_not_demote_the_source() {
+        let hub = hub();
+        let first = header([2; 32], 1, 3);
+        hub.offer(first, [8; 32]).unwrap();
+        let download = hub.advertised_download([1; 32]).unwrap().unwrap();
+        let now = download.progress.started;
+        assert!(download.progress.received_at(4, 4, now));
+        let mut inner = hub.inner.lock().unwrap();
+        hub.reconcile(&mut inner, now + BODY_PROGRESS_WINDOW);
+        assert_eq!(inner.body_source_demotions, 0);
+        assert!(!download.cancel.is_cancelled());
+    }
+
     #[test]
     fn actual_hub_legacy_and_pieces_downloads_share_one_exact_account() {
         let hub = hub();
@@ -2441,7 +3302,11 @@ mod source_selection_regressions {
     fn three_unavailable_replies_leave_one_query_for_the_body() {
         assert!(hub_fetch_after_unavailable_replies(3));
     }
-    fn metadata_failure_then_legacy_fetch(legacy_unavailable: u64, reopen: bool) -> bool {
+    fn metadata_failure_then_legacy_fetch(
+        legacy_unavailable: u64,
+        reopen: bool,
+        truncated_metadata_reply: bool,
+    ) -> bool {
         use crate::eng2::transport::{Peer, binding, tests as wire};
         let g = wire::genesis();
         let (mut body, mut header) = wire::body_header(&g);
@@ -2494,24 +3359,56 @@ mod source_selection_regressions {
             Instant::now(),
         )
         .unwrap();
-        // The sender uses the real nine-byte UNAVAILABLE response. The trailing
-        // body is never read on this failed metadata connection.
-        let bytes = wire::wire_after_unavailable(&g, &body, &header, 1);
+        // Keep the transport header consistent when shortening the application payload.
+        let mut bytes = wire::wire_after_unavailable(&g, &body, &header, 1);
+        let expected_error = if truncated_metadata_reply {
+            let payload_start = p2p::HEADER_BYTES;
+            let payload_len = 8_u32.to_le_bytes();
+            bytes[payload_start - payload_len.len()..payload_start].copy_from_slice(&payload_len);
+            bytes.remove(payload_start + 8);
+            p2p::Error::InvalidProtocol
+        } else {
+            p2p::Error::BodyNotFound
+        };
+        let (request, payload, _) = Peer::new(
+            wire::session(bytes.clone(), bound, p2p::Budget::default()),
+            &g,
+            wire::policy(),
+        )
+        .unwrap()
+        .receive_application_before(&p2p::Deadline::new(p2p::CONTROL_TIMEOUT), 18)
+        .unwrap();
+        assert_eq!(request, 1);
+        let mut expected_payload = vec![7]; // UNAVAILABLE application opcode.
+        expected_payload.extend_from_slice(&header.height.to_le_bytes());
+        if truncated_metadata_reply {
+            expected_payload.pop();
+        }
+        assert_eq!(payload, expected_payload);
+        eprintln!(
+            "metadata reply request={request} height={} payload_bytes={} payload={}",
+            header.height,
+            payload.len(),
+            crate::local::hex(&payload)
+        );
+
         let mut metadata_peer = Peer::new(
             wire::session(bytes, bound, hub.budget.clone()),
             &g,
             wire::policy(),
         )
         .unwrap();
-        assert!(matches!(
-            metadata_peer.fetch_propagation_metadata_at(
-                1,
-                &header,
-                &mut ledger,
-                metadata_download.ownership().unwrap()
-            ),
-            Err(p2p::Error::InvalidProtocol)
-        ));
+        assert_eq!(
+            metadata_peer
+                .fetch_propagation_metadata_at(
+                    1,
+                    &header,
+                    &mut ledger,
+                    metadata_download.ownership().unwrap(),
+                )
+                .err(),
+            Some(expected_error)
+        );
         let after_metadata = hub.budget.body_registry_diagnostic();
         assert_eq!(after_metadata["queries"], 1);
         assert_eq!(after_metadata["window_queries"], 1);
@@ -2520,8 +3417,7 @@ mod source_selection_regressions {
         drop(ledger);
         drop(metadata_download);
         assert_eq!(hub.active_downloads(), 0);
-        // A new peer instance models the failed optional body lane reconnect;
-        // it retains exactly the same node budget, binding and peer identity.
+        // Exercise a subsequent legacy transfer with the same budget, binding and peer identity.
         let bytes = wire::wire_after_unavailable(&g, &body, &header, legacy_unavailable);
         let mut client = Peer::new(
             wire::session(bytes, bound, hub.budget.clone()),
@@ -2630,11 +3526,15 @@ mod source_selection_regressions {
     }
     #[test]
     fn metadata_and_two_unavailable_replies_preserve_the_last_body_query() {
-        assert!(metadata_failure_then_legacy_fetch(2, false));
+        assert!(metadata_failure_then_legacy_fetch(2, false, false));
     }
     #[test]
     fn expired_metadata_account_reopens_after_backoff_without_refund() {
-        assert!(metadata_failure_then_legacy_fetch(3, true));
+        assert!(metadata_failure_then_legacy_fetch(3, true, false));
+    }
+    #[test]
+    fn truncated_metadata_unavailable_is_rejected_without_refunding_the_query() {
+        assert!(metadata_failure_then_legacy_fetch(2, false, true));
     }
 }
 

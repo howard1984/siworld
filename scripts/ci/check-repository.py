@@ -55,10 +55,18 @@ PUBLIC_ARTIFACTS = {
     "crates/prover/tests/data/root-proof-n16.bin",
     "crates/prover/tests/data/root-statement-n16.bin",
 }
+# Synthetic signed update records and test vectors used by the crates' own tests.
+TEST_DATA = ("crates/update-policy/src/fixtures/", "crates/directory-wire/tests/")
+MINER_FILES = {
+    "crates/miner-cli/src/linux/public-network.json",
+    "crates/miner-cli/packaging/siworld-miner.service",
+    "release/README.md", "release/update-root.rs", "release/update-root.sha256",
+}
 CRATES = {
     "core", "crypto", "poseidon2", "state", "circuits", "consensus",
     "storage", "prover", "node", "native-node", "bench-stark", "native-proof", "bench-d8", "bench-multi-asset",
     "native-wallet-core", "native-wallet-engine", "randomx-pow", "miner-platform",
+    "miner-cli", "recipient-directory", "directory-wire", "update-policy",
 }
 NON_ENGLISH = re.compile(
     "[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
@@ -83,6 +91,10 @@ def allowed(path):
         return name in PROVENANCE_FIXTURES
     if path.parts[0] == "scripts":
         return path.suffix == ".py" and len(path.parts) == 3 and path.parts[1] in {"ci", "bench", "tests"}
+    if name in {"crates/miner-cli/src/main.rs", "crates/miner-cli/src/windows.rs"}:
+        return False  # The Windows client is not published.
+    if name in MINER_FILES or name.startswith(TEST_DATA):
+        return True
     if name in {".github/audit-registry.json", ".github/repository-profile.json"}:
         return True
     if path.parts[0] == ".github":
@@ -185,7 +197,7 @@ def main():
         if path.is_symlink() or not path.is_file():
             errors.append(f"Expected a regular file: {name}")
             continue
-        if name in PUBLIC_ARTIFACTS and path.suffix != ".json":
+        if (name in PUBLIC_ARTIFACTS and path.suffix != ".json") or path.suffix in {".gz", ".zip"}:
             continue
         try:
             content = path.read_text(encoding="utf-8")

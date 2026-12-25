@@ -525,6 +525,13 @@ impl ArchiveWorker {
         if self.completed.is_some() || !self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
             return Ok(());
         }
+        self.collect_worker_result()
+    }
+    #[cfg(all(test, feature = "eng2-runtime"))]
+    pub(super) fn wait_for_result_for_test(&mut self) -> Result<(), BudgetError> {
+        self.collect_worker_result()
+    }
+    fn collect_worker_result(&mut self) -> Result<(), BudgetError> {
         self.completed = Some(
             self.worker
                 .take()

@@ -10,8 +10,10 @@ description = "Portable native V1 wallet identity, receiving addresses and encry
 
 [features]
 native-parity = ["dep:reference-native", "dep:reference-math"]
+desktop-password-strength = ["dep:zxcvbn"]
 
 [dependencies]
+bech32 = "=0.11.0"
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 sha2 = "=0.10.9"
 reference-native = { package = "siworld-native-node", path = "../native-node", default-features = false, optional = true }
@@ -28,6 +30,7 @@ getrandom = "0.4"
 zeroize = "1.9.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+zxcvbn = { version = "=3.1.0", default-features = false, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }

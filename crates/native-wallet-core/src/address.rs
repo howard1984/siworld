@@ -83,12 +83,10 @@ pub fn resolve(
     resolved: Option<&str>,
 ) -> Result<[u8; 1232], String> {
     if text.starts_with(FULL) {
-        let payload = decode(FULL, text, &expected, 1265)?;
-        if payload[0] != 1 || payload[1..33] != expected {
+        let (network, address) = read_full(text)?;
+        if network != expected {
             return Err("Recipient network or version differs.".into());
         }
-        let address = payload[33..].try_into().expect("address width");
-        validate(&address)?;
         return Ok(address);
     }
     if text.starts_with(SHORT) {
@@ -106,6 +104,19 @@ pub fn resolve(
         return Ok(address);
     }
     Err("Use a native V1 full or short address. Legacy website addresses are incompatible.".into())
+}
+/// Read a checksummed full address and its embedded network. Callers must compare
+/// this identifier with their configured network before use.
+pub fn read_full(text: &str) -> Result<([u8; 32], [u8; 1232]), String> {
+    let mut bytes = decode_bytes(FULL, text, 1265)?;
+    let network: [u8; 32] = bytes[1..33].try_into().expect("network width");
+    check_bytes(FULL, &mut bytes, &network, 1265)?;
+    if bytes[0] != 1 {
+        return Err("Unsupported full receiving address.".into());
+    }
+    let address = bytes[33..].try_into().expect("address width");
+    validate(&address)?;
+    Ok((network, address))
 }
 fn checksum(prefix: &str, payload: &[u8], network: &[u8; 32]) -> [u8; CHECK] {
     let mut h = blake3::Hasher::new_derive_key("siworld native recipient text checksum v1");
@@ -136,7 +147,13 @@ fn encode(prefix: &str, payload: &[u8], network: &[u8; 32]) -> String {
     out
 }
 fn decode(prefix: &str, text: &str, network: &[u8; 32], length: usize) -> Result<Vec<u8>, String> {
-    if text.len() != prefix.len() + ((length + CHECK) * 8).div_ceil(5) {
+    let mut out = decode_bytes(prefix, text, length)?;
+    check_bytes(prefix, &mut out, network, length)?;
+    Ok(out)
+}
+fn decode_bytes(prefix: &str, text: &str, length: usize) -> Result<Vec<u8>, String> {
+    if !text.starts_with(prefix) || text.len() != prefix.len() + ((length + CHECK) * 8).div_ceil(5)
+    {
         return Err("Invalid receiving address length.".into());
     }
     let mut out = Vec::with_capacity(length + CHECK);
@@ -154,12 +171,20 @@ fn decode(prefix: &str, text: &str, network: &[u8; 32], length: usize) -> Result
             out.push(((acc >> bits) & 255) as u8);
         }
     }
-    if out.len() != length + CHECK
-        || (acc & ((1u32 << bits) - 1)) != 0
-        || out[length..] != checksum(prefix, &out[..length], network)
-    {
+    if out.len() != length + CHECK || (acc & ((1u32 << bits) - 1)) != 0 {
+        return Err("Invalid receiving address encoding.".into());
+    }
+    Ok(out)
+}
+fn check_bytes(
+    prefix: &str,
+    out: &mut Vec<u8>,
+    network: &[u8; 32],
+    length: usize,
+) -> Result<(), String> {
+    if out[length..] != checksum(prefix, &out[..length], network) {
         return Err("Receiving address checksum or network mismatch.".into());
     }
     out.truncate(length);
-    Ok(out)
+    Ok(())
 }

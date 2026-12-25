@@ -1,9 +1,10 @@
 //! Explicit signed-bootstrap acquisition. Quarantine and verified header work
 //! never become accepted state; only native verification and durable install do.
-use super::{
-    MAX_CHUNK_BYTES, Manifest, Object,
-    cache::{HeaderHistory, Quarantine},
-};
+#[cfg(feature = "eng2-runtime")]
+use super::cache::{RetainedPrefix, ReverseCursor};
+use super::{HEADER_BATCH_SIZE, MAX_CHUNK_BYTES, Manifest, Object, cache::Quarantine};
+#[cfg(feature = "eng2-runtime")]
+use crate::eng2::selection::header_cache::HeaderCache;
 use crate::{
     eng2::{
         admission::AdmissionPlan,
@@ -41,6 +42,14 @@ pub struct Candidate {
     import_policy: import::Policy,
     body_policy: body::Policy,
     binding: crate::p2p::Binding,
+    #[cfg(feature = "eng2-runtime")]
+    reverse: Option<ReverseCursor>,
+    #[cfg(feature = "eng2-runtime")]
+    verified_prefix: Option<(VerifiedHeaders, crate::p2p::Reservation)>,
+    #[cfg(feature = "eng2-runtime")]
+    skip_cached_prefix: bool,
+    #[cfg(feature = "eng2-runtime")]
+    retained_prefixes: Vec<RetainedPrefix>,
 }
 
 impl Candidate {
@@ -49,6 +58,16 @@ impl Candidate {
         genesis: &Genesis,
         import_policy: import::Policy,
         body_policy: body::Policy,
+    ) -> Result<Self, String> {
+        Self::new_bounded(cache, genesis, import_policy, body_policy, || true)
+    }
+
+    pub(crate) fn new_bounded(
+        cache: Quarantine,
+        genesis: &Genesis,
+        import_policy: import::Policy,
+        body_policy: body::Policy,
+        available: impl Fn() -> bool,
     ) -> Result<Self, String> {
         if genesis.fee_mode() != FeeMode::LegacyMiner
             || import_policy.max_headers == 0
@@ -63,64 +82,365 @@ impl Candidate {
         if manifest.tip_height > import_policy.max_headers as u64 {
             return Err("bootstrap candidate exceeds complete header limit".into());
         }
-        let next_header = cache.next_header()?;
+        let next_header = cache.next_header(available)?;
         Ok(Self {
             cache,
             next_header,
             import_policy,
             body_policy,
             binding: genesis.peer_binding(),
+            #[cfg(feature = "eng2-runtime")]
+            reverse: None,
+            #[cfg(feature = "eng2-runtime")]
+            verified_prefix: None,
+            #[cfg(feature = "eng2-runtime")]
+            skip_cached_prefix: false,
+            #[cfg(feature = "eng2-runtime")]
+            retained_prefixes: Vec::new(),
         })
     }
     pub fn manifest(&self) -> &Manifest {
         self.cache.manifest()
     }
     pub fn progress(&self) -> Progress {
+        #[cfg(feature = "eng2-runtime")]
+        if let Some(cursor) = self.reverse {
+            let total = self.manifest().tip_height;
+            let next = if self.verified_prefix.is_some() || self.retained_parent(cursor).is_some() {
+                total + 1
+            } else {
+                total - cursor.height + 1
+            };
+            return Progress::Headers { next, total };
+        }
         Progress::Headers {
             next: self.next_header,
             total: self.manifest().tip_height,
         }
     }
-    /// Exactly one ordinary request. The caller always completes the ordinary,
-    /// checkpoint and transaction phases before scheduling the next step.
+    /// Acquire and commit one header using the existing round protocol.
     pub fn pull_header<S: Read + Write>(
         &mut self,
         pull: &mut BootstrapPull<'_, S>,
     ) -> Result<(), Error> {
+        self.pull_headers(pull, 1)
+    }
+
+    /// Fetch consecutive heights using ordinary, sequential header requests.
+    /// Publish the durable cursor only after the whole batch commits.
+    pub(crate) fn pull_headers<S: Read + Write>(
+        &mut self,
+        pull: &mut BootstrapPull<'_, S>,
+        batch_size: usize,
+    ) -> Result<(), Error> {
         if self.next_header > self.manifest().tip_height {
             return Ok(());
         }
-        let header = pull.header(self.next_header)?.ok_or(Error::Unavailable)?;
-        if header.height != self.next_header {
-            return Err(Error::Protocol);
+        let count = batch_size
+            .min(HEADER_BATCH_SIZE)
+            .min(pull.remaining_requests())
+            .min((self.manifest().tip_height - self.next_header + 1) as usize);
+        if count == 0 {
+            return Err(Error::RequestLimit);
         }
-        self.cache.put_header(&header).map_err(Error::Owner)?;
-        self.next_header += 1;
+        let mut headers = Vec::with_capacity(count);
+        let end = self.next_header + count as u64;
+        let result = (self.next_header..end).try_for_each(|height| {
+            let header = pull.header(height)?.ok_or(Error::Unavailable)?;
+            if header.height != height {
+                return Err(Error::Protocol);
+            }
+            headers.push(header);
+            Ok(())
+        });
+        if !headers.is_empty() {
+            self.cache.put_headers(&headers).map_err(Error::Owner)?;
+            self.next_header += headers.len() as u64;
+        }
+        result
+    }
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn reuse_prepared_tip(&mut self, prepared: &Prepared) -> Result<bool, String> {
+        let headers = prepared.plan.headers();
+        let tip = ReverseCursor {
+            height: self.manifest().tip_height,
+            id: self.manifest().tip_id,
+        };
+        if headers.height() != tip.height || headers.id(tip.height).ok() != Some(tip.id) {
+            return Ok(false);
+        }
+        let reservation = self.cache.reserve_history()?;
+        self.reverse = Some(tip);
+        self.verified_prefix = Some((headers.clone(), reservation));
+        Ok(true)
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn retain_header_prefixes(
+        &mut self,
+        others: &[std::path::PathBuf],
+        available: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        if self.next_header > 1 {
+            let prefix = self.cache.forward_prefix(&available)?;
+            if !prefix.headers.is_empty() {
+                self.retained_prefixes.push(prefix);
+            }
+        }
+        for path in others {
+            if !available() {
+                break;
+            }
+            if let Ok(prefix) = self.cache.other_forward_prefix(path, &available)
+                && !prefix.headers.is_empty()
+            {
+                self.retained_prefixes.push(prefix);
+            }
+        }
         Ok(())
     }
+
+    #[cfg(feature = "eng2-runtime")]
+    fn prepared_parent(cursor: ReverseCursor, local: &[Prepared]) -> Option<&VerifiedHeaders> {
+        local
+            .iter()
+            .map(|candidate| candidate.plan.headers())
+            .find(|headers| cursor.height != 0 && headers.id(cursor.height).ok() == Some(cursor.id))
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    fn retained_parent(&self, cursor: ReverseCursor) -> Option<usize> {
+        self.retained_prefixes
+            .iter()
+            .position(|prefix| prefix.contains(cursor))
+    }
+
+    /// Cold candidates without retained work use the existing forward path.
+    /// Resumed candidates bind retained bytes to the requested tip by ancestry.
+    /// A complete locally verified tip takes priority.
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn begin_header_reuse(
+        &mut self,
+        cache: Option<&HeaderCache>,
+        local: &[Prepared],
+        available: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let tip = ReverseCursor {
+            height: self.manifest().tip_height,
+            id: self.manifest().tip_id,
+        };
+        if let Some(shared) = cache.filter(|shared| shared.contains(tip.id).unwrap_or(false)) {
+            self.reverse = Some(tip);
+            self.find_verified_prefix(Some(shared), local, &available)?;
+            if self.verified_prefix.is_some() {
+                return Ok(());
+            }
+            self.reverse = None;
+        }
+        let cursor = self.cache.reverse_cursor(&available)?;
+        if cursor != tip
+            || !local.is_empty()
+            || self.next_header > 1
+            || !self.retained_prefixes.is_empty()
+            || (!self.skip_cached_prefix
+                && cache.is_some_and(|shared| shared.has_headers().unwrap_or(false)))
+        {
+            self.reverse = Some(cursor);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn reverse_request_height(&self) -> Option<u64> {
+        self.reverse.map(|cursor| cursor.height)
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn find_verified_prefix(
+        &mut self,
+        cache: Option<&HeaderCache>,
+        local: &[Prepared],
+        available: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let Some(cursor) = self.reverse else {
+            return Ok(());
+        };
+        if cursor.height == 0 {
+            if cursor.id != self.manifest().genesis {
+                return Err("bootstrap reverse headers do not reach pinned genesis".into());
+            }
+            return Ok(());
+        }
+        if self.verified_prefix.is_some() {
+            return Ok(());
+        }
+        if let Some(headers) = Self::prepared_parent(cursor, local) {
+            let reservation = self.cache.reserve_history()?;
+            let prefix = headers
+                .prefix(cursor.height)
+                .map_err(|_| "bootstrap candidate prefix rejected")?;
+            self.verified_prefix = Some((prefix, reservation));
+            return Ok(());
+        }
+        if self.skip_cached_prefix {
+            return Ok(());
+        }
+        if let Some(cache) = cache {
+            match cache.contains(cursor.id) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let reservation = self.cache.reserve_history()?;
+                    match cache.load(cursor.height, cursor.id, available) {
+                        Ok(prefix) => self.verified_prefix = Some((prefix, reservation)),
+                        Err(_) => self.skip_cached_prefix = true,
+                    }
+                }
+                Err(_) => self.skip_cached_prefix = true,
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn pull_reverse_headers<S: Read + Write>(
+        &mut self,
+        pull: &mut BootstrapPull<'_, S>,
+        cache: Option<&HeaderCache>,
+        local: &[Prepared],
+    ) -> Result<(), Error> {
+        let start = self.reverse.ok_or(Error::Protocol)?;
+        let count = HEADER_BATCH_SIZE.min(pull.remaining_requests());
+        if start.height > 0 && count == 0 {
+            return Err(Error::RequestLimit);
+        }
+        let mut next = start;
+        let mut headers = Vec::with_capacity(count);
+        let mut stopped = None;
+        // A capability probe may consume one request before exact ancestors.
+        while next.height > 0 && headers.len() < count && pull.remaining_requests() > 0 {
+            if self.retained_parent(next).is_some()
+                || Self::prepared_parent(next, local).is_some()
+                || (!self.skip_cached_prefix
+                    && cache.is_some_and(|cache| cache.contains(next.id).unwrap_or(false)))
+            {
+                break;
+            }
+            let header = match pull.bootstrap_header_for_id(next.height, next.id) {
+                Ok(Some(header)) => header,
+                Ok(None) => {
+                    stopped = Some(Error::Unavailable);
+                    break;
+                }
+                Err(error) => {
+                    stopped = Some(error);
+                    break;
+                }
+            };
+            next.step(&header).map_err(Error::Owner)?;
+            headers.push(header);
+        }
+        if !headers.is_empty() {
+            self.reverse = Some(
+                self.cache
+                    .put_reverse_headers(start, &headers)
+                    .map_err(Error::Owner)?,
+            );
+        }
+        stopped.map_or(Ok(()), Err)
+    }
+
     /// Validate the complete acquired PoW history, including every difficulty
     /// transition. This still grants no snapshot, certificate or state authority.
     pub fn prepare(self, genesis: &Genesis, floor: Work) -> Result<Prepared, String> {
+        self.prepare_bounded(genesis, floor, || true)
+    }
+
+    pub(crate) fn prepare_bounded(
+        self,
+        genesis: &Genesis,
+        floor: Work,
+        available: impl Fn() -> bool,
+    ) -> Result<Prepared, String> {
+        if !available() {
+            return Err("bootstrap header verification deadline expired".into());
+        }
         if self.next_header <= self.manifest().tip_height {
             return Err("bootstrap complete header acquisition is unfinished".into());
         }
-        let history = self.cache.headers()?;
-        let config = genesis.config();
-        let headers = VerifiedHeaders::verify(
-            HeaderRules {
-                network: config.network,
-                genesis: genesis.id(),
-                genesis_timestamp: config.genesis_timestamp,
-                genesis_target: config.genesis_target,
-                target_interval: config.target_interval,
-                asert_half_life: config.asert_half_life(),
-                pow_iterations: config.pow_iterations,
-                pow_algorithm: config.pow_algorithm(),
-                max_headers: self.import_policy.max_headers,
-            },
-            history.headers.clone(),
+        let history = self.cache.headers_bounded(&available)?;
+        let headers = VerifiedHeaders::verify_bounded(
+            header_rules(genesis, self.import_policy.max_headers),
+            history.headers,
+            available,
         )
-        .map_err(|_| "bootstrap complete header history rejected")?;
+        .map_err(|error| format!("bootstrap complete header history rejected: {error:?}"))?;
+        self.finish_prepare(headers, history.reservation, floor)
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn prepare_reusing(
+        mut self,
+        genesis: &Genesis,
+        floor: Work,
+        available: impl Fn() -> bool,
+    ) -> Result<Prepared, String> {
+        let (prepared, reused) = if let Some(cursor) = self.reverse {
+            let (headers, reservation, reused) =
+                if let Some((prefix, reservation)) = self.verified_prefix.take() {
+                    let headers = if cursor.height == self.manifest().tip_height {
+                        prefix
+                    } else {
+                        let suffix = self.cache.reverse_suffix(cursor, &available)?;
+                        prefix
+                            .verify_extension_bounded(&suffix, &available)
+                            .map_err(|error| {
+                                format!("bootstrap header extension rejected: {error:?}")
+                            })?
+                    };
+                    (headers, reservation, cursor.height)
+                } else {
+                    let reservation = self.cache.reserve_history()?;
+                    let suffix = self.cache.reverse_suffix(cursor, &available)?;
+                    let mut history = if let Some(index) = self.retained_parent(cursor) {
+                        let mut raw = self.retained_prefixes.swap_remove(index).headers;
+                        raw.truncate(cursor.height as usize);
+                        raw
+                    } else if cursor.height == 0 && cursor.id == genesis.id() {
+                        Vec::new()
+                    } else {
+                        return Err("bootstrap reverse history has no matching parent".into());
+                    };
+                    history.extend(suffix);
+                    let headers = VerifiedHeaders::verify_bounded(
+                        header_rules(genesis, self.import_policy.max_headers),
+                        history,
+                        &available,
+                    )
+                    .map_err(|error| {
+                        format!("bootstrap complete reverse history rejected: {error:?}")
+                    })?;
+                    (headers, reservation, 0)
+                };
+            (self.finish_prepare(headers, reservation, floor)?, reused)
+        } else {
+            (self.prepare_bounded(genesis, floor, &available)?, 0)
+        };
+        let headers = prepared.plan.headers();
+        eprintln!(
+            "Signed bootstrap head {}: {} cached headers, {} newly verified headers",
+            headers.height(),
+            reused,
+            headers.height() - reused,
+        );
+        Ok(prepared)
+    }
+
+    fn finish_prepare(
+        mut self,
+        headers: VerifiedHeaders,
+        reservation: crate::p2p::Reservation,
+        floor: Work,
+    ) -> Result<Prepared, String> {
         let manifest = self.manifest();
         if headers.height() != manifest.tip_height
             || headers
@@ -132,44 +452,80 @@ impl Candidate {
             return Err("bootstrap advertised work or tip differs from verified headers".into());
         }
         let plan = AdmissionPlan::select_signed(&[&headers], floor)
-            .and_then(|p| {
-                p.at_checkpoint(
-                    manifest.checkpoint_height(),
-                    manifest.checkpoint_height() + 1,
-                    manifest.tip_height,
-                )
-            })
-            .map_err(|_| "bootstrap checkpoint range or local work floor rejected")?;
+            .map_err(|error| format!("bootstrap header selection rejected: {error:?}"))?;
+        let plan = plan
+            .at_checkpoint(
+                manifest.checkpoint_height(),
+                manifest.checkpoint_height() + 1,
+                manifest.tip_height,
+            )
+            .map_err(|error| format!("bootstrap checkpoint plan rejected: {error:?}"))?;
+        self.cache.bind_verified_headers(&headers)?;
         Ok(Prepared {
             candidate: self,
             plan,
-            _history: history,
+            _header_reservation: reservation,
         })
+    }
+}
+
+pub(crate) fn header_rules(genesis: &Genesis, max_headers: usize) -> HeaderRules {
+    let config = genesis.config();
+    HeaderRules {
+        network: config.network,
+        genesis: genesis.id(),
+        genesis_timestamp: config.genesis_timestamp,
+        genesis_target: config.genesis_target,
+        target_interval: config.target_interval,
+        asert_half_life: config.asert_half_life(),
+        pow_iterations: config.pow_iterations,
+        pow_algorithm: config.pow_algorithm(),
+        max_headers,
     }
 }
 
 pub struct Prepared {
     candidate: Candidate,
     plan: AdmissionPlan,
-    // Keep the original acquisition charge while verified plans own headers.
-    _history: HeaderHistory,
+    // Keep the acquisition charge while the plan owns headers.
+    _header_reservation: crate::p2p::Reservation,
+}
+
+#[cfg(feature = "eng2-runtime")]
+impl Prepared {
+    pub(crate) fn headers(&self) -> &VerifiedHeaders {
+        self.plan.headers()
+    }
+
+    pub(crate) fn checkpoint_height(&self) -> u64 {
+        self.plan.pin().anchor_height
+    }
 }
 
 /// Selection is explicit over all supplied complete candidates. Equal-work
 /// forks fail closed; an invalid selected certificate never causes a silent
 /// fallback to a lower-work candidate.
 pub fn select(candidates: Vec<Prepared>, floor: Work) -> Result<Client, String> {
+    select_indexed(candidates, floor).map(|(client, _)| client)
+}
+
+pub(crate) fn select_indexed(
+    candidates: Vec<Prepared>,
+    floor: Work,
+) -> Result<(Client, usize), String> {
     if candidates.is_empty() || candidates.len() > 64 {
         return Err("bootstrap candidate count exceeds selection bound".into());
     }
     let headers: Vec<_> = candidates.iter().map(|c| c.plan.headers()).collect();
-    let selected = AdmissionPlan::select_signed(&headers, floor)
-        .map_err(|_| "bootstrap greatest-work candidate selection rejected")?;
+    let selected = AdmissionPlan::select_signed(&headers, floor).map_err(|error| {
+        format!("bootstrap greatest-work candidate selection rejected: {error:?}")
+    })?;
     let tip = selected.pin().tip_id;
-    let prepared = candidates
+    let (index, prepared) = candidates
         .into_iter()
-        .filter(|p| p.plan.pin().tip_id == tip)
-        .max_by_key(|p| p.candidate.manifest().checkpoint_height())
+        .enumerate()
+        .filter(|(_, p)| p.plan.pin().tip_id == tip)
+        .max_by_key(|(_, p)| p.candidate.manifest().checkpoint_height())
         .ok_or("bootstrap selected candidate unavailable")?;
     let manifest = prepared.candidate.manifest();
     let plan = selected
@@ -178,17 +534,17 @@ pub fn select(candidates: Vec<Prepared>, floor: Work) -> Result<Client, String> 
             manifest.checkpoint_height() + 1,
             manifest.tip_height,
         )
-        .map_err(|_| "bootstrap selected checkpoint availability rejected")?;
+        .map_err(|error| format!("bootstrap selected checkpoint rejected: {error:?}"))?;
     let mut client = Client {
         candidate: prepared.candidate,
         plan,
-        _history: prepared._history,
+        _header_reservation: prepared._header_reservation,
         next_object: 0,
         body_scope: None,
         current_body: None,
     };
     client.advance()?;
-    Ok(client)
+    Ok((client, index))
 }
 
 /// Downloaded data remains unadmitted and cannot expose an accepted Store,
@@ -196,11 +552,24 @@ pub fn select(candidates: Vec<Prepared>, floor: Work) -> Result<Client, String> 
 pub struct Client {
     candidate: Candidate,
     plan: AdmissionPlan,
-    _history: HeaderHistory,
+    _header_reservation: crate::p2p::Reservation,
     next_object: u64,
     body_scope: Option<crate::p2p::BodyScope>,
     current_body: Option<crate::p2p::BodyAuthorization>,
 }
+pub(crate) enum AdmissionError {
+    BeforeInstall(String),
+    Install(String),
+}
+
+impl AdmissionError {
+    pub(crate) fn into_reason(self) -> String {
+        match self {
+            Self::BeforeInstall(reason) | Self::Install(reason) => reason,
+        }
+    }
+}
+
 pub struct Admission {
     pub installation: Installation,
     /// Logical importer inputs, excluding headers and installation rereads.
@@ -238,11 +607,27 @@ impl Client {
         self.current_body = None;
     }
     #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn bind_shared_body_scope(
+        &mut self,
+        scope: crate::p2p::BodyScope,
+    ) -> Result<(), String> {
+        if self.body_scope.is_some() || self.current_body.is_some() {
+            return Err("bootstrap body operation already bound".into());
+        }
+        self.body_scope = Some(scope);
+        Ok(())
+    }
+
+    #[cfg(feature = "eng2-runtime")]
     pub(crate) fn operation_body_scope(&self) -> Result<crate::p2p::BodyScope, String> {
         self.body_scope
             .clone()
             .ok_or("bootstrap body operation not bound".into())
     }
+    pub(crate) fn reserved_payload(&self) -> Result<u64, String> {
+        self.candidate.cache.reserved_payload()
+    }
+
     pub fn manifest(&self) -> &Manifest {
         self.candidate.manifest()
     }
@@ -270,6 +655,118 @@ impl Client {
         }
         Ok(Progress::Downloaded)
     }
+    /// Stored object bytes are the next legal offset. Snapshot and receipt
+    /// chunks commit atomically with that cursor; incomplete wire frames do
+    /// not advance it. Full native bodies use the ordinary body transport.
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn durable_object_offset(&self, height: u64) -> Result<u64, String> {
+        Ok(self.candidate.cache.progress_at(height)?.map_or(0, |p| p.0))
+    }
+
+    fn ranged_object(&self) -> Result<Option<Object>, String> {
+        Ok(match self.progress()? {
+            Progress::Snapshot { .. } => Some(Object::Snapshot),
+            Progress::Receipts { next, .. } => Some(Object::Receipt {
+                height: next,
+                id: self
+                    .plan
+                    .headers()
+                    .id(next)
+                    .map_err(|_| "bootstrap range header unavailable")?,
+            }),
+            _ => None,
+        })
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn parallel_ranges(
+        &self,
+        maximum: usize,
+    ) -> Result<Vec<crate::eng2::transport::RangeRequest>, String> {
+        use crate::eng2::transport::RangeRequest;
+        let Some(object) = self.ranged_object()? else {
+            return Ok(Vec::new());
+        };
+        let Some(descriptor) = self.candidate.cache.descriptor(object)? else {
+            return Ok(Vec::new());
+        };
+        let offset = self.candidate.cache.progress(object)?;
+        let remaining = descriptor
+            .length
+            .checked_sub(offset)
+            .ok_or("bootstrap range cursor exceeds object")?;
+        let count = maximum
+            .min(8)
+            .min(remaining.div_ceil(MAX_CHUNK_BYTES as u64) as usize);
+        if count < 2 {
+            return Ok(Vec::new());
+        }
+        Ok((0..count)
+            .map(|index| {
+                let relative = index as u64 * MAX_CHUNK_BYTES as u64;
+                RangeRequest {
+                    chunk: ChunkRequest {
+                        bundle: self.manifest().bundle(),
+                        object,
+                        offset: offset + relative,
+                        maximum: (remaining - relative).min(MAX_CHUNK_BYTES as u64) as u32,
+                    },
+                    descriptor,
+                }
+            })
+            .collect())
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn commit_range(
+        &mut self,
+        query: crate::eng2::transport::RangeRequest,
+        received: crate::eng2::transport::ReceivedChunk,
+    ) -> Result<[u64; 2], Error> {
+        if self.ranged_object().map_err(Error::Owner)? != Some(query.chunk.object)
+            || self.manifest().bundle() != query.chunk.bundle
+            || received.chunk.descriptor != query.descriptor
+            || received.chunk.bytes.len() != query.chunk.maximum as usize
+        {
+            return Err(Error::Protocol);
+        }
+        let object = query.chunk.object;
+        let before = self
+            .candidate
+            .cache
+            .progress(object)
+            .map_err(Error::Owner)?;
+        self.commit_chunk(query.chunk, &received.chunk)?;
+        let after = self
+            .candidate
+            .cache
+            .progress(object)
+            .map_err(Error::Owner)?;
+        Ok([before, after])
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn discard_unverified_object(&mut self) -> Result<(), String> {
+        let object = self
+            .ranged_object()?
+            .ok_or("bootstrap has no unfinished range object")?;
+        self.candidate.cache.discard_unverified(object)
+    }
+
+    fn commit_chunk(&mut self, query: ChunkRequest, chunk: &super::Chunk) -> Result<(), Error> {
+        self.candidate
+            .cache
+            .push(query.object, query.offset, chunk)
+            .map_err(|reason| {
+                if reason == "bootstrap completed object digest differs" {
+                    Error::BootstrapDigestMismatch
+                } else {
+                    Error::Owner(reason)
+                }
+            })?;
+        self.advance().map_err(Error::Owner)
+    }
+
     fn advance(&mut self) -> Result<(), String> {
         while self.next_object <= self.plan.pin().tip_height {
             if !self
@@ -303,9 +800,7 @@ impl Client {
                         Some(pull.authorize_body(scope, self.candidate.binding, header)?);
                 }
                 let authorization = self.current_body.as_ref().ok_or(Error::Protocol)?;
-                let body = pull
-                    .body_authorized(header, authorization)?
-                    .ok_or(Error::Unavailable)?;
+                let body = pull.body_authorized(header, authorization, self.manifest().bundle())?;
                 let encoded = body
                     .body
                     .encode(self.candidate.body_policy)
@@ -329,18 +824,39 @@ impl Client {
                 .cache
                 .progress(object)
                 .map_err(Error::Owner)?;
-            let received = pull
-                .chunk(ChunkRequest {
-                    bundle: self.manifest().bundle(),
-                    object,
-                    offset,
-                    maximum: MAX_CHUNK_BYTES as u32,
-                })?
-                .ok_or(Error::Unavailable)?;
-            self.candidate
+            let mut query = ChunkRequest {
+                bundle: self.manifest().bundle(),
+                object,
+                offset,
+                maximum: MAX_CHUNK_BYTES as u32,
+            };
+            let descriptor = self
+                .candidate
                 .cache
-                .push(object, offset, &received.chunk)
+                .descriptor(object)
                 .map_err(Error::Owner)?;
+            let received = if let Some(descriptor) = descriptor.filter(|_| pull.supports_ranges()) {
+                query.maximum = descriptor
+                    .length
+                    .checked_sub(offset)
+                    .ok_or(Error::Protocol)?
+                    .min(u64::from(query.maximum)) as u32;
+                match pull.range(crate::eng2::transport::RangeRequest {
+                    chunk: query,
+                    descriptor,
+                })? {
+                    crate::eng2::transport::RangeResponse::Data(received) => received,
+                    crate::eng2::transport::RangeResponse::Missing => {
+                        return Err(Error::Unavailable);
+                    }
+                    crate::eng2::transport::RangeResponse::Busy(busy) => {
+                        return Err(Error::BootstrapBusy(busy.retry_ms));
+                    }
+                }
+            } else {
+                pull.chunk(query)?.ok_or(Error::Unavailable)?
+            };
+            self.commit_chunk(query, &received.chunk)?;
         }
         self.advance().map_err(Error::Owner)?;
         self.progress().map_err(Error::Owner)
@@ -349,28 +865,62 @@ impl Client {
     /// This grants no network readiness; the caller must catch up through the
     /// normal native round before attaching mining. Errors preserve quarantine.
     pub fn verify_and_install(
-        mut self,
+        self,
         genesis: &Genesis,
         directory: &Path,
         canceled: impl Fn() -> bool,
     ) -> Result<Admission, String> {
-        if self.progress()? != Progress::Downloaded {
-            return Err("bootstrap artifact acquisition is unfinished".into());
+        self.admit(genesis, directory, canceled, || Ok(()), |_| {})
+            .map_err(AdmissionError::into_reason)
+    }
+
+    pub(crate) fn admit(
+        self,
+        genesis: &Genesis,
+        directory: &Path,
+        canceled: impl Fn() -> bool,
+        prepare_target: impl FnOnce() -> Result<(), String>,
+        after_reopen: impl FnOnce(AdmittedHeaders<'_>),
+    ) -> Result<Admission, AdmissionError> {
+        self.admit_with_rollback(
+            genesis,
+            directory,
+            canceled,
+            prepare_target,
+            || {},
+            after_reopen,
+        )
+    }
+
+    pub(crate) fn admit_with_rollback(
+        mut self,
+        genesis: &Genesis,
+        directory: &Path,
+        canceled: impl Fn() -> bool,
+        prepare_target: impl FnOnce() -> Result<(), String>,
+        rollback_target: impl FnOnce(),
+        after_reopen: impl FnOnce(AdmittedHeaders<'_>),
+    ) -> Result<Admission, AdmissionError> {
+        use AdmissionError::{BeforeInstall, Install};
+        if self.progress().map_err(BeforeInstall)? != Progress::Downloaded {
+            return Err(BeforeInstall(
+                "bootstrap artifact acquisition is unfinished".into(),
+            ));
         }
-        let snapshot = self.candidate.cache.snapshot()?;
+        let snapshot = self.candidate.cache.snapshot().map_err(BeforeInstall)?;
         let certificate = self
             .manifest()
             .certificate
             .encode()
-            .map_err(|_| "bootstrap certificate encoding rejected")?;
+            .map_err(|_| BeforeInstall("bootstrap certificate encoding rejected".into()))?;
         let witness = self
             .manifest()
             .witness
             .encode(self.candidate.import_policy.state.chain.max_component_bytes)
-            .map_err(|_| "bootstrap witness encoding rejected")?;
-        let genesis_bytes = genesis.encode()?;
+            .map_err(|_| BeforeInstall("bootstrap witness encoding rejected".into()))?;
+        let genesis_bytes = genesis.encode().map_err(BeforeInstall)?;
         let (installation, verification_bytes, verification_ms, installation_ms) = {
-            let mut source = self.candidate.cache.source()?;
+            let mut source = self.candidate.cache.source().map_err(BeforeInstall)?;
             let started = Instant::now();
             let verified = import::verify(
                 import::Input {
@@ -384,11 +934,29 @@ impl Client {
                 &mut source,
                 self.candidate.import_policy,
                 &canceled,
-            )?;
+            )
+            .map_err(BeforeInstall)?;
+            if canceled() {
+                return Err(BeforeInstall(
+                    "bootstrap admission canceled before installation".into(),
+                ));
+            }
             let verification_ms = started.elapsed().as_millis();
             let verification_bytes = verified.verification_bytes();
             let started = Instant::now();
-            let installation = verified.install(directory, &mut source, canceled)?;
+            // Preparing the target can archive legacy files. Never fall back
+            // to another candidate once this local mutation begins.
+            if let Err(error) = prepare_target() {
+                rollback_target();
+                return Err(Install(error));
+            }
+            let installation = match verified.install(directory, &mut source, canceled) {
+                Ok(installation) => installation,
+                Err(error) => {
+                    rollback_target();
+                    return Err(Install(error));
+                }
+            };
             (
                 installation,
                 verification_bytes,
@@ -442,8 +1010,17 @@ impl Client {
                     Ok(store)
                 })();
                 match reopened {
-                    Ok(store) => Installation::Durable(Box::new(store)),
-                    Err(_) => Installation::DurabilityUnconfirmed,
+                    Ok(store) => {
+                        after_reopen(AdmittedHeaders {
+                            headers: self.plan.headers(),
+                            manifest: self.manifest(),
+                        });
+                        Installation::Durable(Box::new(store))
+                    }
+                    Err(_) => {
+                        rollback_target();
+                        Installation::DurabilityUnconfirmed
+                    }
                 }
             }
         };
@@ -458,6 +1035,24 @@ impl Client {
     }
 }
 
+/// Constructed only after full import verification, durable installation and
+/// authenticated reopen have succeeded for this candidate.
+pub(crate) struct AdmittedHeaders<'a> {
+    headers: &'a VerifiedHeaders,
+    manifest: &'a Manifest,
+}
+
+#[cfg(feature = "eng2-runtime")]
+impl<'a> AdmittedHeaders<'a> {
+    pub(crate) fn into_parts(self) -> (&'a VerifiedHeaders, &'a Manifest) {
+        (self.headers, self.manifest)
+    }
+}
+
+#[cfg(all(test, unix, feature = "eng2-runtime"))]
+#[path = "header_reuse_tests.rs"]
+mod header_reuse_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,14 +1063,16 @@ mod tests {
         },
         p2p,
     };
+    #[cfg(unix)]
+    use std::{os::unix::net::UnixStream, thread, time::Duration};
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},
     };
 
-    struct Directory(PathBuf);
+    pub(super) struct Directory(pub(super) PathBuf);
     impl Directory {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "signed-client-fixture-{}-{}",
@@ -495,7 +1092,7 @@ mod tests {
     }
     // Header/framing fixtures have no valid native proofs or checkpoint
     // signatures. They cannot stand in for a completed admission rehearsal.
-    fn fixture(directory: &Directory, count: u64, tag: u8) -> (Genesis, Candidate) {
+    pub(super) fn fixture(directory: &Directory, count: u64, tag: u8) -> (Genesis, Candidate) {
         fixture_claim(directory, count, tag, Work::from(count))
     }
     fn fixture_claim(
@@ -506,6 +1103,30 @@ mod tests {
     ) -> (Genesis, Candidate) {
         fixture_content(directory, count, tag, claimed, 1024 * 1024, false)
     }
+
+    #[test]
+    fn reports_which_work_floor_rejected_verified_history() {
+        let history = Directory::new();
+        let (genesis, candidate) = fixture(&history, 96, 1);
+        assert_eq!(
+            candidate
+                .prepare(&genesis, Work::from(97u64))
+                .err()
+                .unwrap(),
+            "bootstrap header selection rejected: Selection(WorkFloor)"
+        );
+
+        let checkpoint = Directory::new();
+        let (genesis, candidate) = fixture(&checkpoint, 96, 1);
+        assert_eq!(
+            candidate
+                .prepare(&genesis, Work::from(25u64))
+                .err()
+                .unwrap(),
+            "bootstrap checkpoint plan rejected: Selection(WorkFloor)"
+        );
+    }
+
     fn fixture_content(
         directory: &Directory,
         count: u64,
@@ -587,7 +1208,7 @@ mod tests {
         (genesis, candidate)
     }
 
-    fn tail_policy() -> body::Policy {
+    pub(super) fn tail_policy() -> body::Policy {
         body::Policy {
             profile: crate::proofs::protocol_profile_fingerprint(),
             max_body_bytes: 1024 * 1024,
@@ -595,6 +1216,7 @@ mod tests {
             max_settlement_proof_bytes: 4096,
         }
     }
+
     fn tail_body(genesis: &Genesis, height: u64) -> body::Body {
         let mut body = body::tests::body();
         body.network = genesis.config().network;
@@ -642,6 +1264,109 @@ mod tests {
         let (_, liar) = fixture_claim(&e, 96, 1, Work::from(97));
         assert!(liar.prepare(&genesis, Work::one()).is_err());
     }
+    #[cfg(feature = "eng2-runtime")]
+    #[test]
+    fn range_commits_report_contiguous_durable_offsets_across_object_transition() {
+        use crate::eng2::transport::{RangeRequest, ReceivedChunk};
+
+        let directory = Directory::new();
+        let (genesis, candidate) = fixture(&directory, 96, 1);
+        let prepared = candidate.prepare(&genesis, Work::one()).unwrap();
+        let mut client = select(vec![prepared], Work::one()).unwrap();
+        let budget = p2p::Budget::new(64 * 1024);
+        let manifest = client.manifest();
+        let descriptor = manifest.snapshot;
+        let bundle = manifest.bundle();
+        let input = |offset, bytes: &[u8]| {
+            let query = RangeRequest {
+                chunk: ChunkRequest {
+                    bundle,
+                    object: Object::Snapshot,
+                    offset,
+                    maximum: bytes.len() as u32,
+                },
+                descriptor,
+            };
+            let received = ReceivedChunk {
+                chunk: Chunk {
+                    descriptor,
+                    bytes: bytes.to_vec(),
+                },
+                reservation: budget.reserve(bytes.len()).unwrap(),
+                payload_window: None,
+            };
+            (query, received)
+        };
+
+        let (last, chunk) = input(3, b"ture");
+        assert!(client.commit_range(last, chunk).is_err());
+        let (first, chunk) = input(0, b"fix");
+        assert_eq!(client.commit_range(first, chunk).unwrap(), [0, 3]);
+        let (first, chunk) = input(0, b"fix");
+        assert!(client.commit_range(first, chunk).is_err());
+        let (last, chunk) = input(3, b"ture");
+        assert_eq!(client.commit_range(last, chunk).unwrap(), [3, 7]);
+        assert!(matches!(
+            client.progress(),
+            Ok(Progress::Receipts { next: 1, .. })
+        ));
+        assert_eq!(client.durable_object_offset(0).unwrap(), 7);
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    #[test]
+    fn receipt_prefix_commits_and_resume_use_durable_cursor() {
+        let directory = Directory::new();
+        let (genesis, candidate) =
+            fixture_content(&directory, 96, 8, Work::from(96), 1024 * 1024, false);
+        let prepared = candidate.prepare(&genesis, Work::one()).unwrap();
+        let mut client = select(vec![prepared], Work::one()).unwrap();
+        client
+            .candidate
+            .cache
+            .push(
+                Object::Snapshot,
+                0,
+                &Chunk {
+                    descriptor: client.manifest().snapshot,
+                    bytes: b"fixture".to_vec(),
+                },
+            )
+            .unwrap();
+        client.advance().unwrap();
+        let bytes = b"receipt-prefix";
+        let descriptor = Descriptor {
+            length: bytes.len() as u64,
+            digest: *blake3::hash(bytes).as_bytes(),
+        };
+        for height in 1..=3 {
+            client
+                .candidate
+                .cache
+                .push(
+                    Object::Receipt {
+                        height,
+                        id: client.plan.headers().id(height).unwrap(),
+                    },
+                    0,
+                    &Chunk {
+                        descriptor,
+                        bytes: bytes.to_vec(),
+                    },
+                )
+                .unwrap();
+            client.advance().unwrap();
+        }
+        assert_eq!(
+            client.candidate.cache.progress_at(3).unwrap(),
+            Some((bytes.len() as u64, bytes.len() as u64))
+        );
+        assert!(matches!(
+            client.progress().unwrap(),
+            Progress::Receipts { next: 4, .. }
+        ));
+    }
+
     #[test]
     fn downloaded_framing_never_admits_forged_certificate_or_creates_destination() {
         let directory = Directory::new();

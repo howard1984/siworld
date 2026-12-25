@@ -11,8 +11,14 @@ and uses [Semantic Versioning](https://semver.org/).
 - Operator, Linux miner, wallet, and exchange integration guides.
 - A security model covering disclosure, proof assumptions, and checkpoint trust.
 
+- Source for the Linux miner command-line program, the short-address directory
+  client, and the update policy library.
+- A README table of published and unpublished components.
+
 ### Changed
 
+- Updated the node, wallet core, and wallet engine source to the version used by
+  SIWORLD Miner 0.1.5 and SIVault 0.1.7.
 - Replaced the whitepaper with the current SIWORLD protocol design.
 - Reorganized the README around the public protocol and its source layout.
 - Streamlined hosted checks to compilation, linting, and bounded offline tests.

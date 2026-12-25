@@ -180,14 +180,7 @@ impl Authenticated {
         self.height
     }
     pub fn range(&self, index: usize) -> Result<Range<usize>, Error> {
-        if index >= self.piece_count() {
-            return Err(Error::Bound);
-        }
-        let start = index * PIECE_BYTES;
-        let end = start
-            .saturating_add(PIECE_BYTES)
-            .min(self.body_bytes() + LENGTH_BYTES);
-        Ok(start.saturating_sub(LENGTH_BYTES)..end - LENGTH_BYTES)
+        body_piece_range(self.body_bytes(), index)
     }
     pub fn verify(&self, index: usize, mut bytes: Vec<u8>) -> Result<VerifiedPiece, Error> {
         let range = self.range(index)?;
@@ -215,18 +208,24 @@ impl Authenticated {
 /// Return a transfer piece including the original hash-input length prefix.
 /// A maximum of one fixed-size piece is allocated per invocation.
 pub fn encoded_piece(body: &[u8], index: usize) -> Result<Vec<u8>, Error> {
-    let input_bytes = body.len().checked_add(LENGTH_BYTES).ok_or(Error::Bound)?;
-    let start = index.checked_mul(PIECE_BYTES).ok_or(Error::Bound)?;
-    if start >= input_bytes || body.is_empty() {
-        return Err(Error::Bound);
-    }
-    let end = start.saturating_add(PIECE_BYTES).min(input_bytes);
-    let mut bytes = Vec::with_capacity(end - start);
+    let range = body_piece_range(body.len(), index)?;
+    let prefix_length = if index == 0 { LENGTH_BYTES } else { 0 };
+    let mut bytes = Vec::with_capacity(range.len() + prefix_length);
     if index == 0 {
         bytes.extend_from_slice(&(body.len() as u64).to_le_bytes());
     }
-    bytes.extend_from_slice(&body[start.saturating_sub(LENGTH_BYTES)..end - LENGTH_BYTES]);
+    bytes.extend_from_slice(&body[range]);
     Ok(bytes)
+}
+
+pub(crate) fn body_piece_range(length: usize, index: usize) -> Result<Range<usize>, Error> {
+    let input_bytes = length.checked_add(LENGTH_BYTES).ok_or(Error::Bound)?;
+    let start = index.checked_mul(PIECE_BYTES).ok_or(Error::Bound)?;
+    if start >= input_bytes || length == 0 {
+        return Err(Error::Bound);
+    }
+    let end = start.saturating_add(PIECE_BYTES).min(input_bytes);
+    Ok(start.saturating_sub(LENGTH_BYTES)..end - LENGTH_BYTES)
 }
 
 fn shape(body_bytes: u64, limit: usize) -> Result<(usize, usize), Error> {

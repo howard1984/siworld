@@ -2,6 +2,10 @@
 use super::*;
 use crate::eng2::bootstrap::{Chunk, Descriptor, MAX_CHUNK_BYTES, MAX_MANIFEST_BYTES, Object};
 
+pub(super) mod range;
+pub use range::RangeRequest;
+pub(crate) use range::RangeResponse;
+
 const GET_MANIFEST: u8 = 10;
 const MANIFEST: u8 = 11;
 const GET_CHUNK: u8 = 12;
@@ -43,6 +47,9 @@ impl ChunkRequest {
     }
 }
 pub(super) fn request(bytes: &[u8]) -> Option<Request> {
+    if bytes.first() == Some(&range::GET_RANGE) {
+        return range::RangeRequest::decode(bytes).map(Request::BootstrapRange);
+    }
     if bytes == [GET_MANIFEST, 1] {
         return Some(Request::BootstrapManifest { bundle: None });
     }
@@ -78,7 +85,24 @@ pub struct ReceivedManifest {
 pub struct ReceivedChunk {
     pub chunk: Chunk,
     pub reservation: p2p::Reservation,
+    pub(crate) payload_window: Option<p2p::PayloadWindow>,
 }
+pub(crate) enum BootstrapResponse<T> {
+    Missing,
+    Busy(Busy),
+    Data(T),
+}
+
+impl<T> BootstrapResponse<T> {
+    fn legacy(self) -> Result<Option<T>, p2p::Error> {
+        match self {
+            Self::Missing => Ok(None),
+            Self::Busy(_) => Err(p2p::Error::Unavailable),
+            Self::Data(value) => Ok(Some(value)),
+        }
+    }
+}
+
 impl<S: Read + Write> Peer<S> {
     pub(crate) fn reserve_bootstrap(&self, bytes: usize) -> Result<p2p::Reservation, p2p::Error> {
         let charge = bytes
@@ -95,14 +119,15 @@ impl<S: Read + Write> Peer<S> {
             request,
             None,
             &p2p::Deadline::new(std::time::Duration::from_secs(10)),
-        )
+        )?
+        .legacy()
     }
     pub(crate) fn fetch_bootstrap_manifest_before(
         &mut self,
         request: u64,
         bundle: Option<Hash>,
         deadline: &p2p::Deadline,
-    ) -> Result<Option<ReceivedManifest>, p2p::Error> {
+    ) -> Result<BootstrapResponse<ReceivedManifest>, p2p::Error> {
         let reservation = self.reserve_bootstrap(MAX_MANIFEST_BYTES + 1)?;
         let mut query = vec![GET_MANIFEST, 1];
         if let Some(bundle) = bundle {
@@ -115,12 +140,15 @@ impl<S: Read + Write> Peer<S> {
             return Err(p2p::Error::InvalidProtocol);
         }
         if bytes == [MISSING] {
-            return Ok(None);
+            return Ok(BootstrapResponse::Missing);
+        }
+        if let Some(busy) = self.bootstrap_busy(&bytes, 3)? {
+            return Ok(BootstrapResponse::Busy(busy));
         }
         if bytes.len() <= 1 || bytes.len() > MAX_MANIFEST_BYTES + 1 || bytes[0] != MANIFEST {
             return Err(p2p::Error::InvalidProtocol);
         }
-        Ok(Some(ReceivedManifest {
+        Ok(BootstrapResponse::Data(ReceivedManifest {
             bytes: bytes[1..].to_vec(),
             reservation,
         }))
@@ -136,7 +164,7 @@ impl<S: Read + Write> Peer<S> {
         let mut frame = Vec::with_capacity(bytes.len() + 1);
         frame.push(MANIFEST);
         frame.extend_from_slice(bytes);
-        self.send(request, &frame)
+        self.send_bootstrap_payload(request, 3, &frame, bytes.len())
     }
     pub(crate) fn send_bootstrap_missing(&mut self, request: u64) -> Result<(), p2p::Error> {
         self.send(request, &[MISSING])
@@ -153,8 +181,69 @@ impl<S: Read + Write> Peer<S> {
         bytes.extend_from_slice(&chunk.descriptor.length.to_le_bytes());
         bytes.extend_from_slice(&chunk.descriptor.digest);
         bytes.extend_from_slice(&chunk.bytes);
-        self.send(request, &bytes)
+        self.send_bootstrap_payload(request, 4, &bytes, chunk.bytes.len())
     }
+
+    pub(crate) fn send_bootstrap_payload(
+        &mut self,
+        request: u64,
+        kind: u8,
+        frame: &[u8],
+        payload_bytes: usize,
+    ) -> Result<(), p2p::Error> {
+        #[cfg(feature = "eng2-runtime")]
+        let mut upload = if let Some((uploads, _)) = &self.mesh_uploads {
+            match uploads.reserve(
+                self.peer(),
+                mesh_upload::UploadClass::Bootstrap,
+                payload_bytes,
+                Instant::now(),
+            ) {
+                Ok(upload) => Some(upload),
+                Err(wait) if self.retry_busy_supported() => {
+                    let deadline = p2p::Deadline::new(Duration::from_secs(2));
+                    return self.send_busy(
+                        request,
+                        Busy {
+                            kind,
+                            reason: 1,
+                            retry_ms: wait.as_millis().clamp(250, 60_000) as u32,
+                        },
+                        &deadline,
+                    );
+                }
+                Err(_) => return self.send_bootstrap_missing(request),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "eng2-runtime"))]
+        let _ = kind;
+        self.send_upload_frame(
+            request,
+            frame,
+            payload_bytes,
+            &p2p::Deadline::new(p2p::CONTROL_TIMEOUT),
+            #[cfg(feature = "eng2-runtime")]
+            &mut upload,
+        )
+    }
+
+    pub(crate) fn bootstrap_busy(
+        &self,
+        frame: &[u8],
+        kind: u8,
+    ) -> Result<Option<Busy>, p2p::Error> {
+        if frame.first() != Some(&BUSY) {
+            return Ok(None);
+        }
+        let busy = Busy::decode(frame)?;
+        if !self.retry_busy_supported() || busy.kind != kind {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        Ok(Some(busy))
+    }
+
     pub fn fetch_bootstrap_chunk(
         &mut self,
         request: u64,
@@ -164,14 +253,15 @@ impl<S: Read + Write> Peer<S> {
             request,
             query,
             &p2p::Deadline::new(std::time::Duration::from_secs(10)),
-        )
+        )?
+        .legacy()
     }
     pub(crate) fn fetch_bootstrap_chunk_before(
         &mut self,
         request: u64,
         query: ChunkRequest,
         deadline: &p2p::Deadline,
-    ) -> Result<Option<ReceivedChunk>, p2p::Error> {
+    ) -> Result<BootstrapResponse<ReceivedChunk>, p2p::Error> {
         let encoded = query.encode(GET_CHUNK)?;
         let reservation = self.reserve_bootstrap(RESPONSE_BYTES + query.maximum as usize)?;
         self.session
@@ -181,7 +271,10 @@ impl<S: Read + Write> Peer<S> {
             return Err(p2p::Error::InvalidProtocol);
         }
         if bytes == [MISSING] {
-            return Ok(None);
+            return Ok(BootstrapResponse::Missing);
+        }
+        if let Some(busy) = self.bootstrap_busy(&bytes, 4)? {
+            return Ok(BootstrapResponse::Busy(busy));
         }
         if bytes.len() <= RESPONSE_BYTES
             || bytes.len() > RESPONSE_BYTES + query.maximum as usize
@@ -197,7 +290,11 @@ impl<S: Read + Write> Peer<S> {
             bytes: bytes[RESPONSE_BYTES..].to_vec(),
         };
         check_chunk(query, &chunk)?;
-        Ok(Some(ReceivedChunk { chunk, reservation }))
+        Ok(BootstrapResponse::Data(ReceivedChunk {
+            chunk,
+            reservation,
+            payload_window: None,
+        }))
     }
 }
 fn check_chunk(query: ChunkRequest, chunk: &Chunk) -> Result<(), p2p::Error> {
@@ -306,6 +403,36 @@ mod tests {
         query[1] = 2;
         assert!(request(&query).is_none());
     }
+    #[test]
+    fn bootstrap_busy_preserves_retry_advice_only_after_negotiation() {
+        let busy = Busy {
+            kind: 3,
+            reason: 1,
+            retry_ms: 2_500,
+        };
+        let frame = busy.encode().unwrap();
+        let deadline = p2p::Deadline::new(Duration::from_secs(10));
+        let mut legacy = peer(7, &frame, 8 * 1024 * 1024);
+        assert!(matches!(
+            legacy.fetch_bootstrap_manifest_before(7, None, &deadline),
+            Err(p2p::Error::InvalidProtocol)
+        ));
+        let mut modern = peer(7, &frame, 8 * 1024 * 1024);
+        modern.set_mesh_protocol(2);
+        modern.set_mesh_features(FEATURE_RETRY_BUSY).unwrap();
+        assert!(matches!(
+            modern.fetch_bootstrap_manifest_before(7, None, &deadline),
+            Ok(BootstrapResponse::Busy(reply)) if reply.retry_ms == 2_500
+        ));
+        let mut wrong_kind = peer(7, &frame, 8 * 1024 * 1024);
+        wrong_kind.set_mesh_protocol(2);
+        wrong_kind.set_mesh_features(FEATURE_RETRY_BUSY).unwrap();
+        assert!(matches!(
+            wrong_kind.fetch_bootstrap_chunk_before(7, query(), &deadline),
+            Err(p2p::Error::InvalidProtocol)
+        ));
+    }
+
     #[test]
     fn chunk_framing_rejects_cross_request_bundle_object_offset_length_and_resource_confusion() {
         let query = query();

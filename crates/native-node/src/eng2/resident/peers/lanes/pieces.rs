@@ -7,12 +7,20 @@ pub(super) fn pull_batch<S: std::io::Read + std::io::Write>(
     shared: &Shared,
     request: u64,
 ) -> Result<bool, String> {
-    let Some(batch) = shared.transfers.batch(
-        peer.peer(),
-        peer.propagation_session_id(),
-        &shared.headers,
-        &shared.network.body_sources()?,
-    )?
+    let source = super::body_lane_source(peer, shared)?;
+    let ordinary = if source.ordinary_generation.is_some() {
+        shared.network.ordinary_body_sessions()?
+    } else {
+        Default::default()
+    };
+    let connected = if source.ordinary_generation.is_some() {
+        ordinary.keys().copied().collect()
+    } else {
+        shared.network.body_sources()?
+    };
+    let Some(batch) = shared
+        .transfers
+        .batch(source, &shared.headers, &connected, &ordinary)?
     else {
         return Ok(false);
     };
@@ -31,6 +39,13 @@ pub(super) fn pull_batch<S: std::io::Read + std::io::Write>(
             .abandon_batch(requests[0].peer, requests[0].sequence, Instant::now());
         Ok(())
     };
+    match super::body_lane_source(peer, shared) {
+        Ok(current) if current == source => {}
+        result => {
+            abandon()?;
+            return result.and(Err("body lane changed before piece request".into()));
+        }
+    }
     let usage = match shared.relay.take(
         peer.peer(),
         peer.propagation_session_id(),
@@ -44,6 +59,12 @@ pub(super) fn pull_batch<S: std::io::Read + std::io::Write>(
     };
     let started = Instant::now();
     let fingerprint = peer.peer();
+    let previous = job
+        .transfer
+        .lock()
+        .map_err(|_| "piece transfer lock poisoned")?
+        .source_bytes(fingerprint)
+        .unwrap_or_default();
     let guard = &shared.network.mesh_guard;
     let limits = shared.network.policy_limits()?;
     let minimum = u64::from(limits.slow_source_kbit) * 125;
@@ -58,6 +79,8 @@ pub(super) fn pull_batch<S: std::io::Read + std::io::Write>(
                         Duration::from_secs(u64::from(limits.slow_source_seconds)),
                     )),
                 stalled: false,
+                retry_after: None,
+                payload: None,
             });
     let observe = |transfer: &super::super::super::super::propagation::pipeline::Transfer| {
         job.download
@@ -95,6 +118,19 @@ pub(super) fn pull_batch<S: std::io::Read + std::io::Write>(
     if let Some(usage) = usage {
         let _ = shared.relay.close(usage);
     }
+    #[cfg(feature = "eng2-rehearsal")]
+    if let Some(span) = mesh.as_ref().and_then(|limits| limits.payload) {
+        shared.block_events.piece_io(
+            &job.download.header,
+            source.peer,
+            source.session,
+            source.ordinary_generation,
+            request,
+            requests.len(),
+            span,
+            false,
+        );
+    }
     if result == Err(p2p::Error::BodyNotFound) {
         shared
             .headers
@@ -102,6 +138,15 @@ pub(super) fn pull_batch<S: std::io::Read + std::io::Write>(
         return Ok(true);
     }
     if let Some(mesh) = mesh {
+        if let Some(retry_after) = mesh.retry_after {
+            if result != Err(p2p::Error::Unavailable) {
+                return Err("piece busy response could not release the batch".into());
+            }
+            shared
+                .headers
+                .body_source_busy(fingerprint, requests[0].block, retry_after)?;
+            return Ok(true);
+        }
         if reassigned {
             shared.transfers.note_source_switch();
         }
@@ -111,7 +156,7 @@ pub(super) fn pull_batch<S: std::io::Read + std::io::Write>(
             .lock()
             .map_err(|_| "piece transfer lock poisoned")?
             .source_bytes(fingerprint);
-        if source.is_some_and(|source| source.bad_pieces > 0) {
+        if source.is_some_and(|source| source.bad_pieces > previous.bad_pieces) {
             guard.invalid(
                 fingerprint,
                 now,
@@ -122,7 +167,9 @@ pub(super) fn pull_batch<S: std::io::Read + std::io::Write>(
         } else if let Some(source) = source.filter(|_| result.is_ok()) {
             guard.note_download(
                 fingerprint,
-                source.authenticated_body_bytes,
+                source
+                    .authenticated_body_bytes
+                    .saturating_sub(previous.authenticated_body_bytes),
                 now - started,
                 now,
             );
@@ -140,9 +187,7 @@ pub(super) fn offer<S: std::io::Read + std::io::Write>(
     request: u64,
 ) -> Result<bool, String> {
     if peer.is_mesh_session() {
-        // Mesh neighbors announce headers and pull admitted bodies. They never
-        // receive the in-progress forwarding stream used by fixed relays.
-        return Ok(false);
+        return offer_mesh_body(peer, shared, request);
     }
     if peer.propagation_streaming()
         && shared.relay.forwarding_selected(peer.peer(), peer.role())
@@ -267,22 +312,124 @@ pub(super) fn offer<S: std::io::Read + std::io::Write>(
     result.map_err(|_| "relay offer interrupted or rejected")?;
     Ok(true)
 }
+fn offer_mesh_body<S: std::io::Read + std::io::Write>(
+    peer: &mut Peer<S>,
+    shared: &Shared,
+    request: u64,
+) -> Result<bool, String> {
+    if !peer.announcements_supported() || !peer.propagation_streaming() {
+        return Ok(false);
+    }
+    let now = Instant::now();
+    let qualified = shared.network.direct_push_peers(now)?;
+    if !qualified.contains(&peer.peer()) {
+        return Ok(false);
+    }
+    let Some(_slot) = peer
+        .try_mesh_upload_slot()
+        .map_err(|_| "mesh upload queue unavailable")?
+    else {
+        return Ok(false);
+    };
+    let Some((header, deadline)) = shared
+        .headers
+        .mesh_push_claim(peer.peer(), &qualified, now)?
+    else {
+        return Ok(false);
+    };
+    let prepared = {
+        let owner = shared
+            .owner
+            .lock()
+            .map_err(|_| "piece owner lock poisoned")?;
+        let id = header.id().map_err(|_| "mesh push identity rejected")?;
+        if Owner::head(&*owner)? != (header.height, id) {
+            return Ok(false);
+        }
+        let Some(length) = Owner::block_size(&*owner, header.height)? else {
+            return Ok(false);
+        };
+        let Ok(upload) = peer.reserve_recent_upload(length) else {
+            return Ok(false);
+        };
+        let memory = peer
+            .reserve_body(length)
+            .map_err(|_| "mesh push memory unavailable")?;
+        let (stored, body) = Owner::block(&*owner, header.height)?;
+        if stored != header {
+            return Err("mesh push body identity changed".into());
+        }
+        (length, upload, memory, body)
+    };
+    let (length, upload, _memory, body) = prepared;
+    let now = Instant::now();
+    let Some(lifetime) = deadline.expires_at().checked_duration_since(now) else {
+        return Ok(false);
+    };
+    let before = peer.application_totals().sent;
+    let delivered = peer
+        .offer_propagation(
+            request,
+            &header,
+            length,
+            now,
+            lifetime,
+            shared.cancel.clone(),
+        )
+        .and_then(|credit| match credit {
+            Some(credit) => peer
+                .send_reserved_credit(credit, &header, &body, upload)
+                .map(|()| true),
+            None => Ok(false),
+        });
+    shared.block_events.direct_push(
+        &header,
+        peer.peer(),
+        match delivered {
+            Ok(true) => "body_sent",
+            Ok(false) => "credit_declined",
+            Err(_) => "interrupted",
+        },
+        length,
+        peer.application_totals().sent.saturating_sub(before),
+    );
+    delivered.map_err(|_| "mesh direct push interrupted or rejected")?;
+    Ok(true)
+}
+
 pub(super) fn serve<S: std::io::Read + std::io::Write>(
     peer: &mut Peer<S>,
     shared: &Shared,
     request: u64,
     message: PropagationRequest,
     received_wire: u64,
+    source: super::super::super::transfers::BodyLaneSource,
 ) -> Result<(), String> {
+    let mesh = peer.is_mesh_session();
+    let check_source = || {
+        if shared
+            .network
+            .current_body_source(source.peer, source.session, mesh)
+            .map_err(|_| p2p::Error::Unavailable)?
+            == Some(source)
+        {
+            Ok(())
+        } else {
+            Err(p2p::Error::Unavailable)
+        }
+    };
     match message {
         PropagationRequest::Capability => peer
             .send_propagation_capabilities(request)
             .map_err(|_| "piece capability response failed")?,
         PropagationRequest::Offer(offer) => {
-            let accepted = !peer.is_mesh_session()
-                && (shared.relay.selected(peer.peer(), peer.role()) && !shared.relay.sender()
+            let accepted = if mesh {
+                peer.announcements_supported() && peer.propagation_streaming()
+            } else {
+                shared.relay.selected(peer.peer(), peer.role()) && !shared.relay.sender()
                     || peer.propagation_streaming()
-                        && shared.relay.forwarding_selected(peer.peer(), peer.role()));
+                        && shared.relay.forwarding_selected(peer.peer(), peer.role())
+            };
             if !accepted {
                 return peer
                     .reject_propagation_offer(
@@ -314,55 +461,65 @@ pub(super) fn serve<S: std::io::Read + std::io::Write>(
                 &header,
                 &download.deadline,
                 shared.headers.body_policy().max_body_bytes,
+                source,
             )?;
-            let permit = match shared.relay.open(
-                peer.peer(),
-                peer.propagation_session_id(),
-                request,
-                &header,
-                offer.body_bytes(),
-                &download.deadline,
-            ) {
-                Ok(permit) => permit,
-                Err(_) => {
-                    return peer
-                        .reject_propagation_offer(
-                            offer,
-                            Instant::now(),
-                            Duration::from_secs(10),
-                            shared.cancel.clone(),
-                        )
-                        .map_err(|_| "relay quota refusal failed".into());
+            let validation = shared.transfers.capture(shared, &download);
+            if super::body_lane_source(peer, shared)? != source {
+                return Err("body lane changed before offer credit".into());
+            }
+            let ownership = download.ownership()?;
+            let permit = if mesh {
+                None
+            } else {
+                match shared.relay.open(
+                    peer.peer(),
+                    peer.propagation_session_id(),
+                    request,
+                    &header,
+                    offer.body_bytes(),
+                    &download.deadline,
+                ) {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        return peer
+                            .reject_propagation_offer(
+                                offer,
+                                Instant::now(),
+                                Duration::from_secs(10),
+                                shared.cancel.clone(),
+                            )
+                            .map_err(|_| "relay quota refusal failed".into());
+                    }
                 }
             };
-            let validation = shared.transfers.capture(shared, &download);
-            shared.relay.account(&permit, received_wire)?;
-            let ownership = download.ownership()?;
-            let metadata = peer.with_wire_fence(permit.clone(), |peer| {
+            let metadata = if let Some(permit) = &permit {
+                shared.relay.account(permit, received_wire)?;
+                peer.with_wire_fence(permit.clone(), |peer| {
+                    peer.accept_propagation_offer(offer, &mut ledger, ownership)
+                })
+            } else {
                 peer.accept_propagation_offer(offer, &mut ledger, ownership)
-            });
+            };
             shared
                 .transfers
                 .metadata_observed(shared, &download, &ledger, metadata.is_ok());
             match metadata {
                 Ok(metadata) => {
                     let deadline = download.deadline.clone();
-                    let job = match shared.transfers.insert(
-                        download,
-                        metadata,
-                        ledger,
-                        validation,
-                        peer.propagation_session_id(),
-                        shared,
-                    ) {
+                    let job = match shared
+                        .transfers
+                        .insert(download, metadata, ledger, validation, source, shared)
+                    {
                         Ok(job) => job,
                         Err(error) => {
-                            shared.relay.close(permit)?;
+                            if let Some(permit) = permit {
+                                shared.relay.close(permit)?;
+                            }
                             return Err(error);
                         }
                     };
                     if peer.propagation_streaming() {
-                        let result = peer.with_wire_fence(permit.clone(), |peer| {
+                        let receive = |peer: &mut Peer<S>| {
                             peer.receive_credited_transfer(
                                 request,
                                 &job.transfer,
@@ -376,10 +533,16 @@ pub(super) fn serve<S: std::io::Read + std::io::Write>(
                                     Ok(())
                                 },
                             )
-                        });
-                        shared.relay.close(permit)?;
+                        };
+                        let result = if let Some(permit) = permit {
+                            let result = peer.with_wire_fence(permit.clone(), receive);
+                            shared.relay.close(permit)?;
+                            result
+                        } else {
+                            receive(peer)
+                        };
                         result.map_err(|_| "credited body stream interrupted or rejected")?;
-                    } else {
+                    } else if let Some(permit) = permit {
                         shared.relay.save(
                             peer.peer(),
                             peer.propagation_session_id(),
@@ -389,28 +552,31 @@ pub(super) fn serve<S: std::io::Read + std::io::Write>(
                         )?;
                     }
                 }
-                Err(p2p::Error::BodyNotFound) => {
-                    shared.relay.close(permit)?;
-                    shared.headers.body_missing(
-                        peer.peer(),
-                        header.id().map_err(|_| "body identity rejected")?,
-                    )?;
-                }
-                Err(_) => {
-                    shared.relay.close(permit)?;
-                    return Err("relay metadata interrupted or rejected".into());
+                Err(error) => {
+                    if let Some(permit) = permit {
+                        shared.relay.close(permit)?;
+                    }
+                    let block = header.id().map_err(|_| "body identity rejected")?;
+                    if error == p2p::Error::BodyNotFound {
+                        shared.headers.body_missing(peer.peer(), block)?;
+                    } else if error == p2p::Error::Unavailable
+                        && let Some(wait) = peer.body_busy_remaining(block, Instant::now())
+                    {
+                        shared.headers.body_source_busy(peer.peer(), block, wait)?;
+                    } else {
+                        return Err("relay metadata interrupted or rejected".into());
+                    }
                 }
             }
         }
         PropagationRequest::Metadata { height, id } => {
             with_body(peer, shared, request, height, id, |peer, header, body| {
-                peer.send_propagation_metadata(
+                peer.write_propagation_metadata(
                     request,
                     header,
                     body,
-                    Instant::now(),
-                    Duration::from_secs(180),
-                    shared.cancel.clone(),
+                    &p2p::Deadline::cancellable(Duration::from_secs(180), shared.cancel.clone()),
+                    check_source,
                 )
             })?;
         }
@@ -429,22 +595,42 @@ pub(super) fn serve<S: std::io::Read + std::io::Write>(
                 query.height,
                 query.block,
                 |peer, header, body| {
-                    let operation = |peer: &mut Peer<S>| {
-                        peer.send_propagation_pieces(
+                    let mut payload = None;
+                    let deadline =
+                        p2p::Deadline::cancellable(Duration::from_secs(180), shared.cancel.clone());
+                    let mut operation = |peer: &mut Peer<S>| {
+                        deadline.check().map_err(|_| p2p::Error::Unavailable)?;
+                        peer.write_propagation_pieces(
                             request,
                             &query,
                             header,
                             body,
-                            Instant::now(),
-                            Duration::from_secs(180),
-                            shared.cancel.clone(),
+                            &deadline,
+                            &mut payload,
+                            check_source,
                         )
                     };
-                    if let Some(usage) = &usage {
+                    let result = if let Some(usage) = &usage {
                         peer.with_wire_fence(usage.clone(), operation)
                     } else {
                         operation(peer)
+                    };
+                    #[cfg(feature = "eng2-rehearsal")]
+                    if peer.is_mesh_session()
+                        && let Some(span) = payload
+                    {
+                        shared.block_events.piece_io(
+                            header,
+                            peer.peer(),
+                            peer.propagation_session_id(),
+                            source.ordinary_generation,
+                            request,
+                            query.pieces.len(),
+                            span,
+                            true,
+                        );
                     }
+                    result
                 },
             );
             if let Some(usage) = usage {
@@ -463,7 +649,9 @@ fn with_body<S: std::io::Read + std::io::Write>(
     id: Hash,
     send: impl FnOnce(&mut Peer<S>, &Header, &Body) -> Result<(), p2p::Error>,
 ) -> Result<(), String> {
-    if let Some(body) = shared.headers.local_body(height, id)? {
+    if !peer.is_mesh_session()
+        && let Some(body) = shared.headers.local_body(height, id)?
+    {
         return send(peer, body.header(), body.body())
             .map_err(|_| "piece cached body response failed".into());
     }
