@@ -697,6 +697,32 @@ fn real_store_prune_reopen_replay_and_signed_checkpoint_sync() {
             .materialize_permanent_receipt(height, &budget)
             .unwrap();
     }
+    let descriptor = store.permanent_receipt_descriptor(12).unwrap().unwrap();
+    let bad_length = crate::eng2::bootstrap::Descriptor {
+        length: descriptor.length + 1,
+        ..descriptor
+    };
+    let bad_digest = crate::eng2::bootstrap::Descriptor {
+        digest: [0; 32],
+        ..descriptor
+    };
+    for mismatch in [bad_length, bad_digest] {
+        assert!(
+            store
+                .permanent_receipt_chunk(12, 1, 3, Some(mismatch))
+                .unwrap()
+                .is_none()
+        );
+    }
+    let range = store
+        .permanent_receipt_chunk(12, 1, 3, Some(descriptor))
+        .unwrap()
+        .unwrap();
+    assert_eq!(range.descriptor, descriptor);
+    assert_eq!(
+        range.bytes,
+        store.permanent_receipt(12).unwrap().unwrap()[1..4]
+    );
     let config = genesis().config().clone();
     let headers = (1..=37).map(|h| store.header(h).unwrap()).collect();
     let verified = VerifiedHeaders::verify(

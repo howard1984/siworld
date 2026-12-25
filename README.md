@@ -5,14 +5,15 @@ SIVault, its desktop app, keeps your data and files in encrypted vaults on your
 own device. The SIWORLD ledger underneath is a private proof-of-work network
 secured with hash-based STARK proofs, ML-KEM-768 and ML-DSA-65.
 
-This repository contains the SIWORLD node, Rust protocol and proof libraries,
-the wallet core and engine, and the protocol and interface documentation.
+This repository contains the SIWORLD node, the Linux miner, Rust protocol and
+proof libraries, the wallet core and engine, and the protocol and interface
+documentation. See [what is published](#what-is-published).
 
 Status: public testnet.
 
-At the publication of these package notes, the public node and library
-source was the earlier 0.1.0 snapshot. The package versions below are
-distributed separately through the official download page.
+The node, library, and Linux miner source here corresponds to SIWORLD Miner
+0.1.5 and the engine used by SIVault 0.1.7. Packages are distributed through
+the official download page.
 
 [![CI](https://github.com/howard1984/siworld/actions/workflows/ci.yml/badge.svg)](https://github.com/howard1984/siworld/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
@@ -58,7 +59,25 @@ cargo build --release --locked --manifest-path crates/native-node/Cargo.toml \
   --features eng2-runtime,wallet-light-gateway --bin siworld-eng2-node
 ```
 
+To build the Linux miner, see its [README](crates/miner-cli/README.md).
+
 See [Contributing](CONTRIBUTING.md#validation) for test and lint commands.
+
+## What is published
+
+| Component | Source in this repository |
+| --- | --- |
+| Consensus rules, RandomX proof of work, and difficulty adjustment | Yes |
+| Node, peer network, checkpoints, and storage | Yes |
+| STARK circuits, prover, and verifier | Yes |
+| Wallet core and engine | Yes |
+| Linux miner command-line program | Yes |
+| SIVault desktop application for macOS and Windows | No |
+| Web wallet interface and website | No |
+
+Owner-only test harnesses and operating tools are also omitted. The desktop and
+web wallets use the engine published here. Their interface source is not
+public.
 
 ## Repository layout
 
@@ -67,6 +86,7 @@ See [Contributing](CONTRIBUTING.md#validation) for test and lint commands.
 | [`crates/`](crates/) | Rust protocol, proof, node, and wallet libraries |
 | [`crates/native-node/`](crates/native-node/) | Native transaction and block validation, peer services, and state storage |
 | [`crates/bench-multi-asset/`](crates/bench-multi-asset/) | Native transaction, issuance, and settlement proof relations |
+| [`crates/miner-cli/`](crates/miner-cli/) | Linux miner command-line program |
 | [`crates/native-wallet-engine/`](crates/native-wallet-engine/) | Wallet state, transaction construction, and light verification |
 | [`docs/`](docs/README.md) | Whitepaper, specifications, operator guides, and parameter reference |
 | [`crates/native-proof/`](crates/native-proof/) | Native proof building blocks and recursive proof benchmarks |

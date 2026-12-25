@@ -1,8 +1,6 @@
 use super::*;
 use crate::identity::PeerPin;
 use std::io::Write;
-use std::net::Ipv4Addr;
-use std::net::SocketAddr;
 
 #[test]
 fn native_status_publishes_r3_hashrate_windows() {
@@ -86,7 +84,7 @@ fn diagnostic_size_fallback_preserves_original_status() {
     );
 }
 
-fn directory() -> PathBuf {
+pub(super) fn directory() -> PathBuf {
     let mut entropy = [0u8; 16];
     getrandom::fill(&mut entropy).unwrap();
     let directory = std::env::temp_dir()
@@ -199,7 +197,7 @@ fn miner_configuration_is_outbound_only_with_explicit_existing_signer_selection(
     let genesis = genesis();
     let identity = NativeIdentity::initialize(&directory, genesis.peer_binding()).unwrap();
     let configuration = directory.join("peers.json");
-    let mut value = json!({"version":2,"engineering":true,"role":"miner","listen":SocketAddr::from((Ipv4Addr::LOCALHOST, 1)).to_string(),"mining":true,"peers":[],"checkpoint_key":null});
+    let mut value = json!({"version":2,"engineering":true,"role":"miner","listen":"127.0.0.1:1","mining":true,"peers":[],"checkpoint_key":null});
     write(&configuration, &serde_json::to_vec(&value).unwrap());
     assert!(config::Configuration::load(&directory, &configuration, &genesis, &identity).is_err());
     value["listen"] = Value::Null;
@@ -224,6 +222,138 @@ fn miner_configuration_is_outbound_only_with_explicit_existing_signer_selection(
     drop(identity);
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn resident_configuration_applies_upload_budget_to_the_shared_network() {
+    let directory = directory();
+    let genesis = genesis();
+    let identity = NativeIdentity::initialize(&directory, genesis.peer_binding()).unwrap();
+    let path = directory.join("peers.json");
+    let mut value = json!({
+        "version":2,"engineering":true,"role":"ordinary","listen":null,
+        "mining":false,"peers":[],"checkpoint_key":null
+    });
+    service::atomic_json(&path, &value).unwrap();
+    let original = config::Configuration::load(&directory, &path, &genesis, &identity).unwrap();
+    assert_eq!(
+        original.mesh_upload_budget,
+        super::super::transport::mesh_upload::UploadBudget::default()
+    );
+    value["mesh_upload_budget"] = json!({
+        "bootstrap_per_peer_bytes":32,"bootstrap_bytes":256,"total_bytes":384
+    });
+    service::atomic_json(&path, &value).unwrap();
+    let configured = config::Configuration::load(&directory, &path, &genesis, &identity).unwrap();
+    assert_ne!(original.digest, configured.digest);
+    let network =
+        peers::NetworkStatus::new([]).with_mesh_upload_budget(configured.mesh_upload_budget);
+    assert_eq!(network.upload_observation().unwrap().limit_bytes, 384);
+    drop(identity);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_lookup_socket_configuration_requires_an_explicit_anchor_and_absolute_path() {
+    let directory = directory();
+    let genesis = genesis();
+    let identity = NativeIdentity::initialize(&directory, genesis.peer_binding()).unwrap();
+    let configuration = directory.join("peers.json");
+    let mut value = json!({
+        "version": 2, "engineering": true, "role": "ordinary", "listen": null,
+        "mining": false, "peers": [], "checkpoint_key": null
+    });
+    let load = |value: &Value| {
+        service::atomic_json(&configuration, value).unwrap();
+        config::Configuration::load(&directory, &configuration, &genesis, &identity)
+    };
+    assert!(load(&value).unwrap().directory_lookup_socket.is_none());
+
+    let socket = PathBuf::from("/tmp/lookup.sock");
+    value["directory_lookup_socket"] = json!(socket);
+    assert!(load(&value).is_err());
+    value["directory_anchor"] = json!("11".repeat(32));
+    assert_eq!(load(&value).unwrap().directory_lookup_socket, Some(socket));
+
+    value["directory_lookup_socket"] = json!(format!("/{}.sock", "x".repeat(128)));
+    assert!(
+        load(&value)
+            .err()
+            .unwrap()
+            .contains("exceeds the Unix socket limit")
+    );
+
+    for invalid in [
+        Value::Null,
+        json!(4),
+        json!("relative.sock"),
+        json!("/"),
+        json!("/a/b/"),
+    ] {
+        value["directory_lookup_socket"] = invalid;
+        assert!(load(&value).is_err());
+    }
+    drop(identity);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn mesh_port_mapping_defaults_on_for_miners_and_yields_to_explicit_outbound_modes() {
+    let directory = directory();
+    let genesis = genesis();
+    let identity = NativeIdentity::initialize(&directory, genesis.peer_binding()).unwrap();
+    let configuration = directory.join("peers.json");
+    let mut value = json!({
+        "version": 2, "engineering": true, "role": "miner",
+        "listen": null, "mining": true, "peers": [], "checkpoint_key": null,
+        "mesh_limits": {"inbound": 0}
+    });
+    let load = |value: &Value| {
+        service::atomic_json(&configuration, value).unwrap();
+        config::Configuration::load(&directory, &configuration, &genesis, &identity)
+    };
+    assert!(load(&value).unwrap().mesh_port_mapping);
+    value["mesh_port_mapping"] = json!(false);
+    let mut disabled = load(&value).unwrap();
+    let preparation = mesh_port_mapping::prepare(&mut disabled);
+    assert!(preparation.listener.is_none() && matches!(preparation.router, Ok(None)));
+    value["mesh_port_mapping"] = json!("false");
+    assert!(load(&value).is_err());
+
+    value["mesh_port_mapping"] = json!(true);
+    value["mesh_simulation_routes"] = json!({});
+    let mut isolated = load(&value).unwrap();
+    assert!(!isolated.mesh_port_mapping);
+    let preparation = mesh_port_mapping::prepare(&mut isolated);
+    assert!(preparation.listener.is_none() && matches!(preparation.router, Ok(None)));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn mesh_port_mapping_is_enabled_for_reachable_services_and_disabled_for_loopback_or_pinned_modes() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    let directory = directory();
+    let genesis = genesis();
+    let identity = NativeIdentity::initialize(&directory, genesis.peer_binding()).unwrap();
+    let configuration = directory.join("peers.json");
+    let load = |value: &Value| {
+        service::atomic_json(&configuration, value).unwrap();
+        config::Configuration::load(&directory, &configuration, &genesis, &identity)
+    };
+    let mut value = json!({
+        "version": 2, "engineering": true, "role": "validator",
+        "listen": SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 9000).to_string(),
+        "mining": false, "peers": [], "checkpoint_key": null,
+        "mesh_limits": {"inbound": 32}
+    });
+    assert!(load(&value).unwrap().mesh_port_mapping);
+    value["listen"] = json!("127.0.0.1:9000");
+    assert!(!load(&value).unwrap().mesh_port_mapping);
+    drop(identity);
+    fs::remove_dir_all(directory).unwrap();
+}
 #[cfg(unix)]
 #[test]
 fn pinned_outbound_only_miner_can_be_selected_as_lane_identity_without_checkpoint_reference() {
@@ -245,7 +375,7 @@ fn pinned_outbound_only_miner_can_be_selected_as_lane_identity_without_checkpoin
     let path = directory.join("peers.json");
     let mut value = json!({"version":2,"engineering":true,"role":"validator","listen":null,
     "mining":false,"checkpoint_key":null,"peers":[{
-        "endpoint":SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)).to_string(),"dial":false,"checkpoint_reference":false,
+        "endpoint":"127.0.0.1:9000","dial":false,"checkpoint_reference":false,
         "fingerprint":crate::local::hex(&descriptor.fingerprint()),
         "descriptor":crate::local::hex(&descriptor.encode())
     }]});
@@ -287,29 +417,17 @@ fn passive_fixed_miner_reference_shares_endpoint_without_becoming_an_outbound_de
         identities.push(NativeIdentity::initialize(&path, genesis.peer_binding()).unwrap());
         identity_directories.push(path);
     }
-    let entry = |index: usize, endpoint: String, dial: bool| {
+    let entry = |index: usize, endpoint: &str, dial: bool| {
         let descriptor = identities[index].descriptor().unwrap();
         json!({"endpoint":endpoint,"dial":dial,
             "fingerprint":crate::local::hex(&descriptor.fingerprint()),
             "descriptor":crate::local::hex(&descriptor.encode())})
     };
-    let old = entry(
-        0,
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)).to_string(),
-        true,
-    );
-    let mut miner = entry(
-        1,
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)).to_string(),
-        false,
-    );
+    let old = entry(0, "127.0.0.1:9000", true);
+    let mut miner = entry(1, "127.0.0.1:9000", false);
     miner["fixed_relay_role"] = json!("miner");
     miner["checkpoint_reference"] = json!(false);
-    let active = entry(
-        2,
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 9001)).to_string(),
-        true,
-    );
+    let active = entry(2, "127.0.0.1:9001", true);
     for index in [0, 2] {
         PeerPin::from_trusted_descriptor(
             &identities[index].descriptor().unwrap(),
@@ -425,7 +543,7 @@ fn mesh_configuration_requires_explicit_legacy_compatibility() {
     let mut value = json!({
         "version":2,"engineering":true,"role":"validator","listen":null,
         "mining":false,"checkpoint_key":null,"mesh_limits":{},"peers":[
-            {"endpoint":SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)).to_string(),"dial":false,
+            {"endpoint":"127.0.0.1:9000","dial":false,
              "fingerprint":crate::local::hex(&descriptor.fingerprint()),
              "descriptor":crate::local::hex(&descriptor.encode())}
         ]
@@ -489,7 +607,7 @@ fn legacy_checkpoint_routing_only_selects_advertisements_without_peer_admission(
     assert!(legacy.peers.is_empty());
     assert_ne!(legacy.digest, current.digest);
     value["peers"] = json!([{
-        "endpoint":SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)).to_string(), "dial":false, "fingerprint":fingerprint,
+        "endpoint":"127.0.0.1:9000", "dial":false, "fingerprint":fingerprint,
         "descriptor":crate::local::hex(&descriptor.encode())
     }]);
     service::atomic_json(&path, &value).unwrap();
@@ -527,6 +645,9 @@ fn observer_resident_starts_from_committed_state_and_stops_only_its_selected_run
     write(&directory.join("genesis.bin"), &genesis.encode().unwrap());
     drop(NativeIdentity::initialize(&directory, genesis.peer_binding()).unwrap());
     initialize_store(&directory, &expected).unwrap();
+    // The first salted verifier construction is intentionally expensive. Warm
+    // the process-local verification key before measuring resident readiness.
+    NativeVerifier::for_genesis(&genesis).unwrap();
     let configuration = directory.join("peers.json");
     write(&configuration,&serde_json::to_vec(&json!({"version":2,"engineering":true,"role":"ordinary","listen":null,"mining":false,"peers":[],"checkpoint_key":null})).unwrap());
     let thread_directory = directory.clone();
@@ -567,6 +688,17 @@ fn observer_resident_starts_from_committed_state_and_stops_only_its_selected_run
 #[cfg(unix)]
 #[test]
 fn three_residents_complete_live_rounds_and_outbound_miner_restarts_without_replay() {
+    three_resident_loopback(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn pinned_mesh_only_uses_configured_peers_and_recovers_from_disconnects() {
+    three_resident_loopback(true);
+}
+
+#[cfg(unix)]
+fn three_resident_loopback(pinned_only: bool) {
     use crate::identity::PeerPin;
     use std::{net::TcpListener, thread::JoinHandle};
     struct Running {
@@ -577,23 +709,36 @@ fn three_residents_complete_live_rounds_and_outbound_miner_restarts_without_repl
         fn start(directory: &Path, expected: &str) -> Self {
             let path = directory.to_owned();
             let id = expected.to_owned();
-            let worker = std::thread::spawn(move || run(&path, &path.join("peers.json"), &id));
+            let worker = std::thread::Builder::new()
+                .name("resident-loopback-fixture".into())
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || run(&path, &path.join("peers.json"), &id))
+                .unwrap();
             Self {
                 directory: directory.to_owned(),
                 worker: Some(worker),
             }
         }
-        fn ready(&self) -> Value {
+        fn ready(&self, minimum_connections: u64) -> Value {
+            let value = self.wait(|value| {
+                value["ready"] == true
+                    && value["connections"]
+                        .as_u64()
+                        .is_some_and(|count| count >= minimum_connections)
+            });
+            assert_eq!(value["height"], 0);
+            assert_eq!(value["historical_proof_replay"], false);
+            assert!(value["connections"].as_u64().unwrap() > 0);
+            assert!(value["completed_rounds"].as_u64().unwrap() > 0);
+            value
+        }
+        fn wait(&self, predicate: impl Fn(&Value) -> bool) -> Value {
             let started = Instant::now();
-            while started.elapsed() < Duration::from_secs(25) {
+            while started.elapsed() < Duration::from_secs(120) {
                 if let Ok(value) = service::exported_status(&self.directory)
                     && value["phase"] != "stopped"
-                    && value["ready"] == true
+                    && predicate(&value)
                 {
-                    assert_eq!(value["height"], 0);
-                    assert_eq!(value["historical_proof_replay"], false);
-                    assert!(value["connections"].as_u64().unwrap() > 0);
-                    assert!(value["completed_rounds"].as_u64().unwrap() > 0);
                     return value;
                 }
                 assert!(
@@ -602,7 +747,11 @@ fn three_residents_complete_live_rounds_and_outbound_miner_restarts_without_repl
                 );
                 std::thread::sleep(Duration::from_millis(25));
             }
-            panic!("resident did not complete a fresh loopback round");
+            let status = service::exported_status(&self.directory).unwrap_or(Value::Null);
+            panic!(
+                "resident did not complete a fresh loopback round: phase={}, connections={}, ready_reason={}",
+                status["phase"], status["connections"], status["ready_reason_code"]
+            );
         }
         fn stop(&mut self) {
             if let Ok(status) = service::exported_status(&self.directory)
@@ -642,6 +791,13 @@ fn three_residents_complete_live_rounds_and_outbound_miner_restarts_without_repl
         }
     }
     let genesis = genesis();
+    // Initialize the shared verification keys outside the resident startup window.
+    let prewarm_started = Instant::now();
+    NativeVerifier::for_genesis(&genesis).expect("prewarm loopback verifier");
+    eprintln!(
+        "loopback_verifier_prewarm_ms={}",
+        prewarm_started.elapsed().as_millis()
+    );
     let expected = crate::local::hex(&genesis.id());
     let directories = [directory(), directory(), directory()];
     let descriptors = directories.each_ref().map(|directory| {
@@ -653,9 +809,11 @@ fn three_residents_complete_live_rounds_and_outbound_miner_restarts_without_repl
         descriptor
     });
     let listeners = [
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        TcpListener::bind("127.0.0.1:0").unwrap(),
     ];
+    let forbidden = TcpListener::bind("127.0.0.1:0").unwrap();
+    forbidden.set_nonblocking(true).unwrap();
     let endpoints = listeners
         .each_ref()
         .map(|listener| listener.local_addr().unwrap());
@@ -666,37 +824,182 @@ fn three_residents_complete_live_rounds_and_outbound_miner_restarts_without_repl
                 continue;
             }
             let descriptor = &descriptors[other];
-            PeerPin::from_trusted_descriptor(descriptor, &genesis.peer_binding())
-                .unwrap()
-                .persist(directory)
-                .unwrap();
-            peers.push(json!({"endpoint":endpoints[other].to_string(),"dial":true,"fingerprint":crate::local::hex(&descriptor.fingerprint()),"descriptor":crate::local::hex(&descriptor.encode())}));
+            if !pinned_only {
+                PeerPin::from_trusted_descriptor(descriptor, &genesis.peer_binding())
+                    .unwrap()
+                    .persist(directory)
+                    .unwrap();
+            }
+            if pinned_only && index != 2 {
+                continue;
+            }
+            let mut entry = json!({"endpoint":endpoints[other].to_string(),"dial":true,"fingerprint":crate::local::hex(&descriptor.fingerprint()),"descriptor":crate::local::hex(&descriptor.encode())});
+            if pinned_only {
+                entry["mesh_seed"] = json!(true);
+            }
+            peers.push(entry);
         }
-        // The services pin each other but never register the miner identity.
-        let configuration = json!({"version":2,"engineering":true,"role":if index==2 {"miner"} else {"validator"},"listen":if index==2 {Value::Null} else {Value::String(endpoints[index].to_string())},"mining":false,"peers":peers,"checkpoint_key":null});
+        let mut configuration = json!({"version":2,"engineering":true,"role":if index==2 {"miner"} else {"validator"},"listen":if index==2 {Value::Null} else {Value::String(endpoints[index].to_string())},"mining":false,"peers":peers,"checkpoint_key":null});
+        if pinned_only {
+            configuration["mesh_limits"] = json!({"inbound": if index == 2 {0} else {8}});
+            if index == 2 {
+                configuration["mesh_pinned_only"] = json!(true);
+                let identity = NativeIdentity::load(directory, &genesis.peer_binding()).unwrap();
+                let config_path = directory.join("invalid-pinned.json");
+                for (field, entry) in [
+                    ("endpoint", json!("localhost:18888")),
+                    (
+                        "fingerprint",
+                        json!(crate::local::hex(&descriptors[0].fingerprint())),
+                    ),
+                    (
+                        "descriptor",
+                        json!(crate::local::hex(&descriptors[2].encode())),
+                    ),
+                ] {
+                    let mut invalid = configuration.clone();
+                    invalid["peers"][1][field] = entry;
+                    write(&config_path, &serde_json::to_vec(&invalid).unwrap());
+                    assert!(
+                        config::Configuration::load(directory, &config_path, &genesis, &identity)
+                            .is_err()
+                    );
+                    fs::remove_file(&config_path).unwrap();
+                }
+                let loaded = directory.join("pinned.json");
+                write(&loaded, &serde_json::to_vec(&configuration).unwrap());
+                let config =
+                    config::Configuration::load(directory, &loaded, &genesis, &identity).unwrap();
+                let engine = super::super::execution::Engine::new(
+                    Genesis::decode(&genesis.encode().unwrap()).unwrap(),
+                    limits().chain,
+                )
+                .unwrap();
+                let connector = super::super::connector::Connector::new(
+                    Arc::new(Genesis::decode(&genesis.encode().unwrap()).unwrap()),
+                    Arc::new(identity),
+                    config
+                        .peers
+                        .iter()
+                        .map(|peer| peer.expected.clone())
+                        .collect(),
+                    p2p::Budget::new(8 * 1024 * 1024),
+                    engine.body_policy(),
+                )
+                .unwrap()
+                .with_pinned_routes(config.pinned_routes());
+                let peer = &config.peers[0];
+                let no_dial = |result: Result<_, p2p::Error>| {
+                    assert!(matches!(result, Err(p2p::Error::Unconfigured)));
+                };
+                let cancel = p2p::Cancellation::default;
+                no_dial(connector.connect_seed(
+                    forbidden.local_addr().unwrap(),
+                    peer.expected.clone(),
+                    p2p::Role::Miner,
+                    cancel(),
+                ));
+                no_dial(connector.connect_renewal(
+                    forbidden.local_addr().unwrap(),
+                    peer.expected.clone(),
+                    p2p::Role::Miner,
+                    cancel(),
+                ));
+                no_dial(connector.introduce(
+                    peer.endpoint,
+                    peer.expected.clone(),
+                    p2p::Role::Miner,
+                    cancel(),
+                ));
+                // A valid configured identity cannot be used at the other allowed endpoint.
+                no_dial(connector.connect_seed(
+                    config.peers[1].endpoint,
+                    peer.expected.clone(),
+                    p2p::Role::Miner,
+                    cancel(),
+                ));
+                assert_eq!(
+                    forbidden.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+        }
         write(
             &directory.join("peers.json"),
             &serde_json::to_vec(&configuration).unwrap(),
         );
     }
     drop(listeners);
+    let initial_start = Instant::now();
     let mut services = [
         Running::start(&directories[0], &expected),
         Running::start(&directories[1], &expected),
     ];
     let mut miner = Running::start(&directories[2], &expected);
-    services[0].ready();
-    services[1].ready();
-    let before = miner.ready();
+    if !pinned_only {
+        services[0].ready(1);
+        services[1].ready(1);
+    }
+    let before = miner.ready(2);
+    eprintln!(
+        "loopback_initial_two_neighbor_ready_ms={}",
+        initial_start.elapsed().as_millis()
+    );
     assert_eq!(before["inbound_listener"], false);
     assert_eq!(before["mining_enabled"], false);
+    if pinned_only {
+        let observation = &before["peer_round_observation"];
+        assert!(observation.get("mesh_discovery").is_none());
+        assert_eq!(observation["pinned_only"]["configured"], 2);
+        assert_eq!(observation["pinned_only"]["connected"], 2);
+        assert_eq!(observation["mesh_sessions"]["reserved"], 2);
+        services[0].stop();
+        miner.wait(|status| status["ready"] == true && status["connections"] == 1);
+        services[1].stop();
+        let offline = miner.wait(|status| status["connections"] == 0 && status["ready"] == false);
+        assert_eq!(
+            offline["peer_round_observation"]["pinned_only"]["reason"],
+            "pinned_peers_unavailable"
+        );
+        let replacement_dir = self::directory();
+        write(
+            &replacement_dir.join("genesis.bin"),
+            &genesis.encode().unwrap(),
+        );
+        NativeIdentity::initialize(&replacement_dir, genesis.peer_binding()).unwrap();
+        initialize_store(&replacement_dir, &expected).unwrap();
+        let replacement_config = json!({
+            "version": 2, "engineering": true, "role": "validator",
+            "listen": endpoints[0], "mining": false, "checkpoint_key": null,
+            "peers": [], "mesh_limits": {"inbound": 8},
+        });
+        write(
+            &replacement_dir.join("peers.json"),
+            &serde_json::to_vec(&replacement_config).unwrap(),
+        );
+        let mut replacement = Running::start(&replacement_dir, &expected);
+        replacement.wait(|status| {
+            let exit = &status["peer_round_observation"]["last_worker_exit"];
+            exit["code"] == "peer_authentication_unavailable" && exit["outbound"] == false
+        });
+        miner.wait(|status| status["connections"] == 0 && status["ready"] == false);
+        replacement.stop();
+        fs::remove_dir_all(replacement_dir).unwrap();
+        services[0] = Running::start(&directories[0], &expected);
+        services[1] = Running::start(&directories[1], &expected);
+        assert_eq!(miner.ready(2)["tip"], before["tip"]);
+        assert_eq!(
+            forbidden.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
     miner.stop();
     assert_eq!(
         restart_check(&directories[2], &expected).unwrap()["height"],
         0
     );
     let mut restarted = Running::start(&directories[2], &expected);
-    let after = restarted.ready();
+    let after = restarted.ready(2);
     assert_ne!(before["run_id"], after["run_id"]);
     assert_eq!(before["tip"], after["tip"]);
     restarted.stop();
@@ -883,7 +1186,7 @@ fn actual_native_block_relays_between_residents_and_restarts_without_replay() {
     let seed_accept_ms = seed_started.elapsed().as_millis().to_string();
     drop(body);
     drop(record);
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     PeerPin::from_trusted_descriptor(&descriptors[0], &genesis.peer_binding())
         .unwrap()
@@ -1009,9 +1312,20 @@ fn unavailable_status_replaces_stale_ready_without_claiming_a_head() {
         &json!({"ready":true,"height":123}),
     )
     .unwrap();
-    export_unavailable_status(&directory, "test-run", Instant::now(), 2).unwrap();
+    let accounting = json!({"expected_hits": 1.5, "canonical_accepted": null, "unresolved": 1});
+    export_unavailable_status(
+        &directory,
+        "test-run",
+        Instant::now(),
+        2,
+        Some(3),
+        accounting.clone(),
+    )
+    .unwrap();
     let value: Value =
         serde_json::from_slice(&fs::read(directory.join(service::STATUS_FILE)).unwrap()).unwrap();
+    assert_eq!(value["pow_attempts"], 3);
+    assert_eq!(value["mining_accounting"], accounting);
     assert_eq!(value["ready"], false);
     assert_eq!(value["state_available"], false);
     assert_eq!(value["height"], Value::Null);

@@ -99,22 +99,23 @@ fn resident_ticks_progress_during_delayed_full_component_validation_and_reject_u
     let work = archive_work::ArchiveWork::component_fixture_for_test(&budget);
     let (started_tx, started_rx) = mpsc::sync_channel(1);
     let (release_tx, release_rx) = mpsc::sync_channel(1);
-    let preparation = host.preparation.as_mut().unwrap();
-    preparation
-        .worker
-        .start_with_test_hook(work, move |_| {
-            started_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        })
-        .unwrap();
     // This proposal is only a bounded context fixture. It is never admitted as
     // a block or candidate; the actual Store remains canonical genesis.
     let candidate = super::super::tests::synthetic_candidate();
+    let preparation = host.preparation.as_mut().unwrap();
     preparation.request = Some(Proposal {
         statement: candidate.statement,
         witness: candidate.witness,
     });
-    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    preparation
+        .worker
+        .start_with_test_hook(work, move |_| {
+            started_tx.send(()).unwrap();
+            // On unwind, the sender drops before Host drains the worker.
+            let _ = release_rx.recv();
+        })
+        .unwrap();
+    started_rx.recv().unwrap();
     let network = NetworkStatus::new([[1; 32]]);
     let observer = crate::eng2::checkpoint_observer::Observer::default();
     for now in 100_000..100_003 {
@@ -130,23 +131,27 @@ fn resident_ticks_progress_during_delayed_full_component_validation_and_reject_u
         assert!(tick.proposal.is_none());
     }
     release_tx.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut now = 100_003;
-    while host.preparation.as_ref().unwrap().worker.is_busy() {
-        now += 1;
+    // Join outside the Store lock. The next resident tick consumes the result.
+    host.preparation
+        .as_mut()
+        .unwrap()
+        .worker
+        .wait_for_result_for_test()
+        .unwrap();
+    {
         let mut store = owner.lock().unwrap();
         assert!(
-            host.tick_resident(&mut store, now, &[], &network, &observer)
+            host.tick_resident(&mut store, 100_003, &[], &network, &observer)
                 .unwrap()
                 .vote
                 .is_none()
         );
-        assert!(Instant::now() < deadline);
-        drop(store);
-        std::thread::sleep(Duration::from_millis(2));
     }
+    let preparation = host.preparation.as_ref().unwrap();
+    assert!(!preparation.worker.is_busy());
+    assert!(preparation.request.is_none());
     assert!(host.pending.is_none());
-    assert!(host.preparation.as_ref().unwrap().completed.is_none());
+    assert!(preparation.completed.is_none());
     assert!(journals(&root, "candidate-").is_empty());
     assert!(journals(&root, "vote-").is_empty());
     host.stop_preparation().unwrap();

@@ -25,6 +25,10 @@ pub trait Owner: Send {
     fn header(&self, height: u64) -> Result<Option<Header>, String>;
     /// Reads the persisted encoded length without copying or decoding a body.
     fn block_size(&self, height: u64) -> Result<Option<usize>, String>;
+    #[cfg(feature = "eng2-rehearsal")]
+    fn body_retention_floor(&self) -> Option<u64> {
+        None
+    }
     fn block(&self, height: u64) -> Result<(Header, Body), String>;
     fn accept(&mut self, header: &Header, body: &Body) -> Result<(), String>;
     fn authorize_body(
@@ -107,6 +111,11 @@ pub trait Owner: Send {
     ) -> Result<DiscoveryAction, String> {
         Ok(DiscoveryAction::Deferred)
     }
+    /// The current local head when the peer's tip belongs to a traced branch
+    /// whose claimed work is not greater than the local work.
+    fn leads_branch(&self, _tip: Hash) -> Result<Option<(u64, Hash)>, String> {
+        Ok(None)
+    }
     #[cfg(feature = "eng2-runtime")]
     fn mesh_branch_discovery_next(
         &mut self,
@@ -164,7 +173,9 @@ pub trait Owner: Send {
     fn branch_block(&self, _id: Hash) -> Result<(Header, Body), String> {
         Err("independent branch body unavailable".into())
     }
-    /// Explicit service capability only. Ordinary and miner owners expose none.
+    fn bootstrap_requires_mesh_feature(&self) -> bool {
+        false
+    }
     fn bootstrap_manifest(
         &mut self,
         _authenticated_peer: Hash,
@@ -176,6 +187,13 @@ pub trait Owner: Send {
         &mut self,
         _authenticated_peer: Hash,
         _query: super::transport::ChunkRequest,
+    ) -> Result<Option<super::bootstrap::Chunk>, String> {
+        Ok(None)
+    }
+    fn bootstrap_range(
+        &mut self,
+        _authenticated_peer: Hash,
+        _query: super::transport::RangeRequest,
     ) -> Result<Option<super::bootstrap::Chunk>, String> {
         Ok(None)
     }
@@ -208,6 +226,8 @@ pub enum Error {
     Owner(String),
     Protocol,
     ForkUnsupported,
+    BootstrapBusy(u32),
+    BootstrapDigestMismatch,
     Unavailable,
     RequestLimit,
     Discovery(super::branches::discovery::Error),
@@ -261,10 +281,16 @@ pub struct Round {
     /// tip or known prefix. A full pull batch carries no exhausted-tip evidence.
     pub checked_head: Option<(u64, Hash)>,
     pub(crate) peer_is_behind: bool,
+    /// Tip the peer announced in this round. It is not proof of a valid chain.
+    pub(crate) peer_head: Option<(u64, Hash)>,
+    /// Local head when the peer follows another branch that has no more work.
+    /// It keeps local mining running and is never used to sign or export.
+    pub(crate) local_leads: Option<(u64, Hash)>,
 }
 struct Pulled {
     accepted: u16,
     checked_head: Option<(u64, Hash)>,
+    local_leads: Option<(u64, Hash)>,
 }
 
 /// Run on the initiator side of a connection; retain the sequence across rounds.
@@ -283,9 +309,26 @@ pub(crate) fn initiate_with_checkpoint_headers<S: Read + Write, O: Owner>(
     limits: Limits,
     checkpoint: Option<(u64, Hash)>,
 ) -> Result<Round, Error> {
+    initiate_with_prelude(peer, owner, sequence, limits, checkpoint, 0)
+}
+
+pub(crate) fn initiate_with_prelude<S: Read + Write, O: Owner>(
+    peer: &mut Peer<S>,
+    owner: &Arc<Mutex<O>>,
+    sequence: &mut Sequence,
+    limits: Limits,
+    checkpoint: Option<(u64, Hash)>,
+    prelude_requests: u16,
+) -> Result<Round, Error> {
     limits.check()?;
+    // Legacy responders count reserved-height probes inside the original turn.
+    // Preserve their bound while still accepting a full reverse pull.
+    let pull_limits = Limits {
+        blocks: limits.blocks.saturating_sub(prelude_requests.div_ceil(2)),
+    };
     let remote = peer.fetch_tip(sequence.next()?)?;
-    let pulled = pull_with_checkpoint_headers(peer, owner, sequence, remote, limits, checkpoint)?;
+    let pulled =
+        pull_with_checkpoint_headers(peer, owner, sequence, remote, pull_limits, checkpoint)?;
     let local = with_owner(owner, |o| o.head())?;
     let notice = sequence.next()?;
     peer.advertise_tip(notice, local.0, local.1)?;
@@ -300,7 +343,9 @@ pub(crate) fn initiate_with_checkpoint_headers<S: Read + Write, O: Owner>(
                 accepted: pulled.accepted,
                 served_bodies: served,
                 checked_head: pulled.checked_head,
+                local_leads: pulled.local_leads,
                 peer_is_behind: is_verified_prefix(remote.0, pulled.checked_head),
+                peer_head: Some(remote),
             });
         }
         served += serve(peer, owner, request, message)?;
@@ -363,7 +408,9 @@ pub(crate) fn respond_with_checkpoint_headers<S: Read + Write, O: Owner>(
                 accepted: pulled.accepted,
                 served_bodies: served,
                 checked_head: pulled.checked_head,
+                local_leads: pulled.local_leads,
                 peer_is_behind: is_verified_prefix(height, pulled.checked_head),
+                peer_head: Some((height, id)),
             });
         }
         if message == Request::RoundDone {
@@ -433,6 +480,7 @@ fn pull_with_checkpoint_headers<S: Read + Write, O: Owner>(
                 return Ok(Pulled {
                     accepted,
                     checked_head: None,
+                    local_leads: None,
                 });
             }
             Err(Error::ForkUnsupported) => {
@@ -443,9 +491,11 @@ fn pull_with_checkpoint_headers<S: Read + Write, O: Owner>(
                     remote,
                     usize::from(limits.blocks) * 2 - used_requests,
                 )?;
+                let local_leads = with_owner(owner, |o| o.leads_branch(remote.1))?;
                 return Ok(Pulled {
                     accepted,
                     checked_head: None,
+                    local_leads,
                 });
             }
             Err(error) => return Err(error),
@@ -464,6 +514,7 @@ fn pull_with_checkpoint_headers<S: Read + Write, O: Owner>(
             return Ok(Pulled {
                 accepted,
                 checked_head: Some(local),
+                local_leads: None,
             });
         }
         // Even the final allowed admission needs the exact-prefix comparison
@@ -491,16 +542,22 @@ fn pull_with_checkpoint_headers<S: Read + Write, O: Owner>(
                 remote,
                 usize::from(limits.blocks) * 2 - used_requests,
             )?;
+            let local_leads = with_owner(owner, |o| o.leads_branch(remote.1))?;
             return Ok(Pulled {
                 accepted,
                 checked_head: None,
+                local_leads,
             });
         }
         if next == remote.0 && header.id().map_err(|_| Error::Protocol)? != remote.1 {
             return Err(Error::Protocol);
         }
         let block_id = header.id().map_err(|_| Error::Protocol)?;
-        if peer.missing_body_at(block_id) {
+        if peer.missing_body_at(block_id)
+            || peer
+                .body_busy_remaining(block_id, std::time::Instant::now())
+                .is_some()
+        {
             break;
         }
         #[cfg(feature = "eng2-runtime")]
@@ -522,6 +579,7 @@ fn pull_with_checkpoint_headers<S: Read + Write, O: Owner>(
             return Ok(Pulled {
                 accepted,
                 checked_head: None,
+                local_leads: None,
             });
         }
         let deadline = p2p::Deadline::new(super::transport::BODY_FETCH_TIMEOUT);
@@ -540,6 +598,7 @@ fn pull_with_checkpoint_headers<S: Read + Write, O: Owner>(
             return Ok(Pulled {
                 accepted,
                 checked_head: None,
+                local_leads: None,
             });
         };
         let ownership =
@@ -555,6 +614,7 @@ fn pull_with_checkpoint_headers<S: Read + Write, O: Owner>(
                     return Ok(Pulled {
                         accepted,
                         checked_head: None,
+                        local_leads: None,
                     });
                 }
                 Err(_) => return Err(Error::Unavailable),
@@ -571,10 +631,13 @@ fn pull_with_checkpoint_headers<S: Read + Write, O: Owner>(
         );
         drop(progress);
         let Some(received) = result? else {
-            // A fully framed miss ends this pull turn. Other peers can immediately claim the body.
-            peer.note_missing_body(block_id, std::time::Instant::now());
-            #[cfg(feature = "eng2-runtime")]
-            with_owner(owner, |o| o.defer_body_source(peer.peer(), block_id))?;
+            // Refusal ends this pull turn and releases the body for other sources.
+            let now = std::time::Instant::now();
+            if peer.body_busy_remaining(block_id, now).is_none() {
+                peer.note_missing_body(block_id, now);
+                #[cfg(feature = "eng2-runtime")]
+                with_owner(owner, |o| o.defer_body_source(peer.peer(), block_id))?;
+            }
             break;
         };
         used_requests += 1;
@@ -587,6 +650,7 @@ fn pull_with_checkpoint_headers<S: Read + Write, O: Owner>(
     Ok(Pulled {
         accepted,
         checked_head: None,
+        local_leads: None,
     })
 }
 fn canonical_contains<O: Owner>(owner: &O, header: &Header) -> Result<bool, String> {
@@ -709,11 +773,17 @@ fn discover_fork_kind<S: Read + Write, O: Owner>(
                 }
                 Ok(None) => {
                     let id = ticket.query().1;
-                    peer.note_missing_body(id, std::time::Instant::now());
+                    let now = std::time::Instant::now();
+                    let missing = peer.body_busy_remaining(id, now).is_none();
+                    if missing {
+                        peer.note_missing_body(id, now);
+                    }
                     with_owner(owner, |o| {
                         o.branch_discovery_deferred(ticket, discovery_now_ms())?;
                         #[cfg(feature = "eng2-runtime")]
-                        o.defer_body_source(peer.peer(), id)?;
+                        if missing {
+                            o.defer_body_source(peer.peer(), id)?;
+                        }
                         Ok(())
                     })?;
                     return Ok(());
@@ -743,6 +813,17 @@ fn discover_fork_kind<S: Read + Write, O: Owner>(
     Ok(())
 }
 
+fn bootstrap_feature_mask<O: Owner>(owner: &Arc<Mutex<O>>) -> Result<u32, Error> {
+    let ordinary = with_owner(owner, |owner| Ok(owner.bootstrap_requires_mesh_feature()))?;
+    let propagation = super::transport::ACTIVE_MESH_FEATURES;
+    Ok(propagation
+        | if ordinary {
+            super::transport::FEATURE_MULTI_BOOTSTRAP
+        } else {
+            0
+        })
+}
+
 pub(crate) fn serve<S: Read + Write, O: Owner>(
     peer: &mut Peer<S>,
     owner: &Arc<Mutex<O>>,
@@ -751,10 +832,19 @@ pub(crate) fn serve<S: Read + Write, O: Owner>(
 ) -> Result<u16, Error> {
     match message {
         Request::Propagation(_) => return Err(Error::Protocol),
+        Request::Announcement(_) | Request::Busy(_) => return Err(Error::Protocol),
         Request::BootstrapManifest { bundle } => {
             let _charge = peer.reserve_bootstrap(super::bootstrap::MAX_MANIFEST_BYTES + 1)?;
             let authenticated_peer = peer.peer();
-            let provider = with_owner(owner, |o| o.bootstrap_manifest(authenticated_peer, bundle))?;
+            let provider = with_owner(owner, |o| {
+                if o.bootstrap_requires_mesh_feature()
+                    && peer.mesh_features().unwrap_or(0) & super::transport::FEATURE_MULTI_BOOTSTRAP
+                        == 0
+                {
+                    return Ok(None);
+                }
+                o.bootstrap_manifest(authenticated_peer, bundle)
+            })?;
             match provider {
                 Some(manifest) => peer.send_bootstrap_manifest(request, &manifest)?,
                 None => peer.send_bootstrap_missing(request)?,
@@ -763,9 +853,31 @@ pub(crate) fn serve<S: Read + Write, O: Owner>(
         Request::BootstrapChunk(query) => {
             let _charge = peer.reserve_bootstrap(query.maximum as usize + 160)?;
             let authenticated_peer = peer.peer();
-            let chunk = with_owner(owner, |o| o.bootstrap_chunk(authenticated_peer, query))?;
+            let chunk = with_owner(owner, |o| {
+                if o.bootstrap_requires_mesh_feature()
+                    && peer.mesh_features().unwrap_or(0) & super::transport::FEATURE_MULTI_BOOTSTRAP
+                        == 0
+                {
+                    return Ok(None);
+                }
+                o.bootstrap_chunk(authenticated_peer, query)
+            })?;
             match chunk {
                 Some(chunk) => peer.send_bootstrap_chunk(request, query, &chunk)?,
+                None => peer.send_bootstrap_missing(request)?,
+            }
+        }
+        Request::BootstrapRange(query) => {
+            if peer.mesh_features().unwrap_or(0) & super::transport::FEATURE_MULTI_BOOTSTRAP == 0 {
+                return Err(Error::Protocol);
+            }
+            let _charge = peer.reserve_bootstrap(query.chunk.maximum as usize + 160)?;
+            let authenticated_peer = peer.peer();
+            let data = with_owner(owner, |owner| {
+                owner.bootstrap_range(authenticated_peer, query)
+            })?;
+            match data {
+                Some(chunk) => peer.send_bootstrap_range(request, query, &chunk)?,
                 None => peer.send_bootstrap_missing(request)?,
             }
         }
@@ -777,6 +889,16 @@ pub(crate) fn serve<S: Read + Write, O: Owner>(
             height: super::transport::lanes::CAPABILITY_HEIGHT,
         } => {
             peer.send_lane_capabilities(request)?;
+        }
+        Request::Header {
+            height: super::transport::MESH_FEATURE_HEIGHT,
+        } => {
+            let features = bootstrap_feature_mask(owner)?;
+            peer.send_mesh_feature_capabilities(request, features, features)?;
+        }
+        Request::MeshFeatureSelection { selected } => {
+            let features = bootstrap_feature_mask(owner)?;
+            peer.accept_mesh_feature_selection(request, selected, features, features)?;
         }
         Request::Header {
             height: super::transport::propagation::CAPABILITY_HEIGHT,
@@ -824,8 +946,35 @@ pub(crate) fn serve<S: Read + Write, O: Owner>(
                 match guard.header(height).map_err(Error::Owner)? {
                     Some(header) if header.id().map_err(|_| Error::Protocol)? == id => {
                         let Some(length) = guard.block_size(height).map_err(Error::Owner)? else {
+                            #[cfg(feature = "eng2-rehearsal")]
+                            let (floor, head) = (
+                                guard.body_retention_floor(),
+                                guard.head().ok().map(|head| head.0),
+                            );
                             drop(guard);
                             peer.send_unavailable(request, height)?;
+                            #[cfg(feature = "eng2-rehearsal")]
+                            {
+                                let reason = if floor.is_some_and(|floor| height <= floor) {
+                                    "canonical_body_at_or_below_retention_floor"
+                                } else {
+                                    "canonical_body_unavailable_in_store"
+                                };
+                                eprintln!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "event": "native-body-service-response",
+                                        "connection": peer.body_trace_id(),
+                                        "request_sequence": request,
+                                        "height": height,
+                                        "block_id": crate::local::hex(&id),
+                                        "response": "unavailable",
+                                        "reason": reason,
+                                        "provider_head_height": head,
+                                        "proof_retention_floor": floor,
+                                    })
+                                );
+                            }
                             return Ok(0);
                         };
                         let charge = peer.reserve_body(length)?;
@@ -846,6 +995,14 @@ pub(crate) fn serve<S: Read + Write, O: Owner>(
                             else {
                                 drop(guard);
                                 peer.send_unavailable(request, height)?;
+                                #[cfg(feature = "eng2-rehearsal")]
+                                peer.trace_body_service(
+                                    request,
+                                    height,
+                                    id,
+                                    "unavailable",
+                                    Some("branch_body_record_absent"),
+                                );
                                 return Ok(0);
                             };
                             let charge = peer.reserve_body(length)?;
@@ -865,7 +1022,17 @@ pub(crate) fn serve<S: Read + Write, O: Owner>(
                     peer.send_body(request, &header, &body)?;
                     return Ok(1);
                 }
-                None => peer.send_unavailable(request, height)?,
+                None => {
+                    peer.send_unavailable(request, height)?;
+                    #[cfg(feature = "eng2-rehearsal")]
+                    peer.trace_body_service(
+                        request,
+                        height,
+                        id,
+                        "unavailable",
+                        Some("exact_header_not_servable"),
+                    );
+                }
             }
         }
         Request::Tip { .. } | Request::RoundDone => return Err(Error::Protocol),
@@ -908,9 +1075,51 @@ pub struct BootstrapPull<'a, S> {
     remaining: usize,
     deadline: p2p::Deadline,
 }
+fn bootstrap_body_claim(error: p2p::BodyClaimError) -> Error {
+    use p2p::BodyClaimError as Claim;
+    match error {
+        Claim::Capacity | Claim::QueryLimit => Error::RequestLimit,
+        Claim::Expired => p2p::io_error(std::io::ErrorKind::TimedOut.into()).into(),
+        _ => p2p::Error::Unavailable.into(),
+    }
+}
+fn bootstrap_response<T>(
+    response: super::transport::BootstrapResponse<T>,
+) -> Result<Option<T>, Error> {
+    use super::transport::BootstrapResponse;
+    match response {
+        BootstrapResponse::Missing => Ok(None),
+        BootstrapResponse::Busy(busy) => Err(Error::BootstrapBusy(busy.retry_ms)),
+        BootstrapResponse::Data(value) => Ok(Some(value)),
+    }
+}
+
 impl<S: Read + Write> BootstrapPull<'_, S> {
+    #[cfg(test)]
+    pub(crate) fn new_for_test<'a>(
+        peer: &'a mut Peer<S>,
+        sequence: &'a mut Sequence,
+        remaining: usize,
+        deadline: p2p::Deadline,
+    ) -> BootstrapPull<'a, S> {
+        BootstrapPull {
+            peer,
+            sequence,
+            remaining,
+            deadline,
+        }
+    }
+
+    pub(crate) fn remaining_requests(&self) -> usize {
+        self.remaining
+    }
+
+    pub(crate) fn limit_to_one_header(&mut self) {
+        self.remaining = self.remaining.min(1);
+    }
+
     fn request(&mut self) -> Result<u64, Error> {
-        self.deadline.check().map_err(|_| p2p::Error::Unavailable)?;
+        self.deadline.check().map_err(p2p::io_error)?;
         self.remaining = self.remaining.checked_sub(1).ok_or(Error::RequestLimit)?;
         self.sequence.next()
     }
@@ -922,23 +1131,52 @@ impl<S: Read + Write> BootstrapPull<'_, S> {
         bundle: Option<Hash>,
     ) -> Result<Option<super::transport::ReceivedManifest>, Error> {
         let request = self.request()?;
-        Ok(self
-            .peer
-            .fetch_bootstrap_manifest_before(request, bundle, &self.deadline)?)
+        bootstrap_response(self.peer.fetch_bootstrap_manifest_before(
+            request,
+            bundle,
+            &self.deadline,
+        )?)
     }
     pub fn chunk(
         &mut self,
         query: super::transport::ChunkRequest,
     ) -> Result<Option<super::transport::ReceivedChunk>, Error> {
         let request = self.request()?;
-        Ok(self
-            .peer
-            .fetch_bootstrap_chunk_before(request, query, &self.deadline)?)
+        bootstrap_response(self.peer.fetch_bootstrap_chunk_before(
+            request,
+            query,
+            &self.deadline,
+        )?)
     }
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn session_generation(&self) -> u64 {
+        self.peer.propagation_session_id()
+    }
+
+    pub(crate) fn supports_ranges(&self) -> bool {
+        self.peer.mesh_features().unwrap_or(0) & super::transport::FEATURE_MULTI_BOOTSTRAP != 0
+    }
+
+    pub(crate) fn range(
+        &mut self,
+        query: super::transport::RangeRequest,
+    ) -> Result<super::transport::RangeResponse, Error> {
+        self.range_before(query, &self.deadline.clone())
+    }
+
+    pub(crate) fn range_before(
+        &mut self,
+        query: super::transport::RangeRequest,
+        deadline: &p2p::Deadline,
+    ) -> Result<super::transport::RangeResponse, Error> {
+        let request = self.request()?;
+        Ok(self.peer.fetch_bootstrap_range(request, query, deadline)?)
+    }
+
     pub fn header(&mut self, height: u64) -> Result<Option<Header>, Error> {
         let request = self.request()?;
         let result = self.peer.fetch_header(request, height)?;
-        self.deadline.check().map_err(|_| p2p::Error::Unavailable)?;
+        self.deadline.check().map_err(p2p::io_error)?;
         Ok(result)
     }
     /// The compatible height-zero probe consumes one ordinary round request.
@@ -946,16 +1184,35 @@ impl<S: Read + Write> BootstrapPull<'_, S> {
     pub fn probe_exact_blocks(&mut self) -> Result<bool, Error> {
         let request = self.request()?;
         let result = self.peer.probe_exact_blocks(request)?;
-        self.deadline.check().map_err(|_| p2p::Error::Unavailable)?;
+        self.deadline.check().map_err(p2p::io_error)?;
         Ok(result)
     }
     /// Exact ancestors share the ordinary bounded round request budget.
     pub fn header_by_id(&mut self, height: u64, id: Hash) -> Result<Option<Header>, Error> {
         let request = self.request()?;
         let result = self.peer.fetch_header_by_id(request, height, id)?;
-        self.deadline.check().map_err(|_| p2p::Error::Unavailable)?;
+        self.deadline.check().map_err(p2p::io_error)?;
         Ok(result)
     }
+    /// Older providers can serve the requested block by height when it is
+    /// canonical for them. A different block at the height is a source miss.
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn bootstrap_header_for_id(
+        &mut self,
+        height: u64,
+        id: Hash,
+    ) -> Result<Option<Header>, Error> {
+        if !self.peer.exact_blocks_probed() && self.remaining_requests() > 1 {
+            self.probe_exact_blocks()?;
+        }
+        if self.peer.exact_blocks_supported() {
+            return self.header_by_id(height, id);
+        }
+        Ok(self
+            .header(height)?
+            .filter(|header| header.id().ok() == Some(id)))
+    }
+
     /// The request was reserved under a short node-ledger lock. This method
     /// owns it across I/O, checks the authenticated source and returns it for
     /// completion; no request or candidate quota is refunded on failure.
@@ -990,23 +1247,78 @@ impl<S: Read + Write> BootstrapPull<'_, S> {
                 header.id().map_err(|_| Error::Protocol)?,
                 &deadline,
             )
-            .map_err(|_| Error::Unavailable)
+            .map_err(bootstrap_body_claim)
     }
     pub(crate) fn body_authorized(
         &mut self,
         header: &Header,
         authorization: &p2p::BodyAuthorization,
-    ) -> Result<Option<super::transport::ReceivedBody>, Error> {
+        bundle: Hash,
+    ) -> Result<super::transport::ReceivedBody, Error> {
+        use super::transport::BootstrapResponse;
+
         let request = self.request()?;
-        let ownership = self
-            .peer
-            .claim_body_authorized(header, authorization, p2p::BodyMode::Legacy)
-            .map_err(|_| Error::Unavailable)?;
-        let result = self
-            .peer
-            .fetch_body_owned(request, header, ownership, None)?;
-        self.deadline.check().map_err(|_| p2p::Error::Unavailable)?;
-        Ok(result)
+        let id = header.id().map_err(|_| Error::Protocol)?;
+        // Both builds validate the same request before claiming ownership.
+        #[cfg(not(feature = "eng2-rehearsal"))]
+        let _ = (id, bundle);
+        let result = (|| {
+            let ownership = self
+                .peer
+                .claim_body_authorized(header, authorization, p2p::BodyMode::Legacy)
+                .map_err(bootstrap_body_claim)?;
+            let response = self.peer.fetch_bootstrap_body(request, header, ownership)?;
+            self.deadline.check().map_err(p2p::io_error)?;
+            Ok::<_, Error>(response)
+        })();
+        let query_budget_exhausted = matches!(
+            &result,
+            Ok(BootstrapResponse::Missing | BootstrapResponse::Busy(_))
+        ) && authorization.query_budget_exhausted();
+        #[cfg(feature = "eng2-rehearsal")]
+        {
+            let (response, reason, busy_reason, retry_ms) = match &result {
+                Ok(BootstrapResponse::Data(_)) => ("body", None, None, None),
+                Ok(BootstrapResponse::Missing) => {
+                    ("unavailable", Some("exact_body_unavailable"), None, None)
+                }
+                Ok(BootstrapResponse::Busy(busy)) => (
+                    "busy",
+                    Some("temporary_upload_refusal"),
+                    Some(busy.reason),
+                    Some(busy.retry_ms),
+                ),
+                Err(Error::RequestLimit) => ("none", Some("request_limit"), None, None),
+                Err(Error::Transport(
+                    p2p::Error::InvalidProtocol | p2p::Error::InvalidBlockBody,
+                )) => ("none", Some("body_response_rejected"), None, None),
+                Err(_) => ("none", Some("body_exchange_failed"), None, None),
+            };
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "native-bootstrap-body-response",
+                    "connection": self.peer.body_trace_id(),
+                    "request_sequence": request,
+                    "height": header.height,
+                    "block_id": crate::local::hex(&id),
+                    "bundle": crate::local::hex(&bundle),
+                    "response": response,
+                    "reason": reason,
+                    "busy_reason": busy_reason,
+                    "retry_after_ms": retry_ms,
+                    "query_budget_exhausted": query_budget_exhausted,
+                })
+            );
+        }
+        if query_budget_exhausted {
+            return Err(Error::RequestLimit);
+        }
+        match result? {
+            BootstrapResponse::Data(body) => Ok(body),
+            BootstrapResponse::Missing => Err(p2p::Error::BodyNotFound.into()),
+            BootstrapResponse::Busy(busy) => Err(Error::BootstrapBusy(busy.retry_ms)),
+        }
     }
     #[cfg(test)]
     pub fn body(
@@ -1015,7 +1327,7 @@ impl<S: Read + Write> BootstrapPull<'_, S> {
     ) -> Result<Option<super::transport::ReceivedBody>, Error> {
         let request = self.request()?;
         let result = self.peer.fetch_body(request, header)?;
-        self.deadline.check().map_err(|_| p2p::Error::Unavailable)?;
+        self.deadline.check().map_err(p2p::io_error)?;
         Ok(result)
     }
 }
@@ -1029,11 +1341,26 @@ pub fn initiate_bootstrap<S: Read + Write, O: Owner, T>(
     limits: Limits,
     pull: impl FnOnce(&mut BootstrapPull<'_, S>) -> Result<T, Error>,
 ) -> Result<(Round, T), Error> {
+    initiate_bootstrap_with_prelude(peer, owner, sequence, limits, 0, pull)
+}
+
+pub(crate) fn initiate_bootstrap_with_prelude<S: Read + Write, O: Owner, T>(
+    peer: &mut Peer<S>,
+    owner: &Arc<Mutex<O>>,
+    sequence: &mut Sequence,
+    limits: Limits,
+    prelude_requests: usize,
+    pull: impl FnOnce(&mut BootstrapPull<'_, S>) -> Result<T, Error>,
+) -> Result<(Round, T), Error> {
     limits.check()?;
+    let remaining = limits
+        .requests()
+        .checked_sub(prelude_requests + 1)
+        .ok_or(Error::RequestLimit)?;
     let result = pull(&mut BootstrapPull {
         peer,
         sequence,
-        remaining: limits.requests() - 1,
+        remaining,
         // Full native bodies use the ordinary transport's 180-second cap.
         // A shorter outer cap would discard an otherwise valid completed body
         // on slow outbound links and make every resumed attempt start over.
@@ -1055,6 +1382,8 @@ pub fn initiate_bootstrap<S: Read + Write, O: Owner, T>(
                     served_bodies: served,
                     checked_head: None,
                     peer_is_behind: false,
+                    peer_head: None,
+                    local_leads: None,
                 },
                 result,
             ));
@@ -1243,6 +1572,70 @@ mod tests {
             budget,
         )
     }
+    #[cfg(feature = "native-p2p")]
+    #[test]
+    fn signed_bootstrap_stops_on_the_fourth_negative_without_reopening() {
+        for (height, bundle, retry_ms) in [(2, [0x13; 32], 1_500), (5, [0x27; 32], 2_500)] {
+            assert_signed_bootstrap_query_limit(height, bundle, retry_ms);
+        }
+    }
+
+    #[cfg(feature = "native-p2p")]
+    fn assert_signed_bootstrap_query_limit(height: u64, bundle: Hash, retry_ms: u32) {
+        let (mut client, mut server, budget) = peers();
+        client.set_mesh_protocol(2);
+        let header = fixture(height).blocks.pop().unwrap().0;
+        let id = header.id().unwrap();
+        let mut sequence = Sequence::default();
+        let duration = std::time::Duration::from_secs(3);
+        let scope = budget
+            .bootstrap_body_scope(std::time::Instant::now() + duration)
+            .unwrap();
+        let binding = client.body_binding();
+        let mut pull = BootstrapPull {
+            peer: &mut client,
+            sequence: &mut sequence,
+            remaining: 4,
+            deadline: p2p::Deadline::new(duration),
+        };
+        let authorization = pull.authorize_body(&scope, binding, &header).unwrap();
+        let busy = super::super::transport::Busy {
+            kind: 1,
+            reason: 1,
+            retry_ms,
+        };
+        for request in 1..=4 {
+            if request == 1 {
+                server
+                    .send_busy(request, busy, &p2p::Deadline::new(duration))
+                    .unwrap();
+            } else {
+                server.send_unavailable(request, header.height).unwrap();
+            }
+            let outcome = pull.body_authorized(&header, &authorization, bundle);
+            match request {
+                1 => assert!(matches!(outcome, Err(Error::BootstrapBusy(ms)) if ms == retry_ms)),
+                2 | 3 => assert!(matches!(
+                    outcome,
+                    Err(Error::Transport(p2p::Error::BodyNotFound))
+                )),
+                4 => assert!(matches!(outcome, Err(Error::RequestLimit))),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                server.receive_request().unwrap(),
+                (
+                    request,
+                    Request::Body {
+                        height: header.height,
+                        id,
+                    }
+                )
+            );
+            assert_eq!(authorization.query_budget_exhausted(), request == 4);
+        }
+    }
+
     #[cfg(feature = "eng2-runtime")]
     #[test]
     #[ignore = "bounded wall-clock owner contention on a local socket"]
@@ -1891,6 +2284,117 @@ mod tests {
         thread.join().unwrap();
     }
     #[test]
+    fn directory_probe_keeps_ordinary_header_exchange_on_the_same_session() {
+        use crate::eng2::transport::directory::{self, Capability};
+
+        let (mut client, mut server, _) = peers();
+        let owner = Arc::new(Mutex::new(fixture(1)));
+        let before = owner.lock().unwrap().head().unwrap();
+        let expected = owner.lock().unwrap().blocks[0].0.clone();
+        let thread = std::thread::spawn(move || {
+            let (request, message) = server.receive_request().unwrap();
+            assert_eq!(
+                message,
+                Request::Header {
+                    height: directory::CAPABILITY_HEIGHT,
+                }
+            );
+            assert_eq!(serve(&mut server, &owner, request, message).unwrap(), 0);
+            let (request, message) = server.receive_request().unwrap();
+            assert_eq!(message, Request::Header { height: 1 });
+            assert_eq!(serve(&mut server, &owner, request, message).unwrap(), 0);
+            assert_eq!(owner.lock().unwrap().head().unwrap(), before);
+        });
+
+        let deadline = p2p::Deadline::new(std::time::Duration::from_secs(5));
+        client
+            .send_application_before(1, &directory::capability_query(), &deadline)
+            .unwrap();
+        let (request, bytes, _charge) = client.receive_application_before(&deadline, 9).unwrap();
+        assert_eq!(request, 1);
+        assert_eq!(
+            directory::capability_reply(&bytes),
+            Some(Capability::Legacy)
+        );
+        assert_eq!(client.fetch_header(2, 1).unwrap(), Some(expected));
+        thread.join().unwrap();
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    #[test]
+    fn negotiated_directory_pull_charges_once_and_preserves_original_bytes() {
+        use super::super::transport::directory::{
+            self, CAPABILITY_HEIGHT, Cursor, Pull, Status,
+            assembly::Activity,
+            channel::{Channel, Reply},
+        };
+
+        let (mut client, mut server, _) = peers();
+        let bytes = vec![1; directory::CHUNK_BYTES + 30];
+        let original = bytes.clone();
+        let worker = std::thread::spawn(move || {
+            let deadline = p2p::Deadline::new(std::time::Duration::from_secs(5));
+            assert_eq!(
+                server.receive_request().unwrap(),
+                (
+                    1,
+                    Request::Header {
+                        height: CAPABILITY_HEIGHT
+                    }
+                )
+            );
+            let mut channel = Channel::accept(&mut server, 1, &deadline).unwrap();
+            let activity = Activity::default();
+            for (request, upload) in [(2, false), (3, true)] {
+                let (received, payload, _charge) = channel.receive(&deadline).unwrap();
+                assert_eq!(received, request);
+                let mut charges = 0;
+                channel
+                    .serve_pull(
+                        request,
+                        &payload,
+                        &activity,
+                        |pull| {
+                            assert!(matches!(pull, Pull::Page { .. }));
+                            Ok(bytes.clone())
+                        },
+                        |_, byte_count| {
+                            charges += 1;
+                            assert_eq!(byte_count, bytes.len() + 39 + 16);
+                            upload
+                        },
+                        &deadline,
+                    )
+                    .unwrap();
+                assert_eq!(charges, 1);
+            }
+        });
+        let deadline = p2p::Deadline::new(std::time::Duration::from_secs(5));
+        let mut channel = Channel::open(&mut client, 1, &deadline).unwrap().unwrap();
+        let activity = Activity::default();
+        let query = || Pull::Page {
+            head: Cursor {
+                sequence: 1,
+                record_id: [1; 32],
+            },
+            after: Cursor {
+                sequence: 0,
+                record_id: [0; 32],
+            },
+            limit: 128,
+        };
+        assert!(matches!(
+            channel.pull(2, query(), &activity, &deadline).unwrap(),
+            Reply::Status(Status::Busy { .. })
+        ));
+        let Reply::Blob(blob) = channel.pull(3, query(), &activity, &deadline).unwrap() else {
+            panic!("requested directory bytes unavailable");
+        };
+        assert_eq!(blob.bytes, original);
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn legacy_reconnects_and_negative_probes_cannot_reset_node_discovery_attempts() {
         use crate::eng2::branches::discovery::{Ledger, Limits as DiscoveryLimits};
         struct LegacyOwner {
@@ -2534,6 +3038,50 @@ mod tests {
             assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
         }
     }
+
+    #[test]
+    fn legacy_header_requests_fit_one_bounded_round_and_match_single_head_rounds() {
+        fn acquire(groups: &[&[u64]]) -> Vec<Header> {
+            let (mut client, mut server, _) = peers();
+            let owner = Arc::new(Mutex::new(fixture(20)));
+            let cold = Arc::new(Mutex::new(fixture(0)));
+            // A 9-block allowance leaves nineteen ordinary requests,
+            // enough to prove a single round can carry more than eight headers.
+            let limits = Limits { blocks: 9 };
+            std::thread::scope(|scope| {
+                let serve = scope.spawn(|| {
+                    let mut sequence = Sequence::default();
+                    for _ in groups {
+                        respond(&mut server, &owner, &mut sequence, limits).unwrap();
+                    }
+                });
+                let mut sequence = Sequence::default();
+                let mut headers = Vec::new();
+                for group in groups {
+                    initiate_bootstrap(&mut client, &cold, &mut sequence, limits, |pull| {
+                        for &height in *group {
+                            headers.push(pull.header(height)?.ok_or(Error::Unavailable)?);
+                        }
+                        if group.len() == 17 {
+                            assert_eq!(pull.remaining_requests(), 2);
+                            assert!(pull.header(18).unwrap().is_some());
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                serve.join().unwrap();
+                headers
+            })
+        }
+
+        let one_round: Vec<u64> = (1..=17).collect();
+        let one_by_one: Vec<&[u64]> = (1u64..=17)
+            .map(|height| Box::leak(Box::new([height])) as &[u64])
+            .collect();
+        assert_eq!(acquire(&[&one_round]), acquire(&one_by_one));
+    }
+
     #[test]
     fn exact_header_requests_share_the_bounded_round_allowance() {
         let (mut peer, _, _) = peers();

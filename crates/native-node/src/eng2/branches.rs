@@ -234,6 +234,7 @@ impl BranchStore {
         let backend =
             redb::backends::FileBackend::new(file).map_err(|_| "branch backend unavailable")?;
         let database = Database::builder()
+            .set_cache_size(super::store::CHAIN_DATABASE_CACHE_BYTES)
             .create_with_backend(backend)
             .map_err(|_| "branch database creation failed")?;
         let mut transaction = database
@@ -296,6 +297,7 @@ impl BranchStore {
         let backend =
             redb::backends::FileBackend::new(file).map_err(|_| "branch backend unavailable")?;
         let mut builder = Database::builder();
+        builder.set_cache_size(super::store::CHAIN_DATABASE_CACHE_BYTES);
         // Quick-repair allocator snapshots accompany every committed write.
         // A full repair is an explicit offline operation, never an implicit open.
         builder.set_repair_callback(|session| session.abort());
@@ -824,6 +826,42 @@ impl BranchStore {
         Ok((record.header.clone(), body))
     }
 
+    /// Number of leading canonical headers already retained with exactly the
+    /// same encoding, parent link and cumulative work.
+    fn archived_prefix(&self, headers: &[Header]) -> Result<usize, String> {
+        let transaction = self
+            .database
+            .begin_read()
+            .map_err(|_| "branch archive read unavailable")?;
+        let table = transaction
+            .open_table(HEADERS)
+            .map_err(|_| "branch headers unavailable")?;
+        let mut parent = self.rules.genesis;
+        let mut work = Work::zero();
+        for (index, header) in headers.iter().enumerate() {
+            let id = header.id().map_err(|_| "branch identity rejected")?;
+            work = work
+                .checked_add(siworld_core::pow::block_work(&header.target))
+                .ok_or("canonical archive work overflow")?;
+            let Some(row) = table
+                .get(id.as_slice())
+                .map_err(|_| "branch lookup failed")?
+            else {
+                return Ok(index);
+            };
+            let entry = Entry::decode(row.value(), &self.rules.network)?;
+            if header.parent != parent
+                || entry.header != *header
+                || entry.cumulative_work != work
+                || entry.status == Status::Invalid
+            {
+                return Ok(index);
+            }
+            parent = id;
+        }
+        Ok(headers.len())
+    }
+
     /// Preserve the complete old suffix before restoring its canonical store.
     /// Only immutable accepted Store exports are read; no proof is regenerated.
     /// On any failure the canonical store is untouched and switching must stop.
@@ -858,9 +896,36 @@ impl BranchStore {
         for current in 1..=height {
             headers.push(canonical.header(current)?);
         }
-        let qualified = VerifiedHeaders::verify(self.rules.clone(), headers)
-            .map_err(|_| "canonical header qualification failed")?;
-        self.retain_verified_headers(&qualified)?;
+        let ancestor = if ancestor_height == 0 {
+            self.rules.genesis
+        } else {
+            headers[ancestor_height as usize - 1]
+                .id()
+                .map_err(|_| "canonical ancestor unavailable")?
+        };
+        // An archived header with the same encoding and cumulative work was
+        // checked when it was stored. Check only what the archive lacks: at
+        // every start the complete chain would cost minutes and grow forever.
+        let archived = self.archived_prefix(&headers)?;
+        let missing = &headers[archived..];
+        #[cfg(feature = "eng2-runtime")]
+        let extended = missing.len() <= 64 && {
+            let mut complete = true;
+            for header in missing {
+                if !self.retain_incremental_header(header)? {
+                    complete = false;
+                    break;
+                }
+            }
+            complete
+        };
+        #[cfg(not(feature = "eng2-runtime"))]
+        let extended = missing.is_empty();
+        if !extended {
+            let qualified = VerifiedHeaders::verify(self.rules.clone(), headers)
+                .map_err(|_| "canonical header qualification failed")?;
+            self.retain_verified_headers(&qualified)?;
+        }
         let policy = canonical.engine().body_policy();
         let mut ids = Vec::new();
         for current in (ancestor_height..height).map(|height| height + 1) {
@@ -872,13 +937,7 @@ impl BranchStore {
                     .map_err(|_| "canonical archive identity rejected")?,
             );
         }
-        self.replay_plan(
-            qualified
-                .id(ancestor_height)
-                .map_err(|_| "canonical ancestor unavailable")?,
-            &ids,
-            policy,
-        )
+        self.replay_plan(ancestor, &ids, policy)
     }
 
     /// Retain one already executed block with O(1) indexed lookups. The caller
@@ -1249,6 +1308,76 @@ impl BranchStore {
             }
         }
         Ok(best.map(|(id, _, _)| id))
+    }
+
+    /// First retained block that directly extends `tip` on the path to the
+    /// highest-work complete descendant. Nothing canonical has to be removed.
+    #[cfg(all(unix, feature = "eng2-runtime"))]
+    pub(super) fn select_forward_child(
+        &self,
+        tip: Hash,
+        height: u64,
+        mut deferred: impl FnMut(Hash) -> bool,
+    ) -> Result<Option<Hash>, String> {
+        let txn = self
+            .database
+            .begin_read()
+            .map_err(|_| "forward branch read unavailable")?;
+        let headers = txn
+            .open_table(HEADERS)
+            .map_err(|_| "forward branch headers unavailable")?;
+        let bodies = txn
+            .open_table(BODIES)
+            .map_err(|_| "forward branch bodies unavailable")?;
+        let mut entries = Vec::new();
+        for row in headers
+            .iter()
+            .map_err(|_| "forward branch iteration failed")?
+        {
+            let (key, row) = row.map_err(|_| "forward branch record unavailable")?;
+            let id: Hash = key
+                .value()
+                .try_into()
+                .map_err(|_| "forward branch key rejected")?;
+            let entry = Entry::decode(row.value(), &self.rules.network)?;
+            if entry.header.height > height && entry.status != Status::Invalid {
+                if entries.len() >= self.limits.maximum_headers {
+                    return Err("forward branch capacity differs".into());
+                }
+                entries.push((id, entry));
+            }
+        }
+        entries.sort_unstable_by_key(|(_, entry)| entry.header.height);
+        // Descendant -> its first block after the tip.
+        let mut first = std::collections::BTreeMap::<Hash, Hash>::new();
+        let mut best = None::<(Hash, Work, u64)>;
+        for (id, entry) in entries {
+            let child = if entry.header.parent == tip
+                && height.checked_add(1) == Some(entry.header.height)
+            {
+                id
+            } else if let Some(child) = first.get(&entry.header.parent) {
+                *child
+            } else {
+                continue;
+            };
+            if deferred(id)
+                || bodies
+                    .get(id.as_slice())
+                    .map_err(|_| "forward branch body lookup failed")?
+                    .is_none()
+            {
+                continue;
+            }
+            first.insert(id, child);
+            if best.as_ref().is_none_or(|(_, work, seen)| {
+                entry.cumulative_work > *work
+                    || (entry.cumulative_work == *work && entry.first_seen < *seen)
+            }) {
+                best = Some((child, entry.cumulative_work, entry.first_seen));
+            }
+        }
+        Ok(best.map(|(child, _, _)| child))
     }
 
     #[cfg(all(unix, feature = "eng2-runtime"))]

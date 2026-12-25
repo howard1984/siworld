@@ -21,21 +21,45 @@ use std::{
 };
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-const LIVE_DISK_HEADROOM: u64 = 20 * 1024 * 1024 * 1024;
+const LIVE_DISK_HEADROOM: u64 = 4 * 1024 * 1024 * 1024;
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 const PARKED_LIFETIME: Duration = Duration::from_secs(300);
-const ACTIVE_IDLE_LIMIT: Duration = Duration::from_secs(300);
+/// One replay step can take minutes on a machine with a small CPU share.
+/// Expiry discards the whole copy, so only a hung worker may reach it.
+const ACTIVE_IDLE_LIMIT: Duration = Duration::from_secs(900);
 const MAX_DEFERRED: usize = 64;
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+/// Replay keeps a charge for every block after the retained prefix until the
+/// switch is complete. Body downloads, checkpoint restoration and mining use the
+/// resident budget, so a long or waiting replay must not hold their share.
+const REPLAY_BUDGET_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
-#[derive(Default)]
 pub(super) struct Scheduler {
+    memory: crate::p2p::Budget,
     active: Option<Job>,
     parked: Option<Parked>,
     deferred: VecDeque<(Hash, Instant)>,
     scanned: Option<Instant>,
     empty_scan: Option<ScanKey>,
+    forward_scan: Option<(u64, Hash)>,
     alarm: Option<&'static str>,
+    last_failure: Option<String>,
+}
+
+impl Default for Scheduler {
+    fn default() -> Self {
+        Self {
+            memory: crate::p2p::Budget::new(REPLAY_BUDGET_BYTES),
+            active: None,
+            parked: None,
+            deferred: VecDeque::new(),
+            scanned: None,
+            empty_scan: None,
+            forward_scan: None,
+            alarm: None,
+            last_failure: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +78,19 @@ impl Scheduler {
         self.alarm
     }
 
+    /// Last reason a retained branch could not be adopted. Diagnostic only.
+    pub(super) fn last_failure(&self) -> Option<&str> {
+        self.last_failure.as_deref()
+    }
+
+    /// Reconsider every retained branch now. A running replay is not touched.
+    pub(super) fn retry_now(&mut self) {
+        self.deferred.clear();
+        self.scanned = None;
+        self.empty_scan = None;
+        self.forward_scan = None;
+    }
+
     fn defer(&mut self, id: Hash, now: Instant) {
         self.deferred
             .retain(|(other, expiry)| *other != id && *expiry > now);
@@ -62,6 +99,7 @@ impl Scheduler {
         }
         self.deferred.push_back((id, now + RETRY_AFTER));
         self.empty_scan = None;
+        self.forward_scan = None;
         self.alarm = Some("reorganization_shadow_replay_deferred");
     }
 }
@@ -392,6 +430,57 @@ fn owner_identity(
 }
 
 impl Driver {
+    /// A child can finish downloading before its parent is accepted and is then
+    /// retained as a competitor. Once the parent is canonical it is an ordinary
+    /// extension: append it with full validation instead of replaying a branch.
+    pub(super) fn extend_from_retained(&mut self) -> Result<bool, String> {
+        if !self.activities_allowed() {
+            return Ok(false);
+        }
+        let (tip, height) = {
+            let state = self.store.engine().state();
+            (state.tip(), state.height())
+        };
+        let now = Instant::now();
+        let Some(state) = &mut self.reorganization else {
+            return Ok(false);
+        };
+        let count = state.shadow.deferred.len();
+        state.shadow.deferred.retain(|(_, expiry)| *expiry > now);
+        if count != state.shadow.deferred.len() {
+            state.shadow.empty_scan = None;
+            state.shadow.forward_scan = None;
+        }
+        let key = (state.branches.selection_revision(), tip);
+        if state.shadow.forward_scan == Some(key) {
+            return Ok(false);
+        }
+        let child = state.branches.select_forward_child(tip, height, |id| {
+            state.shadow.deferred.iter().any(|(other, _)| *other == id)
+        })?;
+        let Some(child) = child else {
+            state.shadow.forward_scan = Some(key);
+            return Ok(false);
+        };
+        let bytes = state
+            .branches
+            .body_size(child)?
+            .ok_or("retained forward body missing")?;
+        let memory = state.shadow.memory.clone();
+        let result = block_budget(&memory, bytes).and_then(|_charge| {
+            let (header, body) = self.branch_block(child)?;
+            self.accept_observed(&header, &body, None).map(|_| ())
+        });
+        if let Err(error) = result {
+            if let Some(state) = &mut self.reorganization {
+                state.shadow.defer(child, now);
+                state.shadow.last_failure = Some(error);
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     pub(super) fn shadow_tick(
         &mut self,
         state: &mut Reorganization,
@@ -427,6 +516,7 @@ impl Driver {
                             .is_none_or(|expiry| now + RETRY_AFTER < expiry)
                         && self.store.generation_record()? == job.expected =>
                 {
+                    state.shadow.last_failure = Some("shadow replay parked for resources".into());
                     state.shadow.parked = Some(Parked {
                         replay,
                         expected: job.expected.clone(),
@@ -434,7 +524,11 @@ impl Driver {
                         expires: job.park_expires.unwrap_or(now + PARKED_LIFETIME),
                     });
                 }
-                _ => {}
+                Ok(Err(error)) => state.shadow.last_failure = Some(error),
+                Ok(Ok(_)) => {
+                    state.shadow.last_failure = Some("shadow replay canceled or expired".into());
+                }
+                Err(_) => state.shadow.last_failure = Some("shadow replay worker panicked".into()),
             }
             state.shadow.defer(job.candidate, now);
             return Ok(());
@@ -482,17 +576,19 @@ impl Driver {
         }
         state.shadow.empty_scan = None;
         state.best_candidate(&self.store)?;
-        let candidate =
-            state
-                .branches
-                .select_shadow_candidate(&self.store, fence, &state.memory, |id| {
-                    state.shadow.deferred.iter().any(|(other, _)| *other == id)
-                        || state
-                            .shadow
-                            .parked
-                            .as_ref()
-                            .is_some_and(|job| job.replay.inputs.candidate == id)
-                });
+        let candidate = state.branches.select_shadow_candidate(
+            &self.store,
+            fence,
+            &state.shadow.memory,
+            |id| {
+                state.shadow.deferred.iter().any(|(other, _)| *other == id)
+                    || state
+                        .shadow
+                        .parked
+                        .as_ref()
+                        .is_some_and(|job| job.replay.inputs.candidate == id)
+            },
+        );
         let Some(candidate) = (match candidate {
             Ok(candidate) => candidate,
             Err(error) => {
@@ -525,7 +621,8 @@ impl Driver {
             .capture_shadow_prefix(expected.clone(), self.imports)
         {
             Ok(prefix) => prefix,
-            Err(_) => {
+            Err(error) => {
+                state.shadow.last_failure = Some(error);
                 state.shadow.defer(candidate, now);
                 return Ok(());
             }
@@ -545,7 +642,7 @@ impl Driver {
             target,
             genesis: self.store.engine().genesis().encode()?,
             limits: self.imports,
-            memory: state.memory.clone(),
+            memory: state.shadow.memory.clone(),
             verifier: self.verifier.clone(),
             cancel: cancel.clone(),
             progress: progress.clone(),
@@ -631,6 +728,7 @@ impl Driver {
         state.cached_revision = 0;
         state.pending_restart = false;
         self.last_archive_error = None;
+        self.store.remove_superseded_generations();
         Ok(true)
     }
 }
@@ -640,6 +738,16 @@ mod tests {
     use super::*;
     use crate::eng2::{header::HEADER_BYTES, selection::HeaderRules};
     use redb::{ReadableDatabase, TableDefinition};
+
+    #[test]
+    fn waiting_replay_leaves_the_resident_budget_to_block_downloads() {
+        let resident = crate::p2p::Budget::new(1024 * 1024 * 1024);
+        let replay = Scheduler::default().memory;
+        // Restoring a 100 MiB state is charged sixteen times its size.
+        let _state = replay.reserve(16 * 100 * 1024 * 1024).unwrap();
+        let _block = block_budget(&replay, 64 * 1024 * 1024).unwrap();
+        assert_eq!(resident.available().unwrap(), 1024 * 1024 * 1024);
+    }
 
     #[test]
     fn shadow_replay_idle_timeout_and_cancellation_prevent_more_work() {
@@ -656,6 +764,284 @@ mod tests {
             check_liveness(&cancel, start, start),
             Err("shadow replay canceled".into())
         );
+    }
+
+    /// A child block finished downloading one second before its parent was
+    /// accepted. It must join the chain without a replay from the checkpoint.
+    #[test]
+    #[ignore = "owner-local qualification with a closed native RandomX chain of three blocks"]
+    fn a_child_received_before_its_parent_extends_the_chain_directly() {
+        use std::os::unix::fs::DirBuilderExt;
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+        let source = PathBuf::from(
+            std::env::var_os("SIWORLD_ENG2_NATIVE_FIXTURE").expect("closed fixture directory"),
+        );
+        let bytes = std::fs::read(source.join("genesis.bin")).unwrap();
+        let genesis = || Genesis::decode(&bytes).unwrap();
+        assert!(genesis().checkpoint_fork_choice());
+        let mut entropy = [0; 16];
+        getrandom::fill(&mut entropy).unwrap();
+        let directory = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "eng2-forward-child-{}",
+            crate::local::hex(&entropy)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let limits = crate::eng2::resident::limits();
+        let owner =
+            crate::identity::NativeIdentity::initialize(&directory, genesis().peer_binding())
+                .unwrap();
+        let store = Store::initialize_selected(&directory, genesis(), limits.chain, owner).unwrap();
+        let policy = store.engine().body_policy();
+        let parsed = genesis();
+        let config = parsed.config();
+        let blocks: Vec<(Header, Body)> = {
+            let db = redb::ReadOnlyDatabase::open(source.join("chain.redb")).unwrap();
+            let txn = db.begin_read().unwrap();
+            let table = txn
+                .open_table(TableDefinition::<u64, &[u8]>::new(
+                    "eng2-canonical-blocks-v1",
+                ))
+                .unwrap();
+            (1..=3)
+                .map(|height| {
+                    let row = table.get(height).unwrap().unwrap();
+                    let raw = row.value();
+                    (
+                        Header::decode(&raw[..HEADER_BYTES], &config.network).unwrap(),
+                        Body::decode(&raw[HEADER_BYTES..], config.network, height, policy).unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let rules = HeaderRules {
+            network: config.network,
+            genesis: parsed.id(),
+            genesis_timestamp: config.genesis_timestamp,
+            genesis_target: config.genesis_target,
+            target_interval: config.target_interval,
+            asert_half_life: config.asert_half_life(),
+            pow_algorithm: config.pow_algorithm(),
+            pow_iterations: config.pow_iterations,
+            max_headers: 8,
+        };
+        let branches = BranchStore::create(
+            &directory.join("branches.redb"),
+            rules.clone(),
+            crate::eng2::branches::Limits {
+                maximum_headers: 8,
+                maximum_body_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        let verifier = NativeVerifier::for_genesis(store.engine().genesis()).unwrap();
+        let mut driver = Driver::new(store, verifier, limits).unwrap();
+        // The resident allowance is exhausted, as it was on the affected miner.
+        let resident = crate::p2p::Budget::new(256 * 1024 * 1024);
+        driver
+            .enable_reorganization_with_budget(branches, resident.clone())
+            .unwrap();
+        let restart_rules = rules.clone();
+        let headers: Vec<_> = blocks.iter().map(|(header, _)| header.clone()).collect();
+        driver
+            .retain_competing_headers(&VerifiedHeaders::verify(rules, headers).unwrap())
+            .unwrap();
+        let _held = resident.reserve(resident.available().unwrap()).unwrap();
+        let [first, second, third] = <[_; 3]>::try_from(blocks).unwrap();
+        driver.accept(&first.0, &first.1).unwrap();
+        // The third block arrives first and cannot connect yet.
+        assert!(driver.retain_fast_body(&third.0, &third.1).unwrap());
+        assert!(!driver.extend_from_retained().unwrap());
+        assert_eq!(driver.head().unwrap().height, 1);
+        driver.accept(&second.0, &second.1).unwrap();
+        assert_eq!(driver.head().unwrap().height, 2);
+        driver
+            .reorganization_tick(|_| panic!("a direct extension removes nothing"))
+            .unwrap();
+        assert_eq!(driver.reorganization_last_failure(), None);
+        assert_eq!(driver.head().unwrap().id, third.0.id().unwrap());
+        assert_eq!(driver.reorganization_status(), "ready");
+        assert!(!driver.extend_from_retained().unwrap());
+        drop(driver);
+        let reopened = Store::resume_selected(&directory, genesis(), limits.chain).unwrap();
+        assert_eq!(reopened.engine().state().tip(), third.0.id().unwrap());
+        // A restart must not repeat the work checks of the archived chain.
+        let checked = || crate::eng2::proof_of_work::VERIFIED.with(std::cell::Cell::get);
+        let branches = BranchStore::open(
+            &directory.join("branches.redb"),
+            restart_rules,
+            crate::eng2::branches::Limits {
+                maximum_headers: 8,
+                maximum_body_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        let verifier = NativeVerifier::for_genesis(reopened.engine().genesis()).unwrap();
+        let mut restarted = Driver::new(reopened, verifier, limits).unwrap();
+        let before = checked();
+        restarted.enable_reorganization(branches).unwrap();
+        assert_eq!(checked() - before, 0);
+        drop(restarted);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Switch between two real branches while busy threads compete for the CPU.
+    /// Set SIWORLD_ENG2_FORK_CGROUP to a limited group to measure a small share.
+    #[test]
+    #[ignore = "owner-local measurement with two closed native branches"]
+    fn a_fork_switch_completes_while_mining_threads_compete_for_a_small_cpu_share() {
+        use std::os::unix::fs::DirBuilderExt;
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+        let source = PathBuf::from(
+            std::env::var_os("SIWORLD_ENG2_FORK_FIXTURE").expect("directory with both branches"),
+        );
+        let count = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+        };
+        let bytes = std::fs::read(source.join("genesis.bin")).unwrap();
+        let genesis = || Genesis::decode(&bytes).unwrap();
+        let limits = crate::eng2::resident::limits();
+        let policy = crate::eng2::execution::Engine::new(genesis(), limits.chain)
+            .unwrap()
+            .body_policy();
+        let network = genesis().config().network;
+        let read = |name: &str| -> Vec<(Header, Body)> {
+            let db = redb::ReadOnlyDatabase::open(source.join(name)).unwrap();
+            let txn = db.begin_read().unwrap();
+            let table = txn
+                .open_table(TableDefinition::<u64, &[u8]>::new(
+                    "eng2-canonical-blocks-v1",
+                ))
+                .unwrap();
+            (1..)
+                .map_while(|height| table.get(height).unwrap().map(|row| (height, row)))
+                .map(|(height, row)| {
+                    let raw = row.value();
+                    (
+                        Header::decode(&raw[..HEADER_BYTES], &network).unwrap(),
+                        Body::decode(&raw[HEADER_BYTES..], network, height, policy).unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let old = read("old.redb");
+        let new = read("new.redb");
+        let shared = old.iter().zip(&new).take_while(|(a, b)| a.0 == b.0).count();
+        let take = count("SIWORLD_ENG2_FORK_BLOCKS")
+            .unwrap_or(4)
+            .min(new.len());
+        println!(
+            "old {} new {} shared {shared} take {take}",
+            old.len(),
+            new.len()
+        );
+        assert!(shared < old.len() && take > old.len());
+        let mut entropy = [0; 16];
+        getrandom::fill(&mut entropy).unwrap();
+        let directory = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("eng2-fork-share-{}", crate::local::hex(&entropy)));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let owner =
+            crate::identity::NativeIdentity::initialize(&directory, genesis().peer_binding())
+                .unwrap();
+        let store = Store::initialize_selected(&directory, genesis(), limits.chain, owner).unwrap();
+        let parsed = genesis();
+        let config = parsed.config();
+        let rules = HeaderRules {
+            network,
+            genesis: parsed.id(),
+            genesis_timestamp: config.genesis_timestamp,
+            genesis_target: config.genesis_target,
+            target_interval: config.target_interval,
+            asert_half_life: config.asert_half_life(),
+            pow_algorithm: config.pow_algorithm(),
+            pow_iterations: config.pow_iterations,
+            max_headers: 1_000,
+        };
+        let branches = BranchStore::create(
+            &directory.join("branches.redb"),
+            rules.clone(),
+            crate::eng2::branches::Limits {
+                maximum_headers: 1_000,
+                maximum_body_bytes: 1024 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        let verifier = NativeVerifier::for_genesis(store.engine().genesis()).unwrap();
+        let mut driver = Driver::new(store, verifier, limits).unwrap();
+        driver.enable_reorganization(branches).unwrap();
+        let started = Instant::now();
+        for (header, body) in &old {
+            driver.accept(header, body).unwrap();
+        }
+        println!(
+            "setup_ms_per_block {}",
+            started.elapsed().as_millis() / old.len() as u128
+        );
+        if let Some(group) = std::env::var_os("SIWORLD_ENG2_FORK_CGROUP") {
+            std::fs::write(
+                PathBuf::from(group).join("cgroup.procs"),
+                std::process::id().to_string(),
+            )
+            .unwrap();
+        }
+        let busy = Arc::new(AtomicBool::new(true));
+        let miners: Vec<_> = (0..count("SIWORLD_ENG2_FORK_MINERS").unwrap_or(0))
+            .map(|_| {
+                let busy = busy.clone();
+                std::thread::spawn(move || {
+                    let mut value = 1u64;
+                    while busy.load(Ordering::Relaxed) {
+                        value = std::hint::black_box(value.wrapping_mul(6_364_136_223_846_793_005));
+                    }
+                })
+            })
+            .collect();
+        let started = Instant::now();
+        let headers: Vec<_> = new[..take]
+            .iter()
+            .map(|(header, _)| header.clone())
+            .collect();
+        driver
+            .retain_competing_headers(&VerifiedHeaders::verify(rules, headers).unwrap())
+            .unwrap();
+        println!("headers_s {:.1}", started.elapsed().as_secs_f32());
+        for (header, body) in &new[shared..take] {
+            driver.retain_competing_body(header, body).unwrap();
+        }
+        println!("bodies_s {:.1}", started.elapsed().as_secs_f32());
+        let target = new[take - 1].0.id().unwrap();
+        let mut failure = None;
+        while driver.head().unwrap().id != target {
+            driver.reorganization_tick(|_| Ok(())).unwrap();
+            let last = driver.reorganization_last_failure().map(str::to_owned);
+            if last != failure {
+                println!("{:.1}s failure {last:?}", started.elapsed().as_secs_f32());
+                failure = last;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5400),
+                "switch did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("switched_s {:.1}", started.elapsed().as_secs_f32());
+        busy.store(false, Ordering::Relaxed);
+        for miner in miners {
+            miner.join().unwrap();
+        }
+        assert_eq!(driver.reorganization_status(), "ready");
+        drop(driver);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

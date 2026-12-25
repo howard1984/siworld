@@ -1,7 +1,6 @@
 #![cfg(feature = "native-parity")]
 use reference_native::{wallet::WalletKeys, wallet_vault::WalletVault};
 use siworld_native_wallet_core::{identity::Identity, vault::Material};
-use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn native_identity_matches_multiple_networks_accounts_and_entropy() {
@@ -64,12 +63,14 @@ fn native_and_portable_vaults_authenticate_each_other() {
     assert_eq!(portable.account, material.account);
     assert_eq!(portable.entropy.as_ref(), material.entropy.as_ref());
     let portable_bytes = material.seal("synthetic-browser-password").unwrap();
-    std::fs::write(root.join("seed.vault"), portable_bytes).unwrap();
-    std::fs::set_permissions(
-        root.join("seed.vault"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    let seed_path = root.join("seed.vault");
+    std::fs::write(&seed_path, portable_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let native = WalletVault::open(&root, material.network, "synthetic-browser-password").unwrap();
     assert_eq!(native.account(), material.account);
     assert_eq!(

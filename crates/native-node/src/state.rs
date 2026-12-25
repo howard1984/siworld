@@ -714,17 +714,23 @@ impl State {
         *self.timestamps.back().expect("genesis timestamp retained")
     }
     pub fn median_time_past(&self) -> u64 {
-        let timestamps: Vec<_> = self.timestamps.iter().copied().collect();
+        Self::median_of(&self.timestamps)
+    }
+    pub(crate) fn median_of(timestamps: &VecDeque<u64>) -> u64 {
+        let timestamps: Vec<_> = timestamps.iter().copied().collect();
         pow::median_time_past(&timestamps).expect("genesis timestamp retained")
     }
     pub fn next_target(&self) -> Hash {
+        Self::target_after(&self.config, self.height, self.timestamp())
+    }
+    pub(crate) fn target_after(config: &Config, height: u64, timestamp: u64) -> Hash {
         pow::asert_target_with_half_life(
-            &self.config.genesis_target,
-            self.config.genesis_timestamp,
-            self.config.target_interval,
-            self.height,
-            self.timestamp(),
-            self.config.asert_half_life(),
+            &config.genesis_target,
+            config.genesis_timestamp,
+            config.target_interval,
+            height,
+            timestamp,
+            config.asert_half_life(),
         )
     }
     pub fn tip_snapshot(&self) -> &CanonicalSnapshot {
@@ -741,19 +747,31 @@ impl State {
         &self,
         selector: Snapshot,
     ) -> Result<&CanonicalSnapshot, SnapshotError> {
-        if selector.height > self.height || self.height - selector.height >= SNAPSHOT_WINDOW as u64
-        {
+        Self::snapshot_at(&self.snapshots, self.height, selector)
+    }
+    pub(crate) fn snapshot_at(
+        snapshots: &VecDeque<CanonicalSnapshot>,
+        height: u64,
+        selector: Snapshot,
+    ) -> Result<&CanonicalSnapshot, SnapshotError> {
+        if selector.height > height || height - selector.height >= SNAPSHOT_WINDOW as u64 {
             return Err(SnapshotError::OutOfRange);
         }
-        self.snapshots
+        snapshots
             .iter()
             .find(|s| s.selector == selector)
             .ok_or(SnapshotError::NotCanonical)
     }
     pub fn recent_roots(&self) -> Result<RecentRoots, String> {
+        Self::roots_for_snapshots(&self.snapshots)
+    }
+
+    pub(crate) fn roots_for_snapshots(
+        snapshots: &VecDeque<CanonicalSnapshot>,
+    ) -> Result<RecentRoots, String> {
         let h = Hasher::new();
         let mut roots = RecentRoots::new();
-        for s in &self.snapshots {
+        for s in snapshots {
             roots.insert(
                 &h,
                 s.selector.height,

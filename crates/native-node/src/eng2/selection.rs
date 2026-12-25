@@ -6,6 +6,9 @@ use siworld_core::pow::{self, Work};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 
+#[cfg(feature = "eng2-runtime")]
+pub(crate) mod header_cache;
+
 pub const TAIL_BLOCKS: u64 = 312;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,7 +68,6 @@ pub struct SourceObservation<'a> {
 impl HeaderRules {
     /// A release that starts at genesis can rely only on the work committed
     /// by that genesis. Every nonempty valid prefix includes this first block.
-    #[cfg_attr(not(feature = "eng2-runtime"), allow(dead_code))]
     pub(crate) fn mesh_work_floor(&self) -> Work {
         pow::block_work(&self.genesis_target)
     }
@@ -83,6 +85,19 @@ fn branch_epoch(genesis: Hash, candidate_height: u64, verified_prefix: &[Header]
 }
 
 impl VerifiedHeaders {
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn prefix(&self, height: u64) -> Result<Self, SelectionError> {
+        let end = usize::try_from(height).map_err(|_| SelectionError::Limit)?;
+        Ok(Self {
+            rules: self.rules.clone(),
+            headers: self
+                .headers
+                .get(..end)
+                .ok_or(SelectionError::Link)?
+                .to_vec(),
+            work: self.work.get(..end).ok_or(SelectionError::Link)?.to_vec(),
+        })
+    }
     pub fn rules(&self) -> &HeaderRules {
         &self.rules
     }
@@ -206,6 +221,17 @@ impl VerifiedHeaders {
     /// headers are immutable; an error leaves the original path unchanged.
     /// Body commitments remain claims until ordinary native body admission.
     pub fn verify_extension(&self, additional: &[Header]) -> Result<Self, SelectionError> {
+        self.verify_extension_bounded(additional, || true)
+    }
+
+    pub(crate) fn verify_extension_bounded(
+        &self,
+        additional: &[Header],
+        available: impl Fn() -> bool,
+    ) -> Result<Self, SelectionError> {
+        if !available() {
+            return Err(SelectionError::Limit);
+        }
         let count = self
             .headers
             .len()
@@ -237,6 +263,9 @@ impl VerifiedHeaders {
         let mut parent = self.id(self.height())?;
         let mut cumulative = self.cumulative_work();
         for header in additional {
+            if !available() {
+                return Err(SelectionError::Limit);
+            }
             let index = result.headers.len();
             if header.network != self.rules.network
                 || header.height != index as u64 + 1
@@ -268,6 +297,9 @@ impl VerifiedHeaders {
             .map_err(|_| SelectionError::WorkUnavailable)?
             {
                 return Err(SelectionError::Work);
+            }
+            if !available() {
+                return Err(SelectionError::Limit);
             }
             cumulative = cumulative
                 .checked_add(pow::block_work(&header.target))
@@ -343,16 +375,6 @@ impl VerifiedHeaders {
 enum SourceGroup {
     V4([u8; 2]),
     V6([u8; 4]),
-}
-
-#[cfg(test)]
-pub(super) fn fixture_source_address(id: u8) -> IpAddr {
-    match id {
-        1 => IpAddr::from([192, 0, 2, 1]),
-        2 => IpAddr::from([198, 51, 100, 1]),
-        3 => IpAddr::from([203, 0, 113, 1]),
-        _ => panic!("unsupported fixture source"),
-    }
 }
 
 fn source_group(ip: IpAddr) -> SourceGroup {
@@ -464,7 +486,7 @@ mod tests {
         (1..=3)
             .map(|i| SourceObservation {
                 authenticated_identity: [i; 32],
-                transport_address: crate::eng2::selection::fixture_source_address(i),
+                transport_address: IpAddr::from([10, i, 0, 1]),
                 chain,
             })
             .collect()
@@ -682,7 +704,7 @@ mod tests {
             select(&s[..2], Work::one()).unwrap_err(),
             SelectionError::Sources
         );
-        s[2].transport_address = IpAddr::from([198, 51, 100, 8]);
+        s[2].transport_address = IpAddr::from([10, 2, 8, 8]);
         assert_eq!(
             select(&s, Work::one()).unwrap_err(),
             SelectionError::Sources
@@ -694,7 +716,7 @@ mod tests {
             SelectionError::Sources
         );
         s = sources(&c);
-        s[2].transport_address = "::ffff:198.51.100.8".parse().unwrap();
+        s[2].transport_address = "::ffff:10.2.8.8".parse().unwrap();
         assert_eq!(
             select(&s, Work::one()).unwrap_err(),
             SelectionError::Sources

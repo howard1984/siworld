@@ -170,6 +170,8 @@ pub struct Mempool {
     outputs: BTreeSet<DigestBytes>,
     peers: BTreeMap<PeerId, PeerUsage>,
     bytes: usize,
+    #[cfg(feature = "eng2-runtime")]
+    revision: u64,
 }
 impl Mempool {
     pub fn new(network: Hash) -> Self {
@@ -186,8 +188,15 @@ impl Mempool {
             outputs: BTreeSet::new(),
             peers: BTreeMap::new(),
             bytes: 0,
+            #[cfg(feature = "eng2-runtime")]
+            revision: 0,
         })
     }
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -352,6 +361,10 @@ impl Mempool {
                 bytes,
             }),
         );
+        #[cfg(feature = "eng2-runtime")]
+        {
+            self.revision = self.revision.wrapping_add(1);
+        }
         Ok(id)
     }
     /// Remove one entry and every associated byte/identity reservation exactly
@@ -375,6 +388,10 @@ impl Mempool {
         usage.entries -= 1;
         if usage.entries == 0 {
             self.peers.remove(&entry.peer);
+        }
+        #[cfg(feature = "eng2-runtime")]
+        {
+            self.revision = self.revision.wrapping_add(1);
         }
         true
     }
@@ -410,15 +427,12 @@ impl Mempool {
         state: &State,
         maximum: usize,
     ) -> Result<Vec<Padding>, AdmissionError> {
-        if maximum > MAX_SLOTS {
-            return Err(AdmissionError::Unavailable(ResourceReason::Selection));
-        }
-        self.prune(state)?;
-        let mut ids: Vec<_> = self.entries.keys().copied().collect();
-        ids.sort_unstable_by_key(|id| (core::cmp::Reverse(self.entries[id].sidecar.fee), *id));
-        ids.truncate(maximum);
-        Ok(ids
-            .iter()
+        let ids = self.selected_ids(state, maximum)?;
+        Ok(self.copy_positions(&ids))
+    }
+
+    fn copy_positions(&self, ids: &[Hash]) -> Vec<Padding> {
+        ids.iter()
             .map(|id| {
                 let entry = &self.entries[id];
                 let mut transaction = entry.transaction.clone();
@@ -435,7 +449,55 @@ impl Mempool {
                     },
                 }
             })
-            .collect())
+            .collect()
+    }
+
+    fn rank(&self, mut ids: Vec<Hash>, maximum: usize) -> Vec<Hash> {
+        ids.sort_unstable_by_key(|id| (core::cmp::Reverse(self.entries[id].sidecar.fee), *id));
+        ids.truncate(maximum);
+        ids
+    }
+
+    pub(crate) fn selected_ids(
+        &mut self,
+        state: &State,
+        maximum: usize,
+    ) -> Result<Vec<Hash>, AdmissionError> {
+        if maximum > MAX_SLOTS {
+            return Err(AdmissionError::Unavailable(ResourceReason::Selection));
+        }
+        self.prune(state)?;
+        Ok(self.rank(self.entries.keys().copied().collect(), maximum))
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn preview_positions(
+        &self,
+        state: &impl crate::producer::TemplateState,
+        maximum: usize,
+        remaining_bytes: &mut usize,
+    ) -> Option<(Vec<Hash>, Vec<Padding>)> {
+        if maximum > MAX_SLOTS || self.network != state.network() {
+            return None;
+        }
+        let ids = self.rank(
+            self.entries
+                .iter()
+                .filter_map(|(id, entry)| {
+                    (state
+                        .snapshot_checked(entry.transaction.record.snapshot)
+                        .is_ok()
+                        && !entry.inputs.iter().any(|nf| state.spent(nf))
+                        && !entry.outputs.iter().any(|cm| state.committed(cm)))
+                    .then_some(*id)
+                })
+                .collect(),
+            maximum,
+        );
+        for id in &ids {
+            *remaining_bytes = remaining_bytes.checked_sub(self.entries[id].bytes)?;
+        }
+        Some((ids.clone(), self.copy_positions(&ids)))
     }
 }
 

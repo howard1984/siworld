@@ -22,13 +22,16 @@ parallel = ["native/parallel"]
 hybrid-tls-candidate = ["dep:rustls", "dep:aws-lc-rs", "dep:aws-lc-sys", "dep:futures-rustls", "dep:futures", "dep:futures-timer", "dep:libp2p-core", "dep:rcgen", "dep:x509-parser"]
 
 # Explicit pinned-peer engineering listener; disabled in default builds.
-native-p2p = ["hybrid-tls-candidate"]
+native-p2p = ["hybrid-tls-candidate", "dep:attohttpc", "dep:url", "dep:xml-rs"]
+# Experimental mesh extensions. Disabled in normal and release builds.
+mesh-optional = ["native-p2p"]
 # Explicit private IPC; does not create a public HTTP listener.
 wallet-light-gateway = []
 # Explicit isolated proof-verifier executable; does not enable block admission.
 complete-fee-verifier = []
 # Explicit owner-operated resident entry point; excluded from CI build features.
-eng2-runtime = ["native-p2p"]
+eng2-runtime = ["native-p2p", "dep:siworld-directory-wire", "dep:siworld-recipient-directory"]
+linux-miner = ["eng2-runtime"]
 
 [[bin]]
 name = "siworld-eng2-genesis"
@@ -50,6 +53,11 @@ path = "src/bin/siworld-compact-inspect.rs"
 required-features = ["wallet-light-gateway"]
 
 [dependencies]
+siworld-directory-wire = { path = "../directory-wire", optional = true }
+siworld-recipient-directory = { path = "../recipient-directory", optional = true }
+attohttpc = { version = "=0.30.1", default-features = false, optional = true }
+url = { version = "=2.5.8", optional = true }
+xml-rs = { version = "=0.8.28", optional = true }
 siworld-miner-platform = { path = "../miner-platform" }
 native = { package = "siworld-multi-asset-experiment", path = "../bench-multi-asset", default-features = false }
 siworld-core = { path = "../core" }

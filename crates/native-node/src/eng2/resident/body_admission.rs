@@ -153,6 +153,7 @@ fn admit(shared: &Shared, ready: &Ready) -> Result<bool, String> {
                 }
             },
         )?;
+        shared.observe_mining_head(&owner);
         Ok(true)
     } else if head.height >= header.height && owner.header(header.height)?.id() == header.id() {
         Ok(true)

@@ -34,6 +34,7 @@ pub(crate) enum MeshRoute {
     Introduction,
     Probe,
     Renewal,
+    BlockOnly,
 }
 impl MeshRoute {
     fn prelude(self) -> &'static [u8; 4] {
@@ -42,12 +43,12 @@ impl MeshRoute {
             Self::Introduction => b"SWM2",
             Self::Probe => b"SWM3",
             Self::Renewal => b"SWM4",
+            Self::BlockOnly => b"SWM5",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(feature = "eng2-runtime"), allow(dead_code))]
 pub(crate) enum RouteAdmission {
     Legacy,
     Mesh,
@@ -62,6 +63,7 @@ pub struct Connector {
     budget: Budget,
     policy: Policy,
     minimum_mesh_protocol: AtomicU16,
+    pinned_routes: Option<BTreeMap<Hash, SocketAddr>>,
 }
 impl Connector {
     pub fn new(
@@ -101,12 +103,19 @@ impl Connector {
             budget,
             policy,
             minimum_mesh_protocol: AtomicU16::new(1),
+            pinned_routes: None,
         })
     }
 
     #[cfg(feature = "eng2-runtime")]
     pub(crate) fn set_minimum_mesh_protocol(&self, version: u16) {
         self.minimum_mesh_protocol.store(version, Ordering::Release);
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn with_pinned_routes(mut self, routes: Option<BTreeMap<Hash, SocketAddr>>) -> Self {
+        self.pinned_routes = routes;
+        self
     }
 
     fn negotiate_mesh_protocol(
@@ -160,7 +169,6 @@ impl Connector {
         self.connect_route(endpoint, expected.clone(), route, role, cancel)
     }
 
-    #[cfg_attr(not(feature = "eng2-runtime"), allow(dead_code))]
     pub(crate) fn introduce(
         &self,
         endpoint: SocketAddr,
@@ -183,7 +191,6 @@ impl Connector {
         )
     }
 
-    #[cfg_attr(not(feature = "eng2-runtime"), allow(dead_code))]
     pub(crate) fn connect_seed(
         &self,
         endpoint: SocketAddr,
@@ -206,7 +213,6 @@ impl Connector {
         )
     }
 
-    #[cfg_attr(not(feature = "eng2-runtime"), allow(dead_code))]
     pub(crate) fn connect_mesh(
         &self,
         endpoint: &SignedEndpoint,
@@ -257,6 +263,13 @@ impl Connector {
         if cancel.is_cancelled() {
             return Err(p2p::Error::Unavailable);
         }
+        if let Some(routes) = &self.pinned_routes
+            && (!expected.independently_pinned()
+                || routes.get(&expected.fingerprint()) != Some(&endpoint)
+                || !matches!(prelude, b"SWM1" | b"SWM4"))
+        {
+            return Err(p2p::Error::Unconfigured);
+        }
         let started = Instant::now();
         let mut socket = TcpStream::connect_timeout(&endpoint, ADMISSION)
             .map_err(|_| p2p::Error::Unavailable)?;
@@ -292,11 +305,22 @@ impl Connector {
             self.policy,
         )?;
         if prelude != PINNED_ROUTE && prelude != MINER_ROUTE {
-            let version = self.negotiate_mesh_protocol(&mut peer, true, started, cancel)?;
-            if prelude == MeshRoute::Renewal.prelude() && version < MESH_RENEWAL_VERSION {
+            let version = self.negotiate_mesh_protocol(&mut peer, true, started, cancel.clone())?;
+            let block_only = prelude == MeshRoute::BlockOnly.prelude();
+            if (prelude == MeshRoute::Renewal.prelude() || block_only)
+                && version < MESH_RENEWAL_VERSION
+            {
                 return Err(p2p::Error::InvalidProtocol);
             }
-            if prelude == MeshRoute::Session.prelude() || prelude == MeshRoute::Renewal.prelude() {
+            if block_only {
+                peer.negotiate_block_only(
+                    version,
+                    true,
+                    &p2p::Deadline::from_started(started, ADMISSION, cancel),
+                )?;
+            } else if prelude == MeshRoute::Session.prelude()
+                || prelude == MeshRoute::Renewal.prelude()
+            {
                 peer.set_mesh_protocol(version);
             }
         }
@@ -339,6 +363,7 @@ impl Connector {
             MeshRoute::Introduction,
             MeshRoute::Probe,
             MeshRoute::Renewal,
+            MeshRoute::BlockOnly,
         ]
         .into_iter()
         .find(|route| route.prelude() == prelude);
@@ -346,6 +371,11 @@ impl Connector {
             (mesh, admission),
             (Some(_), RouteAdmission::Legacy) | (None, RouteAdmission::Mesh)
         ) {
+            return Err(p2p::Error::InvalidProtocol);
+        }
+        if mesh == Some(MeshRoute::BlockOnly)
+            && (!matches!(role, Role::Miner | Role::Wallet) || self.pinned_routes.is_some())
+        {
             return Err(p2p::Error::InvalidProtocol);
         }
         let presented = if prelude == MINER_ROUTE || mesh.is_some() {
@@ -389,11 +419,20 @@ impl Connector {
             return Err(p2p::Error::InvalidProtocol);
         }
         if let Some(route) = mesh {
-            let version = self.negotiate_mesh_protocol(&mut peer, false, started, cancel)?;
-            if route == MeshRoute::Renewal && version < MESH_RENEWAL_VERSION {
+            let version =
+                self.negotiate_mesh_protocol(&mut peer, false, started, cancel.clone())?;
+            if matches!(route, MeshRoute::Renewal | MeshRoute::BlockOnly)
+                && version < MESH_RENEWAL_VERSION
+            {
                 return Err(p2p::Error::InvalidProtocol);
             }
-            if matches!(route, MeshRoute::Session | MeshRoute::Renewal) {
+            if route == MeshRoute::BlockOnly {
+                peer.negotiate_block_only(
+                    version,
+                    false,
+                    &p2p::Deadline::from_started(started, ADMISSION, cancel),
+                )?;
+            } else if matches!(route, MeshRoute::Session | MeshRoute::Renewal) {
                 peer.set_mesh_protocol(version);
             }
         }
@@ -585,6 +624,89 @@ mod tests {
             client.unwrap();
             server.unwrap();
         }
+    }
+
+    #[test]
+    fn block_only_denies_bootstrap_without_changing_the_normal_session_route() {
+        use crate::eng2::transport::Request;
+        let g = genesis();
+        let client_identity = identity(&g);
+        let server_identity = identity(&g);
+        let server_pin = expected(&server_identity, &g);
+        let client = Connector::new(
+            g.clone(),
+            client_identity,
+            vec![server_pin.clone()],
+            Budget::default(),
+            policy(),
+        )
+        .unwrap();
+        let server = Connector::new(
+            g.clone(),
+            server_identity,
+            vec![],
+            Budget::default(),
+            policy(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server_worker = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let (mut limited, route) = server
+                .accept_routed(
+                    socket,
+                    Instant::now(),
+                    Role::Miner,
+                    Cancellation::default(),
+                    RouteAdmission::Mesh,
+                )
+                .unwrap();
+            assert!(route == Some(MeshRoute::BlockOnly));
+            assert!(limited.is_block_only());
+            assert_eq!(limited.receive_request().unwrap(), (4, Request::GetTip));
+            limited.advertise_tip(4, 0, g.id()).unwrap();
+            assert!(matches!(
+                limited.receive_request(),
+                Err(p2p::Error::InvalidProtocol)
+            ));
+            drop(limited);
+
+            let (socket, _) = listener.accept().unwrap();
+            let (mut normal, route) = server
+                .accept_routed(
+                    socket,
+                    Instant::now(),
+                    Role::Miner,
+                    Cancellation::default(),
+                    RouteAdmission::Mesh,
+                )
+                .unwrap();
+            assert!(route == Some(MeshRoute::Session));
+            assert!(!normal.is_block_only());
+            assert_eq!(normal.receive_request().unwrap(), (2, Request::GetTip));
+            normal.advertise_tip(2, 0, g.id()).unwrap();
+        });
+        let mut limited = client
+            .connect_route(
+                endpoint,
+                server_pin.clone(),
+                MeshRoute::BlockOnly.prelude(),
+                Role::Miner,
+                Cancellation::default(),
+            )
+            .unwrap();
+        assert!(limited.is_block_only());
+        assert_eq!(limited.fetch_tip(4).unwrap(), (0, client.genesis.id()));
+        assert!(limited.fetch_bootstrap_manifest(5).is_err());
+        drop(limited);
+
+        let mut normal = client
+            .connect_seed(endpoint, server_pin, Role::Miner, Cancellation::default())
+            .unwrap();
+        assert!(!normal.is_block_only());
+        assert_eq!(normal.fetch_tip(2).unwrap(), (0, client.genesis.id()));
+        server_worker.join().unwrap();
     }
 
     #[test]

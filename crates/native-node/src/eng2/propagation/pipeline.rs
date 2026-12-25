@@ -51,6 +51,16 @@ pub enum Error {
     InvalidBlockBody(Hash),
 }
 
+/// Bounds and time of the uniquely installed pieces from one source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PieceContribution {
+    pub minimum_index: usize,
+    pub maximum_index: usize,
+    pub count: usize,
+    pub first_verified_at: Instant,
+    pub last_verified_at: Instant,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SourceBytes {
     pub peer: Hash,
@@ -60,6 +70,7 @@ pub struct SourceBytes {
     pub queries: u64,
     pub received: u64,
     pub authenticated_body_bytes: u64,
+    pub contribution: Option<PieceContribution>,
     pub sent: u64,
     pub reserved_wire: u64,
     pub bad_pieces: u64,
@@ -74,6 +85,23 @@ struct Source {
     continuation_wire: u64,
     body_batch_used: bool,
     batch_transmitted: bool,
+}
+
+impl Source {
+    fn new(peer: Hash) -> Self {
+        Self {
+            bytes: SourceBytes {
+                peer,
+                ..Default::default()
+            },
+            connected: true,
+            descriptor_attempt: None,
+            metadata_confirmed: false,
+            continuation_wire: 0,
+            body_batch_used: false,
+            batch_transmitted: false,
+        }
+    }
 }
 
 /// Candidate-owned accounting starts before the first descriptor request and
@@ -124,24 +152,7 @@ impl DescriptorLedger {
         }
         let mut sources = BTreeMap::new();
         for &peer in configured {
-            if sources
-                .insert(
-                    peer,
-                    Source {
-                        bytes: SourceBytes {
-                            peer,
-                            ..Default::default()
-                        },
-                        connected: true,
-                        descriptor_attempt: None,
-                        metadata_confirmed: false,
-                        continuation_wire: 0,
-                        body_batch_used: false,
-                        batch_transmitted: false,
-                    },
-                )
-                .is_some()
-            {
+            if sources.insert(peer, Source::new(peer)).is_some() {
                 return Err(Error::Peer);
             }
         }
@@ -341,7 +352,7 @@ impl DescriptorLedger {
     }
 }
 
-/// One exact request, assigned once to a configured authenticated source.
+/// One exact request, assigned once to an authenticated source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub sequence: u64,
@@ -949,7 +960,7 @@ impl Transfer {
     }
 
     /// A disconnected or timed-out source keeps all cumulative charges. Other
-    /// configured sources can acquire its unfinished pieces without extending
+    /// qualified sources can acquire its unfinished pieces without extending
     /// the original transfer deadline.
     pub fn disconnected(
         &mut self,
@@ -1017,12 +1028,22 @@ impl Transfer {
             return Ok(());
         }
         let length = piece.bytes().len() as u64;
+        let index = piece.index();
         self.install(piece)?;
-        self.sources
-            .get_mut(&peer)
-            .ok_or(Error::Peer)?
-            .bytes
-            .authenticated_body_bytes += length;
+        let source = &mut self.sources.get_mut(&peer).ok_or(Error::Peer)?.bytes;
+        source.authenticated_body_bytes += length;
+        let now = Instant::now();
+        let contribution = source.contribution.get_or_insert(PieceContribution {
+            minimum_index: index,
+            maximum_index: index,
+            count: 0,
+            first_verified_at: now,
+            last_verified_at: now,
+        });
+        contribution.minimum_index = contribution.minimum_index.min(index);
+        contribution.maximum_index = contribution.maximum_index.max(index);
+        contribution.count += 1;
+        contribution.last_verified_at = now;
         Ok(())
     }
 
@@ -1055,11 +1076,11 @@ impl Transfer {
             || self
                 .pieces
                 .get(piece.index())
-                .is_none_or(|state| state.pending.is_some())
+                .is_none_or(|state| state.pending.is_some() || state.complete)
         {
             return Err(Error::Request);
         }
-        self.install(piece)
+        self.install_from(piece, self.descriptor_peer)
     }
 
     /// Continue the credited descriptor exchange without a second body query.
@@ -1241,6 +1262,78 @@ impl Transfer {
             return None;
         }
         Some(&self.encoded[range])
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn reserve_ordinary_batch(
+        &mut self,
+        peer: Hash,
+        holders: &std::collections::BTreeSet<Hash>,
+        ownership: &p2p::BodyClaim,
+        now: Instant,
+    ) -> Result<(Vec<Request>, Vec<Hash>), Error> {
+        if !holders.contains(&peer) || !ownership.can_query(peer, 1) {
+            return Ok((vec![], vec![]));
+        }
+        let new = !self.sources.contains_key(&peer);
+        if new {
+            if self.sources.len() >= MAX_PEERS {
+                return Err(Error::Peer);
+            }
+            self.sources.insert(peer, Source::new(peer));
+        }
+        // Count live alternates when dividing the remaining pieces. Only the
+        // worker that actually reserves a batch occupies a permanent slot.
+        let available_slots = MAX_PEERS - self.sources.len();
+        let newcomers = holders
+            .iter()
+            .filter(|source| {
+                !self.sources.contains_key(*source) && ownership.can_query(**source, 1)
+            })
+            .take(available_slots);
+        let mut alternates: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|(source, state)| {
+                holders.contains(*source)
+                    && state.connected
+                    && !state.body_batch_used
+                    && self
+                        .streaming
+                        .as_ref()
+                        .is_none_or(|stream| stream.peer != **source)
+                    && ownership.can_query(**source, 1)
+            })
+            .map(|(source, _)| source)
+            .chain(newcomers)
+            .copied()
+            .collect();
+        let queries = (1..=4)
+            .rev()
+            .find(|&count| ownership.can_query(peer, count))
+            .unwrap_or(0);
+        let missing = self
+            .pieces
+            .iter()
+            .filter(|p| !p.complete && p.pending.is_none())
+            .count();
+        let sources = alternates
+            .len()
+            .min(usize::from(queries))
+            .min(self.limits.requests.saturating_sub(self.queries) as usize);
+        let result = if sources == 0 || missing == 0 {
+            Ok(vec![])
+        } else {
+            self.next_batch(peer, None, missing.div_ceil(sources), now)
+        };
+        if new && !self.sources[&peer].body_batch_used {
+            self.sources.remove(&peer);
+        }
+        alternates.retain(|other| *other != peer);
+        if self.queries >= self.limits.requests || !ownership.can_query(peer, 2) {
+            alternates.clear();
+        }
+        result.map(|requests| (requests, alternates))
     }
 
     /// Size one source's only batch from actual unassigned authenticated pieces
@@ -2628,6 +2721,53 @@ mod tests {
                 .unwrap(),
             body
         );
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    #[test]
+    fn unused_ordinary_holders_do_not_block_a_late_replacement() {
+        let (mut transfer, ownership, _, _, _) = source_confirmation_fixture();
+        let primary = [1; 32];
+        let failed = [2; 32];
+        let replacement = [20; 32];
+        transfer.sources.retain(|source, _| *source == primary);
+        let deadline = transfer.io_deadline().expires_at();
+        let holders = (1..16).map(|value| [value; 32]).collect();
+        assert!(
+            !transfer
+                .reserve_ordinary_batch(primary, &holders, &ownership, Instant::now())
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        ownership.begin_query(primary).unwrap();
+        let interrupted = transfer
+            .reserve_ordinary_batch(failed, &holders, &ownership, Instant::now())
+            .unwrap()
+            .0;
+        assert!(!interrupted.is_empty());
+        assert_eq!(transfer.sources().len(), 2);
+        ownership.begin_query(failed).unwrap();
+        transfer.disconnected(failed, 60, Instant::now()).unwrap();
+        let charged = transfer.source_bytes(failed).unwrap();
+        assert_eq!(charged.received, 60);
+
+        let remaining = [failed, replacement].into_iter().collect();
+        let retry = transfer
+            .reserve_ordinary_batch(replacement, &remaining, &ownership, Instant::now())
+            .unwrap()
+            .0;
+        assert!(
+            interrupted
+                .iter()
+                .all(|piece| retry.iter().any(|request| request.piece == piece.piece))
+        );
+        ownership.begin_query(replacement).unwrap();
+        assert_eq!(transfer.sources().len(), 3);
+        assert_eq!(transfer.source_bytes(failed), Some(charged));
+        assert_eq!(transfer.queries, 4);
+        assert!(!ownership.can_query(replacement, 1));
+        assert_eq!(transfer.io_deadline().expires_at(), deadline);
     }
 
     #[cfg(feature = "eng2-runtime")]

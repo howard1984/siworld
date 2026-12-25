@@ -118,6 +118,23 @@ impl Material {
 }
 /// Applies only when sealing new device backups. Existing files remain readable.
 pub fn validate_new_password(password: &str) -> Result<(), String> {
+    validate_password_basics(password)?;
+    #[cfg(feature = "desktop-password-strength")]
+    if !meets_guess_floor(password) {
+        return Err(WEAK_GUESS_HINT.into());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "desktop-password-strength")]
+pub const WEAK_GUESS_HINT: &str = "Too easy to guess. Try a longer phrase or generate six words.";
+
+#[cfg(feature = "desktop-password-strength")]
+pub fn meets_guess_floor(password: &str) -> bool {
+    zxcvbn::zxcvbn(password, &["sivault", "siworld"]).guesses() >= 1_000_000
+}
+
+pub fn validate_password_basics(password: &str) -> Result<(), String> {
     if password.len() > 1024 || password.chars().count() < 8 {
         return Err("Use at least 8 characters and at most 1024 UTF-8 bytes.".into());
     }
@@ -185,6 +202,29 @@ pub fn validate_new_password(password: &str) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "desktop-password-strength"))]
+#[test]
+fn desktop_guess_floor_examples() {
+    for (input, guesses, accepted) in [
+        ("lanterns", 10_009, false),
+        ("lanterns1", 210_160, false),
+        ("correct horse", 152_743_240, true),
+        ("rain over distant hills", 7_249_544_506_480_000_000, true),
+        ("siege volcano universe flame fire color", u64::MAX, true),
+        ("password123", 596, false),
+        ("password2026", 15_000, false),
+        ("qwertyuiop", 23, false),
+        ("1qaz2wsx", 29, false),
+        ("sivault123", 15_000, false),
+    ] {
+        assert_eq!(
+            zxcvbn::zxcvbn(input, &["sivault", "siworld"]).guesses(),
+            guesses
+        );
+        assert_eq!(validate_new_password(input).is_ok(), accepted);
+    }
 }
 pub fn challenge() -> Result<[usize; 3], String> {
     let mut out = [0; 3];

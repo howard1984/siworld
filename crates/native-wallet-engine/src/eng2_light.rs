@@ -29,6 +29,14 @@ pub use checkpoint::VerifiedCheckpoint;
 #[path = "eng2_payments.rs"]
 mod payments;
 pub use payments::PaymentAnchor;
+#[cfg(not(siworld_native_node))]
+#[path = "eng2_consolidation.rs"]
+mod consolidation;
+#[cfg(not(siworld_native_node))]
+pub use consolidation::{
+    ConsolidationDraft, ConsolidationPlanning, ConsolidationReleaseDraft, ConsolidationSubmission,
+    MAX_CONSOLIDATION_SUBMISSION_BYTES,
+};
 /// Exact immutable native proof profile compiled into this client.
 pub fn native_profile() -> Hash {
     crate::proofs::protocol_profile_fingerprint()
@@ -38,6 +46,76 @@ pub const TRUST: &str = "eng2-header-work-and-body-receipt-authenticated-full-no
 
 pub const CHECKPOINT_TRUST: &str =
     "eng2-genesis-checkpoint-and-body-receipt-authenticated-service-suffix";
+
+/// Public header work and receipt inclusion verification for desktop prefetch.
+/// This state has no wallet, and does not classify payments or grant finality.
+pub struct PublicReceiptChain {
+    context: Context,
+    state: State,
+    headers: Vec<Header>,
+    work_hashes: Vec<Hash>,
+}
+
+impl PublicReceiptChain {
+    pub fn new(genesis: &[u8], expected: Hash) -> Result<Self, String> {
+        let context = Context::from_genesis(genesis, expected)?;
+        let mut state = State::new(context.config().clone())?;
+        state.tip = context.genesis();
+        Ok(Self {
+            context,
+            state,
+            headers: Vec::new(),
+            work_hashes: Vec::new(),
+        })
+    }
+
+    pub fn context(&self) -> &Context {
+        &self.context
+    }
+
+    pub fn height(&self) -> u64 {
+        self.state.height
+    }
+
+    pub fn tip(&self) -> Hash {
+        self.state.tip
+    }
+
+    pub fn header(&self, height: u64) -> Option<&Header> {
+        self.headers
+            .get(usize::try_from(height.checked_sub(1)?).ok()?)
+    }
+
+    pub fn cumulative_work(&self) -> pow::Work {
+        self.state.cumulative_work
+    }
+
+    /// Work hash obtained by full verification of this chain's header.
+    #[doc(hidden)]
+    pub fn work_hash(&self, height: u64) -> Option<Hash> {
+        self.work_hashes
+            .get(usize::try_from(height.checked_sub(1)?).ok()?)
+            .copied()
+    }
+
+    pub fn append(&mut self, raw_header: &[u8], receipt: &[u8]) -> Result<(), String> {
+        if self.headers.len() >= MAX_HEADERS {
+            return Err("eng2 wallet header capacity exceeded".into());
+        }
+        let header = Header::decode(raw_header, &self.context.config().network)
+            .map_err(|_| "eng2 wallet header encoding rejected")?;
+        verify_header_shape(&self.state, &header)?;
+        let work_hash = verify_header_work(&self.context, &self.state, &self.headers, &header)?;
+        let encoded = raw_header
+            .try_into()
+            .map_err(|_| "eng2 wallet header width rejected")?;
+        ReceiptBlock::decode(&self.context, encoded, receipt)?;
+        advance_header(&mut self.state, &header, HeaderValidation::FullWork)?;
+        self.headers.push(header);
+        self.work_hashes.push(work_hash);
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeaderValidation {
@@ -275,25 +353,74 @@ impl Eng2LightState {
     /// No accepted private field changes until work, authentication, note and
     /// tree/path checks all succeed. No omitted receipt prefix is accepted.
     pub fn append(&mut self, raw_header: &[u8], bytes: &[u8]) -> Result<(), String> {
+        self.append_observed(raw_header, bytes, |_| ())
+    }
+
+    /// Identical verifier with a caller observation around private note scanning.
+    /// The observer receives only phase boundaries, never note or key material.
+    pub fn append_observed(
+        &mut self,
+        raw_header: &[u8],
+        bytes: &[u8],
+        note_scan_active: impl FnMut(bool),
+    ) -> Result<(), String> {
+        self.append_receipt(raw_header, bytes, None, note_scan_active)
+    }
+
+    /// Reuse the computed PoW hash from a locally attested public receipt.
+    /// The caller must authenticate its association with the exact header,
+    /// receipt bytes, and network using the desktop credential store first.
+    /// This still checks header continuity, difficulty, the work hash against
+    /// the target, cumulative work, and every receipt and wallet state rule.
+    #[doc(hidden)]
+    pub fn append_locally_attested_receipt(
+        &mut self,
+        raw_header: &[u8],
+        bytes: &[u8],
+        work_hash: Hash,
+        note_scan_active: impl FnMut(bool),
+    ) -> Result<(), String> {
+        self.append_receipt(raw_header, bytes, Some(work_hash), note_scan_active)
+    }
+
+    fn append_receipt(
+        &mut self,
+        raw_header: &[u8],
+        bytes: &[u8],
+        attested_work: Option<Hash>,
+        mut note_scan_active: impl FnMut(bool),
+    ) -> Result<(), String> {
         if self.headers.len() >= MAX_HEADERS {
             return Err("eng2 wallet header capacity exceeded".into());
         }
         let header = Header::decode(raw_header, &self.context.config().network)
             .map_err(|_| "eng2 wallet header encoding rejected")?;
         let mut trial = self.state.clone();
-        verify_header(
-            &self.context,
-            &trial,
-            &self.headers,
-            &header,
-            self.header_validation,
-        )?;
+        if let Some(work) = attested_work {
+            verify_header_shape(&trial, &header)?;
+            if self.header_validation != HeaderValidation::FullWork
+                || !pow::meets_target(&work, &header.target)
+            {
+                return Err("eng2 wallet attested header work rejected".into());
+            }
+        } else {
+            verify_header(
+                &self.context,
+                &trial,
+                &self.headers,
+                &header,
+                self.header_validation,
+            )?;
+        }
         let encoded: [u8; HEADER_BYTES] = raw_header
             .try_into()
             .map_err(|_| "eng2 wallet header width rejected")?;
         let receipt = ReceiptBlock::decode(&self.context, &encoded, bytes)?;
         let governance = self.checkpoint_after_receipt(&receipt);
-        let staged = receipt.scan_receipts(&self.wallet)?;
+        note_scan_active(true);
+        let staged = receipt.scan_receipts(&self.wallet);
+        note_scan_active(false);
+        let staged = staged?;
         let owned_nullifiers = self
             .wallet
             .receipts()
@@ -445,6 +572,14 @@ fn verify_header(
     header: &Header,
     validation: HeaderValidation,
 ) -> Result<(), String> {
+    verify_header_shape(state, header)?;
+    if validation == HeaderValidation::CheckpointAuthenticated {
+        return Ok(());
+    }
+    verify_header_work(context, state, verified_prefix, header).map(|_| ())
+}
+
+fn verify_header_shape(state: &State, header: &Header) -> Result<(), String> {
     if header.network != state.config.network
         || header.height
             != state
@@ -459,9 +594,15 @@ fn verify_header(
     if header.target != state.next_target() {
         return Err("eng2 wallet header difficulty rejected".into());
     }
-    if validation == HeaderValidation::CheckpointAuthenticated {
-        return Ok(());
-    }
+    Ok(())
+}
+
+fn verify_header_work(
+    context: &Context,
+    state: &State,
+    verified_prefix: &[Header],
+    header: &Header,
+) -> Result<Hash, String> {
     let input = header
         .pow_seed()
         .map_err(|_| "eng2 wallet header work seed rejected")?;
@@ -485,7 +626,7 @@ fn verify_header(
     if !pow::meets_target(&work, &header.target) {
         return Err("eng2 wallet header work rejected".into());
     }
-    Ok(())
+    Ok(work)
 }
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "aarch64"),
@@ -504,7 +645,12 @@ fn randomx_hash(epoch: Hash, input: Hash, nonce: u64) -> Result<Hash, &'static s
         .map_err(|_| "eng2 wallet RandomX cache poisoned")?;
     if slot.as_ref().is_none_or(|(key, _)| *key != epoch) {
         *slot = None;
-        *slot = Some((epoch, Cache::new(&epoch, Implementation::Hardware)?));
+        // The hardened desktop wallet is not entitled to run JIT code.
+        #[cfg(target_os = "macos")]
+        let implementation = Implementation::Portable;
+        #[cfg(not(target_os = "macos"))]
+        let implementation = Implementation::Hardware;
+        *slot = Some((epoch, Cache::new(&epoch, implementation)?));
     }
     let mut vm = slot
         .as_ref()

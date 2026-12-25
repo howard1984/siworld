@@ -80,6 +80,135 @@ fn enqueue(mailbox: &Mailbox, value: &Value) {
 fn mailbox(directory: &Directory) -> Mailbox {
     Mailbox::open(&directory.0, &"a".repeat(64), [1; 32], [2; 32]).unwrap()
 }
+
+#[test]
+fn template_refresh_requires_an_owner_local_marker_on_start() {
+    let directory = Directory::new();
+    let first = mailbox(&directory);
+    assert!(!first.refresh_templates());
+    first.files.replace(TEMPLATE_REFRESH, b"", 0).unwrap();
+    assert!(!first.refresh_templates());
+    let second = mailbox(&directory);
+    assert!(second.refresh_templates());
+    second.files.remove(TEMPLATE_REFRESH, 0).unwrap();
+    assert!(second.refresh_templates());
+    assert!(!mailbox(&directory).refresh_templates());
+}
+
+#[test]
+fn queued_operations_request_refresh_only_after_opt_in() {
+    let directory = Directory::new();
+    let first = mailbox(&directory);
+    enqueue(&first, &request(&first.run));
+    assert!(!first.refresh_requested());
+    first.files.replace(TEMPLATE_REFRESH, b"", 0).unwrap();
+    drop(first);
+
+    let mailbox = mailbox(&directory);
+    let budget = p2p::Budget::new(64 * 1024 * 1024);
+    assert!(!mailbox.refresh_requested());
+    enqueue(&mailbox, &request(&mailbox.run));
+    assert!(mailbox.refresh_requested());
+    let mut submission = mailbox.take(&head(), &budget).unwrap().unwrap();
+    assert!(submission.inputs().0.is_some());
+    assert!(!mailbox.refresh_requested());
+}
+
+fn claim_key(member: u8) -> [u8; crate::fund_spend::VERIFYING_KEY_BYTES] {
+    *libcrux_ml_dsa::ml_dsa_65::generate_key_pair([80 + member; 32])
+        .verification_key
+        .as_ref()
+}
+
+fn signed_test_claims(
+    network: Hash,
+    height: u64,
+    wallet: &crate::wallet::Wallet,
+    count: u8,
+) -> Vec<Value> {
+    use crate::eng2_operations::{execute, sign_claim};
+    use zeroize::Zeroizing;
+
+    let network_hex = crate::local::hex(&network);
+    let destination_hex = crate::local::hex(&crate::eng2_governance::canonical_address(
+        &wallet.address(),
+    ));
+    (0..count)
+        .map(|account| {
+            let seed = Zeroizing::new([80 + account; 32]);
+            let key = claim_key(account);
+            let input = json!({
+                "operation":"claim-prepare","network":network_hex,"height":height.to_string(),"member":account,
+                "amount_atoms":"1","counter":"0","destination_hex":destination_hex,
+                "authority_hex":crate::local::hex(&key),"rseed_hex":crate::local::hex(&[0; 48]),
+            });
+            let prepare = execute(&serde_json::to_vec(&input).unwrap()).unwrap();
+            let request = json!({
+                "operation":"claim-sign","claim_hex":prepare["claim_hex"],
+                "confirmed_digest":prepare["review_digest"],
+            });
+            sign_claim(
+                &serde_json::to_vec(&request).unwrap(),
+                network,
+                key,
+                seed,
+            )
+            .unwrap()["claim_hex"]
+                .clone()
+        })
+        .collect()
+}
+
+#[test]
+fn eight_signed_claims_attach_to_the_template_and_nine_are_rejected() {
+    use crate::eng2::body::Body;
+    use zeroize::Zeroizing;
+
+    let directory = Directory::new();
+    let mailbox = mailbox(&directory);
+    let budget = p2p::Budget::new(64 * 1024 * 1024);
+    let head = head();
+    let wallet =
+        crate::wallet::Wallet::from_seed(head.network, Zeroizing::new([71; 32]), 0).unwrap();
+    let claims = signed_test_claims(head.network, 10, &wallet, 9);
+    let mut request = request(&mailbox.run);
+    request["bundle"]["operations"]["governance"] = json!([]);
+    request["bundle"]["operations"]["fund_claims"] = json!(&claims[..8]);
+    enqueue(&mailbox, &request);
+    let mut submission = mailbox.take(&head, &budget).unwrap().unwrap();
+    let (operations, issuances) = submission.inputs();
+    assert!(issuances.is_empty());
+    let mut body = Body {
+        network: head.network,
+        height: 10,
+        profile: [1; 32],
+        transactions: vec![],
+        reward_mode: crate::wire::RewardMode::Voyager,
+        rewards: vec![],
+        fee_output: crate::eng2::execution::legacy_fee_output(),
+        fund_claims: vec![],
+        governance: vec![],
+        issuances: vec![],
+        settlement_proof: vec![],
+    };
+    operations.unwrap().attach_to(&mut body).unwrap();
+    let attached: Vec<_> = body
+        .fund_claims
+        .iter()
+        .map(|claim| json!(crate::local::hex(&claim.encode())))
+        .collect();
+    assert_eq!(attached, claims[..8]);
+    drop(submission);
+
+    request["bundle"]["operations"]["fund_claims"] = json!(claims);
+    enqueue(&mailbox, &request);
+    assert!(mailbox.take(&head, &budget).unwrap().is_none());
+    assert_eq!(
+        result(&directory.0, &mailbox.run).unwrap()["outcome"],
+        "request_rejected"
+    );
+}
+
 #[test]
 fn run_parent_height_context_reject_without_rewriting_public_signatures() {
     let directory = Directory::new();
@@ -389,4 +518,62 @@ fn normal_owner_query_contention_recovers_and_unresponsive_lock_is_bounded() {
     assert!(started.elapsed() < Duration::from_secs(3));
     drop(held);
     assert!(files.lock().is_ok());
+}
+
+#[test]
+fn interrupted_enqueue_releases_only_an_empty_queued_slot() {
+    let directory = Directory::new();
+    let state = crate::eng2::snapshot::tests::bootstrap();
+    let genesis = Genesis::seal(
+        state.chain.config.clone(),
+        state.governance.clone(),
+        crate::eng2::genesis::FeeMode::LegacyMiner,
+    )
+    .unwrap();
+    directory.write("genesis.bin", &genesis.encode().unwrap());
+    directory.write("public.json", &serde_json::to_vec(&bundle()).unwrap());
+    let run = "a".repeat(64);
+    let parent = crate::local::hex(&[3; 32]);
+    let expected = crate::local::hex(&genesis.id());
+    let network = genesis.config().network;
+    let mailbox = Mailbox::open(&directory.0, &run, network, genesis.id()).unwrap();
+    let status = json!({"schema_version":2,"run_id":run,"tip":parent,"height":9,
+        "network_id":crate::local::hex(&network),"genesis_id":expected,
+        "mining_enabled":true,"ready":true,"phase":"mining","updated_unix_ms":unix_ms().unwrap()});
+    service::atomic_json(&directory.0.join(service::STATUS_FILE), &status).unwrap();
+    let public = directory.0.join("public.json");
+    let submit = || super::submit(&directory.0, &public, &run, &parent, "10", &expected);
+    let read_result = || result(&directory.0, &run).unwrap();
+
+    // Persist the exact orphan left by a failure before the request rename.
+    let orphan_id = "b".repeat(64);
+    {
+        let _lock = mailbox.files.lock().unwrap();
+        mailbox
+            .write_result(&orphan_id, &run, 10, "queued", None)
+            .unwrap();
+    }
+    let interrupted = read_result();
+    assert_eq!(interrupted["outcome"], "interrupted");
+    assert_eq!(interrupted["request_id"], orphan_id);
+    assert!(interrupted["block_id"].is_null());
+
+    // A visible request may have reached the directory before a failed sync.
+    // It remains active. The caller must reconcile rather than overwrite it.
+    let queued = submit().unwrap();
+    assert_eq!(read_result(), queued);
+    assert!(submit().is_err());
+
+    // Consumption can leave just the preparing result. The miner may still
+    // have work in flight, so an absent request cannot clear that stage.
+    let actual_head = Head {
+        genesis: genesis.id(),
+        ..head()
+    };
+    let budget = p2p::Budget::new(64 * 1024 * 1024);
+    let active = mailbox.take(&actual_head, &budget).unwrap().unwrap();
+    assert!(!mailbox.files.present(REQUEST, MAX_REQUEST_BYTES).unwrap());
+    assert_eq!(read_result()["outcome"], "preparing");
+    assert!(submit().is_err());
+    drop(active);
 }

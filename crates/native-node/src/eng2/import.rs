@@ -19,7 +19,7 @@ use native::{
 };
 use std::collections::BTreeSet;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[derive(Clone, Copy)]
 pub struct Policy {

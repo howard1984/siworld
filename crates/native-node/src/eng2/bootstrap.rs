@@ -16,6 +16,8 @@ const FIXED: usize = 8 + 4 * 32 + 8 + 32 + 64 + 8 + 32 + 4;
 pub const MAX_MANIFEST_BYTES: usize = FIXED + MAX_CHECKPOINT_PACKET_BYTES + 32;
 /// One artifact slice fits one ordinary bounded control response.
 pub const MAX_CHUNK_BYTES: usize = p2p::MAX_CONTROL_BYTES - 160;
+/// Ordinary bootstrap rounds have eighteen requests, one reserved for the tip notice.
+pub(super) const HEADER_BATCH_SIZE: usize = 17;
 const _: () = assert!(MAX_MANIFEST_BYTES < p2p::MAX_CONTROL_BYTES - 1);
 pub mod cache;
 pub mod client;
@@ -167,6 +169,7 @@ pub struct Provider {
     manifest: Manifest,
     encoded: Vec<u8>,
     snapshot: Vec<u8>,
+    maximum_head: Option<u64>,
     _reservation: p2p::Reservation,
 }
 impl Provider {
@@ -175,6 +178,25 @@ impl Provider {
         certified: &CertifiedCheckpoint,
         limits: ImportLimits,
         budget: &p2p::Budget,
+    ) -> Result<Self, String> {
+        Self::capture_inner(store, certified, limits, budget, false)
+    }
+
+    pub(crate) fn capture_for_mesh(
+        store: &Store,
+        certified: &CertifiedCheckpoint,
+        limits: ImportLimits,
+        budget: &p2p::Budget,
+    ) -> Result<Self, String> {
+        Self::capture_inner(store, certified, limits, budget, true)
+    }
+
+    fn capture_inner(
+        store: &Store,
+        certified: &CertifiedCheckpoint,
+        limits: ImportLimits,
+        budget: &p2p::Budget,
+        fixed_tip: bool,
     ) -> Result<Self, String> {
         certified.check_current(store)?;
         let engine = store.engine();
@@ -199,7 +221,28 @@ impl Provider {
                 return Err("bootstrap permanent receipt prefix is not materialized".into());
             }
         }
-        for height in anchor + 1..=state.height() {
+        let tip_height = if fixed_tip {
+            certificate.statement.authorization_height
+        } else {
+            state.height()
+        };
+        let mut work = state.chain().cumulative_work;
+        let mut tip_id = state.tip();
+        if tip_height < state.height() {
+            // Independent providers of the same certificate advertise its
+            // authorization head, even when their current heights differ.
+            tip_id = store
+                .header(tip_height)?
+                .id()
+                .map_err(|_| "bootstrap authorization header is invalid")?;
+            for height in tip_height..state.height() {
+                let target = store.header(height + 1)?.target;
+                work = work
+                    .checked_sub(siworld_core::pow::block_work(&target))
+                    .ok_or("bootstrap authorization work underflow")?;
+            }
+        }
+        for height in anchor + 1..=tip_height {
             let length = store.block_size(height)?;
             let charge = length
                 .checked_mul(3)
@@ -229,9 +272,9 @@ impl Provider {
             genesis: engine.genesis().id(),
             rules: engine.genesis().rules_commitment(),
             profile: crate::proofs::protocol_profile_fingerprint(),
-            tip_height: state.height(),
-            tip_id: state.tip(),
-            cumulative_work: state.chain().cumulative_work,
+            tip_height,
+            tip_id,
+            cumulative_work: work,
             snapshot: Descriptor {
                 length: certified.snapshot_bytes().len() as u64,
                 digest: *blake3::hash(certified.snapshot_bytes()).as_bytes(),
@@ -248,6 +291,7 @@ impl Provider {
             manifest,
             encoded,
             snapshot: certified.snapshot_bytes().to_vec(),
+            maximum_head: fixed_tip.then(|| anchor.saturating_add(super::selection::TAIL_BLOCKS)),
             _reservation: reservation,
         })
     }
@@ -282,6 +326,7 @@ impl Provider {
         let statement = &self.manifest.certificate.statement;
         if genesis != self.manifest.genesis
             || height < self.manifest.tip_height
+            || self.maximum_head.is_some_and(|maximum| height > maximum)
             || roster_digest != statement.roster_digest
             || header_id(self.manifest.tip_height)? != self.manifest.tip_id
             || header_id(statement.checkpoint_height)? != statement.checkpoint_block
@@ -299,23 +344,24 @@ impl Provider {
         offset: u64,
         maximum: usize,
     ) -> Result<Option<Chunk>, String> {
+        self.chunk_checked(store, bundle, object, offset, maximum, None)
+    }
+
+    pub(crate) fn chunk_checked(
+        &self,
+        store: &Store,
+        bundle: Hash,
+        object: Object,
+        offset: u64,
+        maximum: usize,
+        expected: Option<Descriptor>,
+    ) -> Result<Option<Chunk>, String> {
         if bundle != self.manifest.bundle || maximum == 0 || maximum > MAX_CHUNK_BYTES {
             return Ok(None);
         }
         self.check_current(store)?;
         match object {
-            Object::Snapshot => {
-                let offset =
-                    usize::try_from(offset).map_err(|_| "bootstrap offset exceeds range")?;
-                if offset >= self.snapshot.len() {
-                    return Ok(None);
-                }
-                let end = offset.saturating_add(maximum).min(self.snapshot.len());
-                Ok(Some(Chunk {
-                    descriptor: self.manifest.snapshot,
-                    bytes: self.snapshot[offset..end].to_vec(),
-                }))
-            }
+            Object::Snapshot => self.snapshot_chunk(offset, maximum, expected),
             Object::Receipt { height, id } => {
                 if height == 0
                     || height > self.manifest.checkpoint_height()
@@ -327,9 +373,30 @@ impl Provider {
                 {
                     return Ok(None);
                 }
-                store.permanent_receipt_chunk(height, offset, maximum)
+                store.permanent_receipt_chunk(height, offset, maximum, expected)
             }
         }
+    }
+
+    fn snapshot_chunk(
+        &self,
+        offset: u64,
+        maximum: usize,
+        expected: Option<Descriptor>,
+    ) -> Result<Option<Chunk>, String> {
+        let descriptor = self.manifest.snapshot;
+        if expected.is_some_and(|expected| expected != descriptor) {
+            return Ok(None);
+        }
+        let offset = usize::try_from(offset).map_err(|_| "bootstrap offset exceeds range")?;
+        if offset >= self.snapshot.len() {
+            return Ok(None);
+        }
+        let end = offset.saturating_add(maximum).min(self.snapshot.len());
+        Ok(Some(Chunk {
+            descriptor,
+            bytes: self.snapshot[offset..end].to_vec(),
+        }))
     }
 }
 

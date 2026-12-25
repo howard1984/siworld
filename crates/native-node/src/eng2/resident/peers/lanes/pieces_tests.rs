@@ -1,6 +1,4 @@
 use super::*;
-use std::net::Ipv4Addr;
-use std::net::SocketAddr;
 use std::{os::unix::net::UnixStream, path::PathBuf, thread};
 struct Fixture {
     shared: Arc<Shared>,
@@ -121,9 +119,18 @@ fn fixture_with_profile(
     };
     let config = config::Configuration {
         mesh_limits: None,
+        mesh_upload_budget: Default::default(),
         mesh_legacy_compatibility: false,
+        mesh_pinned_only: false,
         mesh_advertise: None,
+        mesh_port_mapping: false,
         mesh_port_mapping_gateway: None,
+        mesh_hole_punching: false,
+        mesh_peer_scoring: false,
+        #[cfg(unix)]
+        directory_anchor: None,
+        #[cfg(unix)]
+        directory_lookup_socket: None,
         mesh_routes: Default::default(),
         role,
         proof_retention: None,
@@ -136,7 +143,7 @@ fn fixture_with_profile(
         peers: peers
             .into_iter()
             .map(|expected| config::Destination {
-                endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+                endpoint: "127.0.0.1:1".parse().unwrap(),
                 dial: false,
                 mesh_seed: false,
                 checkpoint_reference: false,
@@ -161,6 +168,7 @@ fn fixture_with_profile(
     let connection = network.connected(remote).unwrap();
     network.admit_lane(remote, Lane::Bodies).unwrap();
     let shared = Arc::new(Shared {
+        staged_mining: Default::default(),
         transfers: transfers::Transfers::new(&config, &budget).unwrap(),
         relay: relay::Relay::new(&config, driver.engine().body_policy(), &budget).unwrap(),
         bodies: body_admission::Queue::default(),
@@ -179,12 +187,14 @@ fn fixture_with_profile(
         cancel: p2p::Cancellation::default(),
         network,
         production: Mutex::new(ProductionStatus::default()),
+        mining_policy: None,
         checkpoint_observer: Mutex::new(
             crate::eng2::checkpoint_observer::Observer::new(&budget).unwrap(),
         ),
         legacy_checkpoint_peers: Default::default(),
         budget: budget.clone(),
         _pool_charge: budget.reserve(2 * crate::pool::MAX_BYTES).unwrap(),
+        directory: None,
         operations: None,
         mailbox: Arc::new(CheckpointMailbox::new(budget)),
     });
@@ -204,7 +214,7 @@ fn fixture_with_profile(
 
 #[test]
 fn live_tip_session_can_join_an_offer_transfer_without_an_extra_descriptor() {
-    let source = fixture(p2p::Role::Miner, p2p::Role::Validator, 2);
+    let source = fixture_with_sources(p2p::Role::Miner, p2p::Role::Validator, 2, None, &[4]);
     let receiver = fixture_with_sources(p2p::Role::Validator, p2p::Role::Miner, 1, None, &[3]);
     let header = produced(&source, 25);
     let id = header.id().unwrap();
@@ -226,11 +236,11 @@ fn live_tip_session_can_join_an_offer_transfer_without_an_extra_descriptor() {
         assert!(offer(&mut source_peer, &source_shared, 3).unwrap());
         source_peer.finish_round(3).unwrap();
         let mut incoming = 1;
-        super::super::serve_turn(&mut source_peer, &source_shared, &mut incoming).unwrap();
+        serve_turn(&mut source_peer, &source_shared, &mut incoming).unwrap();
     });
     let mut incoming = 1;
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
     let (a, b) = UnixStream::pair().unwrap();
     a.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut alternate_peer = Peer::new(
@@ -245,7 +255,15 @@ fn live_tip_session_can_join_an_offer_transfer_without_an_extra_descriptor() {
         receiver.shared.headers.body_policy(),
     )
     .unwrap();
-    let mut alternate_server = peer(b, &source, p2p::Role::Validator);
+    let other_receiver =
+        p2p::test_support::expected(source.genesis.peer_binding(), [4; 32]).fingerprint();
+    let _other_connection = source.shared.network.connected(other_receiver).unwrap();
+    source
+        .shared
+        .network
+        .admit_lane(other_receiver, Lane::Bodies)
+        .unwrap();
+    let mut alternate_server = peer_as(b, &source, other_receiver, p2p::Role::Validator);
     assert!(!pull_batch(&mut alternate_peer, &receiver.shared, 2).unwrap());
     receiver
         .shared
@@ -261,7 +279,7 @@ fn live_tip_session_can_join_an_offer_transfer_without_an_extra_descriptor() {
     let source_shared = source.shared.clone();
     let second = thread::spawn(move || {
         let mut incoming = 1;
-        super::super::serve_turn(&mut alternate_server, &source_shared, &mut incoming).unwrap();
+        serve_turn(&mut alternate_server, &source_shared, &mut incoming).unwrap();
         super::super::receive_turn(
             &mut alternate_server,
             &mut incoming,
@@ -273,7 +291,7 @@ fn live_tip_session_can_join_an_offer_transfer_without_an_extra_descriptor() {
             },
         )
         .unwrap();
-        super::super::serve_turn(&mut alternate_server, &source_shared, &mut incoming).unwrap();
+        serve_turn(&mut alternate_server, &source_shared, &mut incoming).unwrap();
     });
     assert!(alternate_peer.probe_propagation(2).unwrap());
     alternate_peer.finish_round(2).unwrap();
@@ -299,6 +317,20 @@ fn live_tip_session_can_join_an_offer_transfer_without_an_extra_descriptor() {
     });
     worker.join().unwrap();
     second.join().unwrap();
+    {
+        let job = receiver.shared.transfers.test_job(id);
+        let transfer = job.transfer.lock().unwrap();
+        let from_first = transfer.source_bytes(receiver.remote).unwrap();
+        let from_second = transfer.source_bytes(alternate).unwrap();
+        let first = from_first.contribution.unwrap();
+        let second = from_second.contribution.unwrap();
+        assert!(first.count > 0 && second.count > 0);
+        assert_eq!(first.count + second.count, transfer.piece_count());
+        assert_eq!(
+            from_first.authenticated_body_bytes + from_second.authenticated_body_bytes,
+            transfer.body_bytes() as u64
+        );
+    }
     assert_eq!(
         receiver.shared.budget.body_registry_diagnostic()["window_queries"],
         3
@@ -314,7 +346,412 @@ fn live_tip_session_can_join_an_offer_transfer_without_an_extra_descriptor() {
     std::fs::remove_dir_all(source.directory).unwrap();
     std::fs::remove_dir_all(receiver.directory).unwrap();
 }
+#[test]
+fn ordinary_bodies_requalify_and_reserve_distinct_ranges_under_one_ledger() {
+    use crate::eng2::resident::transfers::BodyLaneSource;
+
+    let source = fixture(p2p::Role::Miner, p2p::Role::Validator, 2);
+    let receiver = fixture(p2p::Role::Validator, p2p::Role::Miner, 1);
+    let header = produced(&source, 25);
+    let id = header.id().unwrap();
+    let primary = [21; 32];
+    let alternate = [22; 32];
+    let replacement = [23; 32];
+    let network = &receiver.shared.network;
+    let headers = &receiver.shared.headers;
+    let transfers = &receiver.shared.transfers;
+    let register_lane = |lane: BodyLaneSource, generation| {
+        let connection = network.admit_session(lane.peer, false, true).unwrap();
+        network
+            .register_lane_features(lane.peer, generation, 0, true)
+            .unwrap();
+        assert!(
+            network
+                .admit_lane(lane.peer, Lane::Bodies)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            network
+                .register_body_session(lane.peer, generation, lane.session)
+                .unwrap()
+        );
+        connection
+    };
+    let snapshot = || {
+        let sessions = network.ordinary_body_sessions().unwrap();
+        let connected = sessions
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        (sessions, connected)
+    };
+
+    let (a, b) = UnixStream::pair().unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut input = Peer::new(
+        p2p::Session::from_test_peer_channel(
+            a,
+            receiver.genesis.peer_binding(),
+            receiver.shared.budget.clone(),
+            primary,
+            p2p::Role::Miner,
+        ),
+        &receiver.genesis,
+        headers.body_policy(),
+    )
+    .unwrap();
+    let mut output = peer(b, &source, p2p::Role::Validator);
+    let source_shared = source.shared.clone();
+    let server = thread::spawn(move || {
+        let mut incoming = 1;
+        serve_turn(&mut output, &source_shared, &mut incoming).unwrap();
+        serve_turn(&mut output, &source_shared, &mut incoming).unwrap();
+    });
+    assert!(input.probe_propagation(2).unwrap());
+    input.finish_round(2).unwrap();
+    let first = BodyLaneSource {
+        peer: primary,
+        session: input.propagation_session_id(),
+        ordinary_generation: Some(1),
+    };
+    let second = BodyLaneSource {
+        peer: alternate,
+        session: u64::MAX - 3,
+        ordinary_generation: Some(2),
+    };
+    let new_session = BodyLaneSource {
+        session: second.session + 1,
+        ordinary_generation: Some(3),
+        ..second
+    };
+    let primary_connection = register_lane(first, 1);
+    assert_eq!(
+        network
+            .current_body_source(primary, first.session, true)
+            .unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        network
+            .current_body_source(primary, first.session, false)
+            .unwrap(),
+        None
+    );
+    let pinned_session = 4000;
+    network
+        .register_lane_features(receiver.remote, 9, 0, true)
+        .unwrap();
+    assert!(
+        network
+            .register_body_session(receiver.remote, 9, pinned_session)
+            .unwrap()
+    );
+    assert_eq!(
+        network
+            .current_body_source(receiver.remote, pinned_session, false)
+            .unwrap(),
+        Some(BodyLaneSource {
+            peer: receiver.remote,
+            session: pinned_session,
+            ordinary_generation: None
+        }),
+    );
+    let alternate_connection = register_lane(second, 2);
+    let (_, connected) = snapshot();
+    assert_eq!(
+        connected,
+        std::collections::BTreeSet::from([primary, alternate])
+    );
+    assert!(!connected.contains(&receiver.remote));
+
+    let tip = |lane: BodyLaneSource, block| {
+        headers
+            .observe_body_lane_tip(
+                lane.peer,
+                lane.session,
+                header.height,
+                block,
+                true,
+                p2p::Role::Miner,
+            )
+            .unwrap();
+    };
+    assert!(headers.offer(header.clone(), primary).unwrap());
+    tip(first, id);
+    tip(second, id);
+    let download = headers
+        .download_preferred(primary, p2p::BodyMode::Pieces, Some(id), &connected)
+        .unwrap()
+        .unwrap();
+    let mut ledger = transfers
+        .ledger(
+            &header,
+            &download.deadline,
+            headers.body_policy().max_body_bytes,
+            first,
+        )
+        .unwrap();
+    let metadata = input
+        .fetch_propagation_metadata_at(3, &header, &mut ledger, download.ownership().unwrap())
+        .unwrap();
+    input.finish_round(3).unwrap();
+    server.join().unwrap();
+    let job = transfers
+        .insert(download, metadata, ledger, None, first, &receiver.shared)
+        .unwrap();
+
+    let batch = |source| {
+        let (sessions, connected) = snapshot();
+        transfers
+            .batch(source, headers, &connected, &sessions)
+            .unwrap()
+    };
+    drop(alternate_connection);
+    let new_connection = network.admit_session(alternate, false, true).unwrap();
+    network
+        .register_lane_features(alternate, 3, 0, true)
+        .unwrap();
+    // The old lane has not torn down yet, but its parent generation is gone.
+    assert!(!snapshot().0.contains_key(&alternate));
+    assert!(batch(second).is_none());
+    assert_eq!(
+        network
+            .current_body_source(alternate, second.session, true)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        network
+            .current_body_source(alternate, second.session, false)
+            .unwrap(),
+        None
+    );
+    assert!(
+        network
+            .register_body_session(alternate, 3, new_session.session)
+            .unwrap()
+    );
+    assert!(batch(new_session).is_none());
+    tip(new_session, [100; 32]);
+    assert!(batch(new_session).is_none());
+    tip(new_session, id);
+    headers.forget_body_tip(alternate, second.session);
+    assert!(batch(second).is_none());
+
+    let start = std::sync::Barrier::new(2);
+    let (a, b) = thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            start.wait();
+            batch(first).unwrap()
+        });
+        start.wait();
+        let second = batch(new_session).unwrap();
+        (first.join().unwrap(), second)
+    });
+    assert!(Arc::ptr_eq(&a.job, &b.job));
+    assert!(!a.requests.is_empty() && !b.requests.is_empty());
+    assert!(
+        a.requests
+            .iter()
+            .all(|left| b.requests.iter().all(|right| left.piece != right.piece))
+    );
+    assert!(
+        a.requests
+            .iter()
+            .chain(&b.requests)
+            .all(|piece| piece.block == id)
+    );
+    job.ownership.begin_query(primary).unwrap();
+    job.ownership.begin_query(alternate).unwrap();
+
+    {
+        let mut transfer = job.transfer.lock().unwrap();
+        transfer
+            .disconnected(alternate, 60, Instant::now())
+            .unwrap();
+        transfer.abandon_batch(alternate, b.requests[0].sequence, Instant::now());
+        let account = transfer.source_bytes(alternate).unwrap();
+        assert_eq!(
+            (account.queries, account.received, account.failures),
+            (1, 60, 1)
+        );
+    }
+    let renewed = BodyLaneSource {
+        session: new_session.session + 1,
+        ordinary_generation: Some(4),
+        ..new_session
+    };
+    network
+        .register_lane_features(alternate, 4, 0, true)
+        .unwrap();
+    assert!(
+        network
+            .register_body_session(alternate, 4, renewed.session)
+            .unwrap()
+    );
+    tip(renewed, id);
+    assert!(batch(renewed).is_none());
+    let third = BodyLaneSource {
+        peer: replacement,
+        session: renewed.session + 1,
+        ordinary_generation: Some(5),
+    };
+    let replacement_connection = register_lane(third, 5);
+    tip(third, id);
+    let retry = batch(third).unwrap();
+    assert!(retry.reassigned);
+    assert_eq!(
+        retry
+            .requests
+            .iter()
+            .map(|piece| piece.piece)
+            .collect::<Vec<_>>(),
+        b.requests
+            .iter()
+            .map(|piece| piece.piece)
+            .collect::<Vec<_>>(),
+    );
+    job.ownership.begin_query(replacement).unwrap();
+    let transfer = job.transfer.lock().unwrap();
+    assert_eq!(transfer.source_bytes(alternate).unwrap().received, 60);
+    assert_eq!(transfer.source_bytes(replacement).unwrap().received, 0);
+    assert_eq!(
+        receiver.shared.budget.body_registry_diagnostic()["window_queries"],
+        4
+    );
+    drop(transfer);
+    drop((
+        a,
+        b,
+        retry,
+        job,
+        input,
+        primary_connection,
+        new_connection,
+        replacement_connection,
+    ));
+    drop(source.shared);
+    drop(receiver.shared);
+    std::fs::remove_dir_all(source.directory).unwrap();
+    std::fs::remove_dir_all(receiver.directory).unwrap();
+}
+
+// Unit transports bypass lane_session, so bind their test channels explicitly.
+fn register_fixed_test_lane<S: std::io::Read + std::io::Write>(peer: &Peer<S>, shared: &Shared) {
+    let network = &shared.network;
+    let fingerprint = peer.peer();
+    let session = peer.propagation_session_id();
+    if network
+        .current_body_source(fingerprint, session, false)
+        .unwrap()
+        .is_some()
+    {
+        return;
+    }
+    assert!(network.lane_identities.contains(&fingerprint));
+    network
+        .register_lane_features(fingerprint, 1, 0, true)
+        .unwrap();
+    assert!(
+        network
+            .register_body_session(fingerprint, 1, session)
+            .unwrap()
+    );
+}
+
+fn serve_turn<S: std::io::Read + std::io::Write>(
+    peer: &mut Peer<S>,
+    shared: &Shared,
+    sequence: &mut u64,
+) -> Result<(), String> {
+    register_fixed_test_lane(peer, shared);
+    super::super::serve_turn(peer, shared, sequence)
+}
+
+fn pull_batch<S: std::io::Read + std::io::Write>(
+    peer: &mut Peer<S>,
+    shared: &Shared,
+    request: u64,
+) -> Result<bool, String> {
+    register_fixed_test_lane(peer, shared);
+    super::pull_batch(peer, shared, request)
+}
+
+#[test]
+fn body_request_received_after_its_parent_expires_sends_no_payload() {
+    struct DuringRead {
+        channel: UnixStream,
+        invalidate: Option<Box<dyn FnOnce()>>,
+    }
+    impl std::io::Read for DuringRead {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let count = std::io::Read::read(&mut self.channel, out)?;
+            if count != 0
+                && let Some(invalidate) = self.invalidate.take()
+            {
+                invalidate();
+            }
+            Ok(count)
+        }
+    }
+    impl std::io::Write for DuringRead {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            std::io::Write::write(&mut self.channel, bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            std::io::Write::flush(&mut self.channel)
+        }
+    }
+
+    let fixture = fixture(p2p::Role::Miner, p2p::Role::Validator, 2);
+    let header = produced(&fixture, 25);
+    let (client, server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut requester = peer(client, &fixture, p2p::Role::Miner);
+    let network = fixture.shared.network.clone();
+    let remote = fixture.remote;
+    let socket = DuringRead {
+        channel: server,
+        invalidate: Some(Box::new(move || {
+            network.register_lane_features(remote, 2, 0, true).unwrap()
+        })),
+    };
+    let mut provider = Peer::new(
+        p2p::Session::from_test_peer_channel(
+            socket,
+            fixture.genesis.peer_binding(),
+            fixture.shared.budget.clone(),
+            remote,
+            p2p::Role::Validator,
+        ),
+        &fixture.genesis,
+        fixture.shared.headers.body_policy(),
+    )
+    .unwrap();
+    register_fixed_test_lane(&provider, &fixture.shared);
+    assert!(super::super::body_lane_source(&provider, &fixture.shared).is_ok());
+    requester.request_body_for_test(2, &header).unwrap();
+    let mut sequence = 1;
+    let error =
+        super::super::serve_turn(&mut provider, &fixture.shared, &mut sequence).unwrap_err();
+    assert_eq!(error, "body lane authentication is no longer current");
+    assert_eq!(sequence, 1);
+    assert!(provider.application_totals().received > 0);
+    assert_eq!(provider.application_totals().sent, 0);
+    drop(provider);
+    drop(requester);
+    drop(fixture.shared);
+    std::fs::remove_dir_all(fixture.directory).unwrap();
+}
+
 fn peer(socket: UnixStream, fixture: &Fixture, role: p2p::Role) -> Peer<UnixStream> {
+    peer_as(socket, fixture, fixture.remote, role)
+}
+
+fn peer_as(socket: UnixStream, fixture: &Fixture, peer: Hash, role: p2p::Role) -> Peer<UnixStream> {
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -326,7 +763,7 @@ fn peer(socket: UnixStream, fixture: &Fixture, role: p2p::Role) -> Peer<UnixStre
             socket,
             fixture.genesis.peer_binding(),
             fixture.shared.budget.clone(),
-            fixture.remote,
+            peer,
             role,
         ),
         &fixture.genesis,
@@ -397,9 +834,9 @@ fn credited_stream_decodes_without_a_followup_query() {
         source_peer.finish_round(3).unwrap();
     });
     let mut incoming = 1;
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
     assert!(receiver_peer.propagation_streaming());
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
     assert_eq!(incoming, 3);
     worker.join().unwrap();
     {
@@ -481,10 +918,8 @@ fn a_produced_body_is_pushed_independently_to_three_pinned_services() {
             });
             scope.spawn(move || {
                 let mut incoming = 1;
-                super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming)
-                    .unwrap();
-                super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming)
-                    .unwrap();
+                serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+                serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
                 let job = receiver.shared.transfers.test_job(id);
                 let transfer = job.transfer.lock().unwrap();
                 assert_eq!(transfer.verified_bytes(), transfer.body_bytes());
@@ -617,8 +1052,8 @@ fn qualified_alternate_completes_a_stalled_push_without_waiting_for_its_tail() {
     let (finished, wait_finished) = std::sync::mpsc::sync_channel(1);
     let primary = thread::spawn(move || {
         let mut incoming = 1;
-        super::super::serve_turn(&mut input, &receiver_shared, &mut incoming).unwrap();
-        assert!(super::super::serve_turn(&mut input, &receiver_shared, &mut incoming).is_err());
+        serve_turn(&mut input, &receiver_shared, &mut incoming).unwrap();
+        assert!(serve_turn(&mut input, &receiver_shared, &mut incoming).is_err());
         finished.send(()).unwrap();
     });
     reached.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -650,8 +1085,8 @@ fn qualified_alternate_completes_a_stalled_push_without_waiting_for_its_tail() {
     let source_shared = source.shared.clone();
     let alt = thread::spawn(move || {
         let mut incoming = 1;
-        super::super::serve_turn(&mut alternate_sender, &source_shared, &mut incoming).unwrap();
-        super::super::serve_turn(&mut alternate_sender, &source_shared, &mut incoming).unwrap();
+        serve_turn(&mut alternate_sender, &source_shared, &mut incoming).unwrap();
+        serve_turn(&mut alternate_sender, &source_shared, &mut incoming).unwrap();
     });
     assert!(alternate_input.probe_propagation(2).unwrap());
     alternate_input.finish_round(2).unwrap();
@@ -748,8 +1183,8 @@ fn service_forwards_verified_pieces_before_the_upstream_tail_arrives() {
     let middle_shared = middle.shared.clone();
     let middle_worker = thread::spawn(move || {
         let mut incoming = 1;
-        super::super::serve_turn(&mut middle_input, &middle_shared, &mut incoming).unwrap();
-        super::super::serve_turn(&mut middle_input, &middle_shared, &mut incoming).unwrap();
+        serve_turn(&mut middle_input, &middle_shared, &mut incoming).unwrap();
+        serve_turn(&mut middle_input, &middle_shared, &mut incoming).unwrap();
     });
     reached.recv_timeout(Duration::from_secs(3)).unwrap();
     let wait = Instant::now() + Duration::from_secs(2);
@@ -784,10 +1219,8 @@ fn service_forwards_verified_pieces_before_the_upstream_tail_arrives() {
     let destination_shared = destination.shared.clone();
     let downstream = thread::spawn(move || {
         let mut incoming = 1;
-        super::super::serve_turn(&mut destination_peer, &destination_shared, &mut incoming)
-            .unwrap();
-        super::super::serve_turn(&mut destination_peer, &destination_shared, &mut incoming)
-            .unwrap();
+        serve_turn(&mut destination_peer, &destination_shared, &mut incoming).unwrap();
+        serve_turn(&mut destination_peer, &destination_shared, &mut incoming).unwrap();
     });
     let wait = Instant::now() + Duration::from_secs(2);
     while destination.shared.transfers.diagnostic()["active"] != 1 {
@@ -865,8 +1298,8 @@ fn check_discarded_forwarding(reject: bool) {
         source_peer.finish_round(3).unwrap();
     });
     let mut incoming = 1;
-    super::super::serve_turn(&mut middle_input, &middle.shared, &mut incoming).unwrap();
-    super::super::serve_turn(&mut middle_input, &middle.shared, &mut incoming).unwrap();
+    serve_turn(&mut middle_input, &middle.shared, &mut incoming).unwrap();
+    serve_turn(&mut middle_input, &middle.shared, &mut incoming).unwrap();
     upstream.join().unwrap();
     let encoded = {
         let job = middle.shared.transfers.test_job(header.id().unwrap());
@@ -907,12 +1340,8 @@ fn check_discarded_forwarding(reject: bool) {
     let destination_shared = destination.shared.clone();
     let downstream = thread::spawn(move || {
         let mut incoming = 1;
-        super::super::serve_turn(&mut destination_peer, &destination_shared, &mut incoming)
-            .unwrap();
-        assert!(
-            super::super::serve_turn(&mut destination_peer, &destination_shared, &mut incoming)
-                .is_err()
-        );
+        serve_turn(&mut destination_peer, &destination_shared, &mut incoming).unwrap();
+        assert!(serve_turn(&mut destination_peer, &destination_shared, &mut incoming).is_err());
     });
     reached.recv_timeout(Duration::from_secs(3)).unwrap();
     let blocked_at = Instant::now();
@@ -986,13 +1415,13 @@ fn miner_offer_and_service_batch_use_the_real_adapter_and_keep_outer_request() {
         assert!(offer(&mut source_peer, &source_shared, 3).unwrap());
         source_peer.finish_round(3).unwrap();
         let mut incoming = 1;
-        super::super::serve_turn(&mut source_peer, &source_shared, &mut incoming).unwrap();
+        serve_turn(&mut source_peer, &source_shared, &mut incoming).unwrap();
         assert_eq!(incoming, 2);
     });
     let mut incoming = 1;
-    super::super::serve_turn(&mut receiver_peer, &receiver_shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver_shared, &mut incoming).unwrap();
     assert_eq!(incoming, 2);
-    super::super::serve_turn(&mut receiver_peer, &receiver_shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver_shared, &mut incoming).unwrap();
     assert_eq!(incoming, 3);
     assert_eq!(receiver.shared.transfers.diagnostic()["active"], 1);
     assert!(pull_batch(&mut receiver_peer, &receiver_shared, 2).unwrap());
@@ -1030,17 +1459,21 @@ fn cancelled_candidate_keeps_its_claim_until_the_inflight_adapter_worker_release
         source_peer.finish_round(3).unwrap();
     });
     let mut incoming = 1;
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
     worker.join().unwrap();
     let batch = receiver
         .shared
         .transfers
         .batch(
-            receiver.remote,
-            receiver_peer.propagation_session_id(),
+            crate::eng2::resident::transfers::BodyLaneSource {
+                peer: receiver.remote,
+                session: receiver_peer.propagation_session_id(),
+                ordinary_generation: None,
+            },
             &receiver.shared.headers,
             &receiver.shared.network.body_sources().unwrap(),
+            &Default::default(),
         )
         .unwrap()
         .unwrap();
@@ -1189,11 +1622,11 @@ fn corrupt_disconnected_and_duplicate_sources_never_reach_the_admission_queue() 
             source_peer.finish_round(3).unwrap();
             armed.store(true, std::sync::atomic::Ordering::Release);
             let mut incoming = 1;
-            let _ = super::super::serve_turn(&mut source_peer, &source_shared, &mut incoming);
+            let _ = serve_turn(&mut source_peer, &source_shared, &mut incoming);
         });
         let mut incoming = 1;
-        super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
-        super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+        serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+        serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
         assert!(pull_batch(&mut receiver_peer, &receiver.shared, 2).is_err());
         drop(receiver_peer);
         worker.join().unwrap();
@@ -1253,10 +1686,8 @@ fn corrupted_disconnected_and_duplicate_stream_tails_are_never_decoded() {
             }
         });
         let mut incoming = 1;
-        super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
-        assert!(
-            super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).is_err()
-        );
+        serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+        assert!(serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).is_err());
         drop(receiver_peer);
         worker.join().unwrap();
         {
@@ -1307,8 +1738,8 @@ fn fixed_service_refuses_an_offer_from_a_role_outside_its_pinned_miner_policy() 
         source_peer.finish_round(3).unwrap();
     });
     let mut incoming = 1;
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
     worker.join().unwrap();
     assert_eq!(receiver.shared.transfers.diagnostic()["active"], 0);
     assert_eq!(receiver.shared.headers.active_downloads(), 0);
@@ -1354,7 +1785,7 @@ impl std::io::Write for SlowStream {
     }
 }
 #[test]
-fn a_slow_piece_socket_does_not_hold_the_registry_or_another_candidate() {
+fn parallel_piece_downloads_keep_sources_independent_until_each_body_is_verified() {
     let first = fixture(p2p::Role::Miner, p2p::Role::Validator, 2);
     let second = fixture(p2p::Role::Miner, p2p::Role::Validator, 2);
     let receiver = fixture(p2p::Role::Validator, p2p::Role::Miner, 1);
@@ -1402,11 +1833,11 @@ fn a_slow_piece_socket_does_not_hold_the_registry_or_another_candidate() {
         first_peer.finish_round(3).unwrap();
         armed.store(true, std::sync::atomic::Ordering::Release);
         let mut incoming = 1;
-        super::super::serve_turn(&mut first_peer, &first_shared, &mut incoming).unwrap();
+        serve_turn(&mut first_peer, &first_shared, &mut incoming).unwrap();
     });
     let mut incoming = 1;
-    super::super::serve_turn(&mut first_receiver, &receiver.shared, &mut incoming).unwrap();
-    super::super::serve_turn(&mut first_receiver, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut first_receiver, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut first_receiver, &receiver.shared, &mut incoming).unwrap();
     let receiving = receiver.shared.clone();
     let first_pull = thread::spawn(move || {
         assert!(pull_batch(&mut first_receiver, &receiving, 2).unwrap());
@@ -1420,11 +1851,11 @@ fn a_slow_piece_socket_does_not_hold_the_registry_or_another_candidate() {
         assert!(offer(&mut second_peer, &second_shared, 3).unwrap());
         second_peer.finish_round(3).unwrap();
         let mut incoming = 1;
-        super::super::serve_turn(&mut second_peer, &second_shared, &mut incoming).unwrap();
+        serve_turn(&mut second_peer, &second_shared, &mut incoming).unwrap();
     });
     let mut incoming = 1;
-    super::super::serve_turn(&mut second_receiver, &receiver.shared, &mut incoming).unwrap();
-    super::super::serve_turn(&mut second_receiver, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut second_receiver, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut second_receiver, &receiver.shared, &mut incoming).unwrap();
     assert!(pull_batch(&mut second_receiver, &receiver.shared, 2).unwrap());
     second_receiver.finish_round(2).unwrap();
     second_worker.join().unwrap();
@@ -1582,11 +2013,11 @@ fn joint_native_receipt_precedes_body_completion_and_owner_failure_invalidates_i
         source_peer.finish_round(3).unwrap();
         armed.store(true, std::sync::atomic::Ordering::Release);
         let mut incoming = 1;
-        super::super::serve_turn(&mut source_peer, &source_shared, &mut incoming).unwrap();
+        serve_turn(&mut source_peer, &source_shared, &mut incoming).unwrap();
     });
     let mut incoming = 1;
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
     let job = receiver.shared.transfers.test_job(header.id().unwrap());
     let pipeline = job.validation.as_ref().unwrap().clone();
     drop(job);
@@ -1688,11 +2119,11 @@ fn joint_native_busy_executor_does_not_block_reap_or_body_admission_queue() {
         assert!(offer(&mut source_peer, &source_shared, 3).unwrap());
         source_peer.finish_round(3).unwrap();
         let mut incoming = 1;
-        super::super::serve_turn(&mut source_peer, &source_shared, &mut incoming).unwrap();
+        serve_turn(&mut source_peer, &source_shared, &mut incoming).unwrap();
     });
     let mut incoming = 1;
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
     let job = receiver.shared.transfers.test_job(header.id().unwrap());
     let pipeline = job.validation.as_ref().unwrap().clone();
     drop(job);
@@ -1743,11 +2174,11 @@ fn queued_body_cannot_publish_after_its_original_scope_closes_while_waiting_for_
         assert!(offer(&mut source_peer, &source_shared, 3).unwrap());
         source_peer.finish_round(3).unwrap();
         let mut incoming = 1;
-        super::super::serve_turn(&mut source_peer, &source_shared, &mut incoming).unwrap();
+        serve_turn(&mut source_peer, &source_shared, &mut incoming).unwrap();
     });
     let mut incoming = 1;
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
-    super::super::serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
+    serve_turn(&mut receiver_peer, &receiver.shared, &mut incoming).unwrap();
     let job = receiver.shared.transfers.test_job(header.id().unwrap());
     let pipeline = job.validation.as_ref().unwrap().clone();
     drop(job);
@@ -2036,6 +2467,7 @@ fn native_tls_pull_one_waits_for_exact_tip_then_uses_real_metadata_and_batch() {
             source_shared.headers.body_policy(),
         )
         .unwrap();
+        register_fixed_test_lane(&peer, &source_shared);
         let mut incoming = 1;
         let mut tips = 0;
         for _ in 0..7 {
@@ -2056,7 +2488,8 @@ fn native_tls_pull_one_waits_for_exact_tip_then_uses_real_metadata_and_batch() {
                     }
                     crate::eng2::transport::Request::Propagation(message) => {
                         let received = peer.application_totals().received - before.received;
-                        serve(peer, &source_shared, request, message, received).unwrap();
+                        let source = super::super::body_lane_source(peer, &source_shared).unwrap();
+                        serve(peer, &source_shared, request, message, received, source).unwrap();
                     }
                     _ => panic!("unexpected body worker request"),
                 }
@@ -2083,6 +2516,18 @@ fn native_tls_pull_one_waits_for_exact_tip_then_uses_real_metadata_and_batch() {
     let mut peer = Peer::new(session, &genesis, receiver.shared.headers.body_policy()).unwrap();
     let mut outgoing = 1;
     let mut source_announced = false;
+    assert!(
+        super::super::pull_one(
+            &mut peer,
+            &receiver.shared,
+            &mut outgoing,
+            &mut source_announced
+        )
+        .is_err()
+    );
+    assert_eq!(outgoing, 1);
+    assert_eq!(receiver.shared.headers.active_downloads(), 0);
+    register_fixed_test_lane(&peer, &receiver.shared);
     for turn in 0..7 {
         super::super::pull_one(
             &mut peer,
@@ -2105,6 +2550,26 @@ fn native_tls_pull_one_waits_for_exact_tip_then_uses_real_metadata_and_batch() {
     assert_eq!(receiver.shared.transfers.diagnostic()["decoded"], 1);
     let ready = body_admission::test_take(&receiver.shared.bodies);
     assert_eq!(ready.download.header.id().unwrap(), header.id().unwrap());
+    assert_eq!(
+        receiver.shared.budget.body_registry_diagnostic()["window_queries"],
+        2
+    );
+    receiver
+        .shared
+        .network
+        .register_lane_features(receiver.remote, 2, 0, true)
+        .unwrap();
+    let previous_sequence = outgoing;
+    assert!(
+        super::super::pull_one(
+            &mut peer,
+            &receiver.shared,
+            &mut outgoing,
+            &mut source_announced
+        )
+        .is_err()
+    );
+    assert_eq!(outgoing, previous_sequence);
     assert_eq!(
         receiver.shared.budget.body_registry_diagnostic()["window_queries"],
         2

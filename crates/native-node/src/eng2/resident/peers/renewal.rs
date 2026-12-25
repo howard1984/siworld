@@ -1,7 +1,6 @@
 //! Replace an authenticated mesh transport at a complete exchange boundary.
 
 use super::*;
-use std::net::Ipv4Addr;
 
 const FRAME: u8 = 0x68;
 const REQUEST: u64 = 0;
@@ -173,6 +172,33 @@ pub(super) fn stage(
     Ok(())
 }
 
+/// Finish the ordinary renewal control phase without staging a replacement.
+pub(in crate::eng2) fn decline<S: std::io::Read + std::io::Write>(
+    transport: &mut Peer<S>,
+    cancel: &p2p::Cancellation,
+) -> Result<bool, p2p::Error> {
+    let deadline = p2p::Deadline::cancellable(transport.owner_wait(CONTROL_BUDGET), cancel.clone());
+    transport.send_owner_control_before(REQUEST, &[FRAME, 0], &deadline)?;
+    let (accepted, needed) = response(transport, &deadline)?;
+    if accepted {
+        return Err(p2p::Error::InvalidProtocol);
+    }
+    Ok(needed)
+}
+
+fn response<S: std::io::Read + std::io::Write>(
+    transport: &mut Peer<S>,
+    deadline: &p2p::Deadline,
+) -> Result<(bool, bool), p2p::Error> {
+    let (request, frame, _charge) = transport.receive_owner_control_before(deadline, 3)?;
+    match frame.as_slice() {
+        [FRAME, accepted @ 0..=1, needed @ 0..=1] if request == REQUEST => {
+            Ok((*accepted == 1, *needed == 1))
+        }
+        _ => Err(p2p::Error::InvalidProtocol),
+    }
+}
+
 /// The old transport acknowledges a unique candidate received on the new
 /// authenticated transport. Only a full round can reach this exchange.
 pub(super) fn exchange(
@@ -195,13 +221,7 @@ pub(super) fn exchange(
             2
         };
         transport.send_owner_control_before(REQUEST, &offer[..length], &deadline)?;
-        let (request, response, _charge) = transport.receive_owner_control_before(&deadline, 3)?;
-        let (accepted, needed) = match response.as_slice() {
-            [FRAME, accepted @ 0..=1, needed @ 0..=1] if request == REQUEST => {
-                (*accepted == 1, *needed == 1)
-            }
-            _ => return Err(p2p::Error::InvalidProtocol),
-        };
+        let (accepted, needed) = response(transport, &deadline)?;
         if accepted && dialer.candidate.is_none() {
             return Err(p2p::Error::InvalidProtocol);
         }
@@ -275,11 +295,21 @@ pub(super) fn install(
         .bind_mesh_uploads(network.mesh_uploads.clone(), shutdown.clone());
     candidate.transport.allow_inbound_lanes();
     candidate.transport.continue_observation(transport);
+    entry.lane_features = None;
     status.last_planned_renewal = Some((entry.diagnostic.ordinal, Instant::now()));
     status.planned_renewals = status.planned_renewals.saturating_add(1);
     drop(status);
     *transport = candidate.transport;
     Ok(())
+}
+
+#[cfg(test)]
+pub(in crate::eng2) fn respond_to_cold_test(transport: &mut Transport, network: &NetworkStatus) {
+    assert!(
+        exchange(transport, None, network, &p2p::Cancellation::default())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[cfg(all(test, unix))]
@@ -397,7 +427,7 @@ mod tests {
         };
         let server = connector(receiver);
         let client = connector(sender);
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = listener.local_addr().unwrap();
         let shutdown = p2p::Cancellation::default();

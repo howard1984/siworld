@@ -1,0 +1,20 @@
+[Unit]
+Description=SIWORLD miner
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+# Allow TCP 40201 in the firewall for inbound peers. See the package README.
+# Run siworld-miner config inbound off while stopped to keep it outbound-only.
+ExecStart=%h/.local/bin/siworld-miner start
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=300
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

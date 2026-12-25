@@ -25,6 +25,44 @@ impl VerifiedCheckpoint {
     }
 }
 impl Eng2LightState {
+    /// Check a claimed checkpoint before receipt replay. This is not
+    /// finality: the replay must still authenticate both blocks and the roster.
+    pub fn preflight_checkpoint(&self, bytes: &[u8]) -> Result<(Snapshot, Snapshot), String> {
+        let network = self.context.config().network;
+        let certificate =
+            Certificate::decode(bytes, network).map_err(|_| "eng2 checkpoint framing rejected")?;
+        let statement = &certificate.statement;
+        let roster = self
+            .genesis_governance
+            .as_ref()
+            .ok_or("eng2 genesis checkpoint roster unavailable")?
+            .active_roster();
+        if roster.epoch_sequence != statement.roster_sequence
+            || roster.digest(network) != statement.roster_digest
+            || roster.activated_height > statement.authorization_height
+            || statement.checkpoint_height == 0
+            || statement
+                .authorization_height
+                .checked_sub(statement.checkpoint_height)
+                .is_none_or(|depth| depth < REQUIRED_CHECKPOINT_DEPTH)
+        {
+            return Err("eng2 checkpoint preflight context rejected".into());
+        }
+        certificate
+            .check_signatures(roster.keys())
+            .map_err(|_| "eng2 checkpoint signatures rejected")?;
+        Ok((
+            Snapshot {
+                height: statement.checkpoint_height,
+                block_id: statement.checkpoint_block,
+            },
+            Snapshot {
+                height: statement.authorization_height,
+                block_id: statement.authorization_block,
+            },
+        ))
+    }
+
     pub fn checkpoint_replay_required(&self) -> bool {
         self.checkpoint_replay_required
     }
@@ -100,6 +138,34 @@ impl Eng2LightState {
             && inclusion.height <= floor.anchor.height
             && self.preserves_checkpoint(floor)
             && self.payment_inclusion_valid(inclusion.height, inclusion.block_id)
+    }
+
+    /// A preserved finality floor must cover either a different block at the
+    /// original anchor height or the entire block interval that could use it.
+    /// This checks the anchor only. The host must establish receipt-covered
+    /// absence of the original statement before making a recovery decision,
+    /// and must withhold that decision while checkpoint finality is paused.
+    pub fn checkpoint_rules_out_payment_anchor(
+        &self,
+        floor: VerifiedCheckpoint,
+        anchor: Snapshot,
+    ) -> bool {
+        if !self.preserves_checkpoint(floor) || anchor.height > floor.anchor.height {
+            return false;
+        }
+        let payment = PaymentAnchor {
+            network: self.context.config().network,
+            snapshot: anchor,
+        };
+        if payment
+            .last_possible_inclusion()
+            .is_some_and(|last| last <= floor.anchor.height)
+        {
+            return true;
+        }
+        self.header(anchor.height)
+            .and_then(|header| header.id().ok())
+            .is_some_and(|id| id != anchor.block_id)
     }
 
     /// Both views must have independently verified the relevant certificate

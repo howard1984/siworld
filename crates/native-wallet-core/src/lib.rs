@@ -4,9 +4,11 @@ pub mod address;
 pub mod cloud_vault;
 pub mod content_vault;
 pub mod identity;
+pub mod metadata;
 #[allow(dead_code)]
 #[path = "../../bench-multi-asset/src/multi_asset.rs"]
 mod native_hash;
+pub mod recipient;
 pub mod vault;
 
 pub fn network(text: &str) -> Result<[u8; 32], String> {

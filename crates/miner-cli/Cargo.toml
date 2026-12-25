@@ -1,0 +1,66 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "siworld-miner-cli"
+version = "0.1.5"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+description = "SIWORLD miner for Linux with an embedded validating node"
+
+[[bin]]
+name = "siworld-miner"
+path = "src/bin/siworld-miner.rs"
+required-features = ["linux-resident"]
+
+[features]
+default = ["network"]
+network = ["siworld-native-node/native-p2p"]
+linux-resident = ["siworld-native-node/linux-miner", "siworld-native-node/mesh-optional", "dep:bech32", "dep:blake3", "dep:rustix", "dep:serde", "dep:signal-hook", "dep:siworld-recipient-directory"]
+linux-updater = ["linux-resident", "dep:siworld-update-policy", "dep:ureq", "dep:tempfile", "rustix/rand", "dep:base64", "dep:ed25519-dalek", "dep:flate2", "dep:tar"]
+linux-update-production = ["linux-updater"]
+linux-update-fixture = ["linux-updater"]
+# Diagnostic build only: mining is rejected when the network feature is absent.
+portable-hash = ["siworld-native-node/portable-hash"]
+
+[dependencies]
+native = { package = "siworld-multi-asset-experiment", path = "../bench-multi-asset", default-features = false }
+siworld-native-node = { path = "../native-node" }
+siworld-native-wallet-core = { path = "../native-wallet-core" }
+siworld-miner-platform = { path = "../miner-platform" }
+serde_json = "1"
+sha2 = "=0.10.9"
+rpassword = "=7.4.0"
+zeroize = "1.9.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bech32 = { version = "=0.11.0", optional = true }
+blake3 = { version = "=1.8.7", optional = true }
+rustix = { version = "=1.1.5", features = ["event", "fs", "process", "termios"], optional = true }
+serde = { version = "=1.0.228", features = ["derive"], optional = true }
+siworld-recipient-directory = { path = "../recipient-directory", optional = true }
+siworld-update-policy = { path = "../update-policy", optional = true }
+tempfile = { version = "=3.27.0", optional = true }
+flate2 = { version = "=1.1.11", optional = true }
+tar = { version = "=0.4.46", default-features = false, optional = true }
+ureq = { version = "=3.4.0", default-features = false, features = ["rustls"], optional = true }
+signal-hook = { version = "=0.3.18", default-features = false, optional = true }
+
+[build-dependencies]
+base64 = { version = "=0.22.1", optional = true }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"], optional = true }
+serde_json = "1"
+sha2 = "=0.10.9"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+float_arithmetic = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+debug = false

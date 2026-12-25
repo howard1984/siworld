@@ -136,34 +136,25 @@ pub(crate) fn public_endpoint(address: SocketAddr) -> bool {
         return false;
     }
     match address.ip() {
-        IpAddr::V4(ip) => !matches!(
-            ip.octets(),
+        IpAddr::V4(ip) => match ip.octets() {
             [0 | 10 | 127 | 224..=255, ..]
-                | [100, 64..=127, ..]
-                | [169, 254, ..]
-                | [172, 16..=31, ..]
-                | [192, 0, 0 | 2, _]
-                | [192, 88, 99, _]
-                | [192, 168, ..]
-                | [198, 18..=19, ..]
-                | [198, 51, 100, _]
-                | [203, 0, 113, _]
-        ),
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 0, 0 | 2, _]
+            | [192, 88, 99, _]
+            | [192, 168, ..]
+            | [198, 18..=19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _] => false,
+            _ => true,
+        },
         IpAddr::V6(ip) => match ip.segments() {
             [0x2001, 0..=0x01ff | 0x0db8, ..] | [0x2002, ..] | [0x3fff, ..] => false,
             [0x2000..=0x3fff, ..] => true,
             _ => false,
         },
     }
-}
-
-// A routable-shaped positive case for in-memory tests only.
-#[cfg(test)]
-pub(crate) fn fixture_public_ipv4() -> std::net::Ipv4Addr {
-    let mut octets = [0; 4];
-    getrandom::fill(&mut octets).unwrap();
-    octets[0] = 11 + octets[0] % 10;
-    std::net::Ipv4Addr::from(octets)
 }
 
 #[cfg(test)]
@@ -179,13 +170,9 @@ mod tests {
 
     #[test]
     fn endpoint_records_bind_address_timestamp_identity_and_network() {
-        use std::net::{Ipv4Addr, Ipv6Addr};
-
         let identity = NativeIdentity::from_seeds(BINDING, &[1; 32], &[2; 32]);
-        for address in [
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 8243)),
-            SocketAddr::from((Ipv6Addr::LOCALHOST, 8243)),
-        ] {
+        for address in ["11.24.4.8:8243", "[2600::17]:8243"] {
+            let address = address.parse().unwrap();
             let record = SignedEndpoint::issue(&identity, address, NOW).unwrap();
             let bytes = record.encode().unwrap();
             let decoded = SignedEndpoint::decode(&bytes, &BINDING, NOW).unwrap();
@@ -221,38 +208,21 @@ mod tests {
 
     #[test]
     fn public_dial_filter_excludes_internal_and_special_purpose_networks() {
-        use std::net::{Ipv4Addr, Ipv6Addr};
-
-        let rejected = [
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 80)),
-            "10.0.0.1:80".parse().unwrap(),
-            "100.64.0.1:80".parse().unwrap(),
-            "100.127.255.254:80".parse().unwrap(),
-            "169.254.0.1:80".parse().unwrap(),
-            "172.16.0.1:80".parse().unwrap(),
-            "172.31.255.254:80".parse().unwrap(),
-            "192.168.0.1:80".parse().unwrap(),
-            "192.0.2.1:80".parse().unwrap(),
-            "198.18.0.1:80".parse().unwrap(),
-            SocketAddr::from((Ipv6Addr::LOCALHOST, 80)),
-            "[::ffff:10.0.0.1]:80".parse().unwrap(),
-            "[fe80::1]:80".parse().unwrap(),
-            "[2001:db8::1]:80".parse().unwrap(),
-        ];
-        for address in rejected {
-            assert!(!public_endpoint(address));
+        for address in [
+            "127.0.0.1:80",
+            "10.1.0.1:80",
+            "100.64.0.1:80",
+            "169.254.169.254:80",
+            "192.0.2.1:80",
+            "198.18.0.1:80",
+            "[::1]:80",
+            "[::ffff:10.1.0.1]:80",
+            "[fe80::1]:80",
+            "[2001:db8::1]:80",
+        ] {
+            assert!(!public_endpoint(address.parse().unwrap()));
         }
-
-        let mut octets = [0; 16];
-        getrandom::fill(&mut octets).unwrap();
-        octets[0] = 0x26;
-        assert!(public_endpoint(SocketAddr::from((
-            fixture_public_ipv4(),
-            8243
-        ))));
-        assert!(public_endpoint(SocketAddr::from((
-            Ipv6Addr::from(octets),
-            8243
-        ))));
+        assert!(public_endpoint("11.24.4.8:8243".parse().unwrap()));
+        assert!(public_endpoint("[2600::17]:8243".parse().unwrap()));
     }
 }

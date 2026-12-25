@@ -10,12 +10,20 @@ pub(super) struct Batch {
     pub(super) reassigned: bool,
 }
 const CAPACITY: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BodyLaneSource {
+    pub(super) peer: Hash,
+    pub(super) session: u64,
+    pub(super) ordinary_generation: Option<u64>,
+}
+
 pub(super) struct Job {
     pub(super) transfer: Arc<Mutex<Transfer>>,
     pub(super) ownership: p2p::BodyClaim,
     pub(super) download: header_lane::Download,
     pub(super) validation: Option<Arc<super::super::native_pipeline::Pipeline>>,
-    source_session: u64,
+    descriptor_source: BodyLaneSource,
     forwarded: Mutex<std::collections::BTreeSet<Hash>>,
     path: Vec<super::super::header::Header>,
     _charge: p2p::Reservation,
@@ -96,6 +104,7 @@ impl Transfers {
         header: &super::super::header::Header,
         deadline: &p2p::Deadline,
         maximum_body: usize,
+        source: BodyLaneSource,
     ) -> Result<DescriptorLedger, String> {
         let wire = super::super::transport::propagation::maximum_wire(maximum_body)
             .map_err(|_| "piece wire ceiling unavailable")?;
@@ -104,9 +113,14 @@ impl Transfers {
             .expires_at()
             .checked_duration_since(now)
             .ok_or("piece candidate expired")?;
+        let candidates = if source.ordinary_generation.is_some() {
+            std::slice::from_ref(&source.peer)
+        } else {
+            self.configured.as_slice()
+        };
         DescriptorLedger::new(
             header.id().map_err(|_| "piece header identity rejected")?,
-            &self.configured,
+            candidates,
             TransferLimits {
                 requests: 4,
                 wire_bytes: wire.checked_mul(4).ok_or("piece wire ceiling overflow")?,
@@ -169,7 +183,7 @@ impl Transfers {
         metadata: Metadata,
         ledger: DescriptorLedger,
         validation: Option<Arc<super::super::native_pipeline::Pipeline>>,
-        source_session: u64,
+        descriptor_source: BodyLaneSource,
         shared: &Shared,
     ) -> Result<Arc<Job>, String> {
         let path = shared.headers.path(&download.header)?;
@@ -196,7 +210,7 @@ impl Transfers {
             ownership,
             download,
             validation,
-            source_session,
+            descriptor_source,
             forwarded: Mutex::new(Default::default()),
             path,
             _charge: charge,
@@ -284,18 +298,30 @@ impl Transfers {
     }
     pub(super) fn batch(
         &self,
-        peer: Hash,
-        session: u64,
+        source: BodyLaneSource,
         headers: &header_lane::Hub,
         connected: &std::collections::BTreeSet<Hash>,
+        ordinary_sessions: &std::collections::BTreeMap<Hash, (u64, u64)>,
     ) -> Result<Option<Batch>, String> {
+        let peer = source.peer;
+        if !connected.contains(&peer)
+            || source.ordinary_generation.is_some_and(|generation| {
+                ordinary_sessions.get(&peer) != Some(&(generation, source.session))
+            })
+        {
+            return Ok(None);
+        }
         let jobs = self
             .jobs
             .lock()
             .map_err(|_| "piece job registry lock poisoned")?
             .clone();
         for job in jobs {
-            if job.ownership.deadline().check().is_err() || job.download.cancel.is_cancelled() {
+            if source.ordinary_generation.is_some()
+                != job.descriptor_source.ordinary_generation.is_some()
+                || job.ownership.deadline().check().is_err()
+                || job.download.cancel.is_cancelled()
+            {
                 continue;
             }
             let id = job
@@ -306,27 +332,54 @@ impl Transfers {
             if headers.waiting_for_source(peer, id)? {
                 continue;
             }
-            let holders = headers.piece_sources(id, peer, session, connected)?;
+            let holders = headers.qualified_piece_sources(id, connected, |holder, observed| {
+                if source.ordinary_generation.is_some() {
+                    ordinary_sessions
+                        .get(&holder)
+                        .is_some_and(|&(_, session)| session == observed)
+                } else {
+                    holder != peer || source.session == observed
+                }
+            })?;
             let mut transfer = job
                 .transfer
                 .lock()
                 .map_err(|_| "piece transfer lock poisoned")?;
-            if !(job.source_session == session && transfer.confirmed_source(peer)
-                || holders.contains(&peer))
-                || !job.ownership.can_query(peer, 1)
+            // An ordinary lane must qualify on its current tip and session
+            // even when this identity originally provided the descriptor.
+            let descriptor_session = source.ordinary_generation.is_none()
+                && job.descriptor_source.peer == peer
+                && job.descriptor_source.session == source.session
+                && transfer.confirmed_source(peer);
+            if !(descriptor_session || holders.contains(&peer)) || !job.ownership.can_query(peer, 1)
             {
                 continue;
             }
-            let maximum =
-                transfer.qualified_batch_capacity(peer, connected, &holders, &job.ownership);
-            if maximum == 0 {
-                continue;
-            }
-            let requests = match transfer.next_batch(peer, None, maximum, Instant::now()) {
-                Ok(requests) => requests,
-                Err(_) => continue,
+            let (requests, alternates) = if source.ordinary_generation.is_some() {
+                match transfer.reserve_ordinary_batch(
+                    peer,
+                    &holders,
+                    &job.ownership,
+                    Instant::now(),
+                ) {
+                    Ok(batch) => batch,
+                    Err(_) => continue,
+                }
+            } else {
+                let maximum =
+                    transfer.qualified_batch_capacity(peer, connected, &holders, &job.ownership);
+                if maximum == 0 {
+                    continue;
+                }
+                match transfer.next_batch(peer, None, maximum, Instant::now()) {
+                    Ok(requests) => {
+                        let alternates =
+                            transfer.unused_alternates(peer, connected, &holders, &job.ownership);
+                        (requests, alternates)
+                    }
+                    Err(_) => continue,
+                }
             };
-            let alternates = transfer.unused_alternates(peer, connected, &holders, &job.ownership);
             let reassigned = transfer.reassigns_piece(&requests);
             drop(transfer);
             if !requests.is_empty() {
@@ -377,7 +430,7 @@ impl Transfers {
                 ownership,
                 download,
                 validation,
-                source_session: _,
+                descriptor_source: _,
                 forwarded: _,
                 path,
                 _charge,

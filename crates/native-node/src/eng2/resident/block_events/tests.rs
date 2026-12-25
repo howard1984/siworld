@@ -59,7 +59,13 @@ impl Drop for Directory {
 fn event_types_keep_fixed_process_bindings_and_distinct_sequences() {
     let directory = Directory::new();
     let recorder = directory.recorder();
-    recorder.record(Kind::Produced, 7, Some([6; 32]), Some(123), "10".into());
+    recorder.record(
+        Kind::Produced { template: [8; 32] },
+        7,
+        Some([6; 32]),
+        Some(123),
+        "10".into(),
+    );
     recorder.record(Kind::Accepted, 7, Some([6; 32]), Some(124), "20".into());
     recorder.finish();
     let records = directory.records();
@@ -104,6 +110,7 @@ fn event_types_keep_fixed_process_bindings_and_distinct_sequences() {
                 "clock_calibration_measured",
                 "deduplication_key",
                 "produced_unix_ms",
+                "template_id",
                 "accepted_unix_ms",
             ]
             .contains(&key.as_str())
@@ -291,7 +298,8 @@ fn optional_header_and_template_events_do_not_claim_body_acceptance_or_measured_
     };
     recorder.header_qualified(&header);
     recorder.header_forwarded(&header);
-    recorder.template_ready(&header, std::time::Duration::from_micros(123));
+    let template = header.pow_seed().unwrap();
+    recorder.template_ready(&header, template, Duration::from_micros(123), None);
     recorder.finish();
     let records = directory.records();
     assert_eq!(records.len(), 5);
@@ -307,6 +315,50 @@ fn optional_header_and_template_events_do_not_claim_body_acceptance_or_measured_
         assert_eq!(event["clock_calibration_measured"], false);
         assert!(serde_json::to_vec(event).unwrap().len() < RECORD_BYTES);
     }
+}
+
+#[test]
+fn template_timing_binds_ready_and_first_hash_to_the_same_candidate() {
+    let directory = Directory::new();
+    let recorder = directory.recorder();
+    let header = Header {
+        network: [1; 32],
+        height: 2,
+        parent: [2; 32],
+        timestamp: 1,
+        target: [255; 32],
+        execution_commitment: [3; 32],
+        body_commitment: [4; 32],
+        nonce: 0,
+    };
+    let mut timing = TemplateTiming {
+        accepted_to_peer_ready_us: Some(1200),
+        prover_wait_us: 57,
+        ..Default::default()
+    };
+    let template = header.pow_seed().unwrap();
+    recorder.template_ready(&header, template, Duration::from_micros(123), Some(timing));
+    timing.prepare_work_to_first_hash_us = Some(91);
+    recorder.template_first_hash(&header, template, Instant::now(), timing);
+    recorder.finish();
+    let records = directory.records();
+    assert_eq!(records[1]["kind"], "native-template-ready");
+    assert_eq!(records[2]["kind"], "native-template-first-hash");
+    assert_eq!(records[1]["block_id"], records[2]["block_id"]);
+    assert_eq!(records[1]["template_id"], crate::local::hex(&template));
+    assert_eq!(records[1]["template_id"], records[2]["template_id"]);
+    assert_eq!(records[1]["parent_id"], records[2]["parent_id"]);
+    assert_eq!(
+        records[2]["template_timing_us"]["accepted_to_peer_ready_us"],
+        1200
+    );
+    assert_eq!(records[2]["template_timing_us"]["prover_wait_us"], 57);
+    assert!(records[1]["template_timing_us"]["prepare_work_to_first_hash_us"].is_null());
+    assert_eq!(
+        records[2]["template_timing_us"]["prepare_work_to_first_hash_us"],
+        91
+    );
+    assert!(serde_json::to_vec(&records[2]).unwrap().len() < RECORD_BYTES);
 }
 
 #[test]
@@ -412,11 +464,11 @@ fn direct_push_keeps_independent_destination_receipts_without_claiming_acceptanc
 
 #[test]
 fn piece_source_failure_and_completion_preserve_counters_under_the_original_record_cap() {
-    use crate::eng2::propagation::pipeline::SourceBytes;
+    use crate::eng2::propagation::pipeline::{PieceContribution, SourceBytes};
     let directory = Directory::new();
     let mut recorder = directory.recorder();
     recorder.binding.source = Some("a".repeat(40));
-    recorder.state.lock().unwrap().sequence = u64::MAX - 3;
+    recorder.state.lock().unwrap().sequence = u64::MAX - 4;
     let edge = recorder.started + std::time::Duration::from_secs(3600);
     let timing = FetchTiming {
         attempt: u64::MAX,
@@ -433,12 +485,23 @@ fn piece_source_failure_and_completion_preserve_counters_under_the_original_reco
         queries: u64::MAX,
         received: u64::MAX,
         authenticated_body_bytes: u64::MAX,
+        contribution: Some(PieceContribution {
+            minimum_index: 918,
+            maximum_index: 27_126,
+            count: 5_000,
+            first_verified_at: edge,
+            last_verified_at: edge + Duration::from_millis(1),
+        }),
         sent: u64::MAX,
         reserved_wire: u64::MAX,
         bad_pieces: u64::MAX,
         failures: u64::MAX,
     };
-    for outcome in ["incomplete_or_cancelled", "authenticated_body_decoded"] {
+    for outcome in [
+        "incomplete_or_cancelled",
+        "authenticated_body_decoded",
+        "authenticated_body_decoded",
+    ] {
         recorder.record(
             Kind::PieceSource {
                 source,
@@ -452,10 +515,14 @@ fn piece_source_failure_and_completion_preserve_counters_under_the_original_reco
         );
     }
     let records = directory.records();
-    assert_eq!(records.len(), 3, "{:?}", recorder.diagnostic());
+    assert_eq!(records.len(), 4, "{:?}", recorder.diagnostic());
     assert_ne!(
         records[1]["deduplication_key"],
         records[2]["deduplication_key"]
+    );
+    assert_eq!(
+        records[2]["deduplication_key"],
+        records[3]["deduplication_key"]
     );
     for record in &records[1..] {
         assert!(serde_json::to_vec(record).unwrap().len() < RECORD_BYTES);
@@ -467,6 +534,11 @@ fn piece_source_failure_and_completion_preserve_counters_under_the_original_reco
         assert_eq!(record["source_counters"]["unique_body_bytes"], u64::MAX);
         assert_eq!(record["native_acceptance_implied"], false);
         assert_eq!(record["transfer_times_ns"]["body"], "3600000000000");
+        assert_eq!(record["unique_piece_span"], json!([918, 27_126, 5_000]));
+        assert_eq!(
+            record["unique_piece_times_ns"],
+            json!(["3600000000000", "3600001000000"])
+        );
         assert!(
             !record
                 .as_object()
@@ -476,4 +548,55 @@ fn piece_source_failure_and_completion_preserve_counters_under_the_original_reco
         );
     }
     assert_eq!(recorder.diagnostic()["dropped_events"], 0);
+}
+
+#[test]
+fn piece_payload_records_bind_session_and_completed_io_under_cap() {
+    use crate::eng2::transport::propagation::PieceIo;
+
+    let directory = Directory::new();
+    let mut recorder = directory.recorder();
+    recorder.binding.source = Some("a".repeat(40));
+    let first = recorder.started + Duration::from_secs(1);
+    let last = first + Duration::from_millis(1);
+    for outbound in [false, true] {
+        recorder.record(
+            Kind::PieceIo {
+                peer: [55; 32],
+                session: u64::MAX,
+                parent_generation: Some(u64::MAX),
+                request: u64::MAX,
+                assigned: usize::MAX,
+                span: PieceIo {
+                    first_start: first - Duration::from_millis(1),
+                    first,
+                    last,
+                    minimum: usize::MAX - 1,
+                    maximum: usize::MAX,
+                    pieces: 2,
+                    bytes: 7_000,
+                },
+                outbound,
+            },
+            u64::MAX,
+            Some([255; 32]),
+            Some(u64::MAX),
+            u128::MAX.to_string(),
+        );
+    }
+    let records = directory.records();
+    assert_eq!(records.len(), 3, "{:?}", recorder.diagnostic());
+    assert_eq!(records[1]["kind"], "native-piece-payload-read");
+    assert_eq!(records[2]["kind"], "native-piece-payload-written");
+    for record in &records[1..] {
+        assert!(serde_json::to_vec(record).unwrap().len() < RECORD_BYTES);
+        assert_eq!(record["parent_generation"], u64::MAX);
+        assert_eq!(record["body_session_id"], u64::MAX);
+        assert_eq!(record["payload_first_call_ns"], "999000000");
+        assert_eq!(
+            record["payload_times_ns"],
+            json!(["1000000000", "1001000000"])
+        );
+        assert_eq!(record["payload_bytes"], 7_000);
+    }
 }

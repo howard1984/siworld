@@ -1,8 +1,8 @@
 //! Local discovery scheduling and promotion after an authenticated callback.
 
 use super::{
-    super::config, AddressBook, Routes, nonce, probe, receive_offer, request, respond, sample,
-    unix_now,
+    super::config, AddressBook, INTRODUCTION_TIMEOUT, REFERRAL_TIMEOUT, Routes,
+    negotiate_referrals, nonce, probe, receive_offer, request, respond, sample, unix_now,
 };
 use crate::{
     eng2::{
@@ -29,11 +29,13 @@ const NEIGHBOR_INTERVAL: Duration = Duration::from_secs(60);
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const CONFIRMATION_FRESHNESS: Duration = Duration::from_secs(5 * 60);
 const MAX_RECENT_OFFERS: usize = 1024;
+const LEGACY_REFERRAL_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const MAX_ANCHORS: usize = 2;
 
 pub(in crate::eng2::resident) enum Query {
     Introduction {
         address: SocketAddr,
+        published_address: SocketAddr,
         expected: p2p::ExpectedPeer,
     },
     Neighbor(SignedEndpoint),
@@ -57,12 +59,20 @@ struct State {
     list_batch: usize,
     list_interval: Duration,
     offer: Option<SignedEndpoint>,
-    mapped_endpoint: Option<(SocketAddr, Instant)>,
+    mapped_endpoint: Option<(
+        SocketAddr,
+        Instant,
+        super::super::mesh_port_mapping::Protocol,
+    )>,
+    mapping_failure: Option<&'static str>,
+    mapping_generation: u64,
     confirmed_at: Option<Instant>,
     recent_offers: BTreeMap<Hash, Instant>,
+    legacy_referrals: BTreeMap<Hash, Instant>,
     anchors: Vec<Hash>,
     next_neighbor: Instant,
     next_probe: Instant,
+    probe_turn: bool,
     next_save: Instant,
     dirty: bool,
     persisted: bool,
@@ -75,6 +85,7 @@ pub(in crate::eng2::resident) struct Discovery {
     binding: p2p::Binding,
     local: Hash,
     advertise: Option<SocketAddr>,
+    mapping_configured: bool,
     routes: Routes,
     built_in: BTreeMap<Hash, Seed>,
     state: Mutex<State>,
@@ -122,6 +133,7 @@ impl Discovery {
             binding,
             local: descriptor.fingerprint(),
             advertise: config.mesh_advertise,
+            mapping_configured: config.mesh_port_mapping,
             routes,
             built_in: seeds.clone(),
             state: Mutex::new(State {
@@ -135,11 +147,15 @@ impl Discovery {
                 )),
                 offer: None,
                 mapped_endpoint: None,
+                mapping_failure: None,
+                mapping_generation: 0,
                 confirmed_at: None,
                 recent_offers: BTreeMap::new(),
+                legacy_referrals: BTreeMap::new(),
                 anchors,
                 next_neighbor: now,
                 next_probe: now,
+                probe_turn: false,
                 next_save: now,
                 dirty: true,
                 persisted: false,
@@ -295,6 +311,11 @@ impl Discovery {
         connected: &BTreeSet<Hash>,
     ) -> Result<Option<Query>, String> {
         let mut state = self.lock()?;
+        if state.probe_turn
+            && let Some(probe) = state.schedule_probe(now, self.local)?
+        {
+            return Ok(Some(probe));
+        }
         let due_seed = state
             .seeds
             .iter()
@@ -305,10 +326,13 @@ impl Discovery {
             .map(|(id, _)| *id);
         if let Some(seed) = due_seed.and_then(|id| state.seeds.get_mut(&id)) {
             seed.retry_at = now + SEED_INTERVAL;
-            return Ok(Some(Query::Introduction {
+            let query = Query::Introduction {
                 address: seed.address,
+                published_address: seed.published_address,
                 expected: seed.expected.clone(),
-            }));
+            };
+            state.probe_turn = true;
+            return Ok(Some(query));
         }
         if now >= state.next_neighbor {
             state.next_neighbor = now + NEIGHBOR_INTERVAL;
@@ -324,19 +348,22 @@ impl Discovery {
                 .min_by_key(|(id, _)| *blake3::keyed_hash(&draw, id.as_slice()).as_bytes())
                 .map(|(_, record)| record.clone());
             if let Some(candidate) = candidate {
+                state.probe_turn = true;
                 return Ok(Some(Query::Neighbor(candidate)));
             }
         }
-        if now < state.next_probe || state.addresses.counts().1 == 0 {
-            return Ok(None);
-        }
-        let candidate = state
-            .addresses
-            .probe(&nonce()?, &BTreeSet::from([self.local]));
-        if candidate.is_some() {
-            state.next_probe = now + PROBE_INTERVAL;
-        }
-        Ok(candidate.map(Query::Probe))
+        state.schedule_probe(now, self.local)
+    }
+
+    pub(in crate::eng2::resident) fn pending_bootstrap_probe_wait(
+        &self,
+        now: Instant,
+    ) -> Result<Option<Duration>, String> {
+        let state = self.lock()?;
+        Ok(state
+            .next_probe
+            .checked_duration_since(now)
+            .filter(|wait| !wait.is_zero() && state.addresses.counts().1 != 0))
     }
 
     pub(in crate::eng2::resident) fn candidates(
@@ -413,30 +440,60 @@ impl Discovery {
 
     pub(in crate::eng2::resident) fn set_mapped_endpoint(
         &self,
-        mapping: Option<(SocketAddr, Instant)>,
+        mapping: Option<(
+            SocketAddr,
+            Instant,
+            super::super::mesh_port_mapping::Protocol,
+        )>,
+        failure: Option<&'static str>,
     ) -> Result<(), String> {
         let mut state = self.lock()?;
-        if state.mapped_endpoint.map(|(address, _)| address) != mapping.map(|(address, _)| address)
+        let now = Instant::now();
+        if state
+            .mapped_endpoint
+            .map(|(address, _, protocol)| (address, protocol))
+            != mapping.map(|(address, _, protocol)| (address, protocol))
+            || state
+                .mapped_endpoint
+                .is_some_and(|(_, until, _)| now >= until)
         {
+            state.mapping_generation = state.mapping_generation.wrapping_add(1);
             state.offer = None;
             state.confirmed_at = None;
-            state.next_neighbor = Instant::now();
+            state.next_neighbor = now;
             let next = state.next_neighbor;
             for seed in state.seeds.values_mut() {
                 seed.retry_at = next;
             }
         }
         state.mapped_endpoint = mapping;
+        state.mapping_failure = failure;
         Ok(())
     }
 
-    fn self_offer(&self) -> Result<Option<SignedEndpoint>, String> {
+    pub(in crate::eng2::resident) fn set_mapping_failure(
+        &self,
+        reason: Option<&'static str>,
+    ) -> Result<(), String> {
+        self.lock()?.mapping_failure = reason;
+        Ok(())
+    }
+
+    pub(in crate::eng2::resident) fn mapping_active(&self) -> bool {
+        self.lock().is_ok_and(|state| {
+            state.mapped_endpoint.is_some_and(|(address, until, _)| {
+                Instant::now() < until && self.routes.accepts_local(address)
+            })
+        })
+    }
+
+    fn self_offer(&self) -> Result<(Option<SignedEndpoint>, u64), String> {
         let mut state = self.lock()?;
-        let mapped = state
-            .mapped_endpoint
-            .filter(|(_, until)| Instant::now() < *until);
-        let Some(address) = self.advertise.or(mapped.map(|(address, _)| address)) else {
-            return Ok(None);
+        let mapped = state.mapped_endpoint.filter(|(address, until, _)| {
+            Instant::now() < *until && self.routes.accepts_local(*address)
+        });
+        let Some(address) = self.advertise.or(mapped.map(|(address, _, _)| address)) else {
+            return Ok((None, state.mapping_generation));
         };
         let now = unix_now()?;
         if state
@@ -449,7 +506,7 @@ impl Discovery {
                     .map_err(|_| "mesh local endpoint signing failed")?,
             );
         }
-        Ok(state.offer.clone())
+        Ok((state.offer.clone(), state.mapping_generation))
     }
 
     pub(in crate::eng2::resident) fn query(
@@ -459,34 +516,68 @@ impl Discovery {
         role: p2p::Role,
         cancel: p2p::Cancellation,
     ) -> Result<(), String> {
+        self.query_with_options(query, connector, role, cancel, false)
+    }
+
+    pub(in crate::eng2::resident) fn query_with_options(
+        &self,
+        query: Query,
+        connector: &Connector,
+        role: p2p::Role,
+        cancel: p2p::Cancellation,
+        hole_punching: bool,
+    ) -> Result<(), String> {
         match query {
-            Query::Introduction { address, expected } => {
+            Query::Introduction {
+                address,
+                published_address,
+                expected,
+            } => {
                 let seed = expected.fingerprint();
-                let mut peer = connector
-                    .introduce(address, expected, role, cancel)
-                    .map_err(|_| "mesh introduction unavailable")?;
-                if peer.role() != p2p::Role::Bootstrap {
-                    return Err("mesh introduction endpoint lacks the bootstrap role".into());
-                }
-                self.learn_from(&mut peer, Some((seed, address)))?;
+                self.exchange_referrals(
+                    || {
+                        let peer = connector
+                            .introduce(address, expected.clone(), role, cancel.clone())
+                            .map_err(|_| "mesh introduction unavailable")?;
+                        if peer.role() != p2p::Role::Bootstrap {
+                            return Err("mesh introduction endpoint lacks the bootstrap role");
+                        }
+                        Ok(peer)
+                    },
+                    published_address.ip(),
+                    Some((seed, address)),
+                    cancel.clone(),
+                )?;
             }
             Query::Neighbor(record) => {
-                let mut peer = connector
-                    .connect_mesh(
-                        &record,
-                        self.dial(&record)?,
-                        MeshRoute::Introduction,
-                        role,
-                        cancel,
-                    )
-                    .map_err(|_| "mesh neighbor introduction unavailable")?;
-                self.learn_from(&mut peer, None)?;
+                let address = self.dial(&record)?;
+                self.exchange_referrals(
+                    || {
+                        connector
+                            .connect_mesh(
+                                &record,
+                                address,
+                                MeshRoute::Introduction,
+                                role,
+                                cancel.clone(),
+                            )
+                            .map_err(|_| "mesh neighbor introduction unavailable")
+                    },
+                    record.address().ip(),
+                    None,
+                    cancel.clone(),
+                )?;
             }
             Query::Probe(record) => {
                 let mut peer = connector
                     .connect_mesh(&record, self.dial(&record)?, MeshRoute::Probe, role, cancel)
                     .map_err(|_| "mesh probe authentication unavailable")?;
-                probe(&mut peer).map_err(|_| "mesh probe response rejected")?;
+                if hole_punching {
+                    super::super::mesh_optional::punch(&mut peer)
+                        .map_err(|_| "mesh hole-punch probe rejected")?;
+                } else {
+                    probe(&mut peer).map_err(|_| "mesh probe response rejected")?;
+                }
                 let mut state = self.lock()?;
                 state.dirty |= state.addresses.confirmed(record);
             }
@@ -494,18 +585,74 @@ impl Discovery {
         Ok(())
     }
 
+    fn exchange_referrals(
+        &self,
+        open: impl Fn() -> Result<Peer<p2p::NativeTlsChannel>, &'static str>,
+        source: IpAddr,
+        seed: Option<(Hash, SocketAddr)>,
+        cancel: p2p::Cancellation,
+    ) -> Result<(), String> {
+        let deadline = p2p::Deadline::cancellable(INTRODUCTION_TIMEOUT, cancel.clone());
+        let mut peer = open()?;
+        let identity = peer.peer();
+        let now = Instant::now();
+        if self
+            .lock()?
+            .legacy_referrals
+            .get(&identity)
+            .is_some_and(|until| now < *until)
+        {
+            return self.learn_from(&mut peer, source, seed, &deadline);
+        }
+        let probe_deadline = p2p::Deadline::from_started(
+            now,
+            REFERRAL_TIMEOUT.min(deadline.expires_at().saturating_duration_since(now)),
+            cancel,
+        );
+        match negotiate_referrals(&mut peer, &probe_deadline) {
+            Ok(()) => self.learn_from(&mut peer, source, seed, &deadline),
+            Err(p2p::Error::Unavailable) => {
+                // An old listener closes on the optional probe. Retry the
+                // exchange on a fresh stream with the same authentication.
+                drop(peer);
+                deadline
+                    .check()
+                    .map_err(|_| "mesh introduction timed out")?;
+                let mut peer = open()?;
+                self.learn_from(&mut peer, source, seed, &deadline)?;
+                let mut state = self.lock()?;
+                let now = Instant::now();
+                state.legacy_referrals.retain(|_, until| now < *until);
+                if state.legacy_referrals.len() < MAX_RECENT_OFFERS {
+                    state
+                        .legacy_referrals
+                        .insert(identity, now + LEGACY_REFERRAL_COOLDOWN);
+                }
+                Ok(())
+            }
+            Err(p2p::Error::InvalidProtocol) => Err("mesh referral acknowledgment rejected".into()),
+            Err(_) => Err("mesh referral negotiation unavailable".into()),
+        }
+    }
+
     fn learn_from(
         &self,
         peer: &mut Peer<p2p::NativeTlsChannel>,
+        source: IpAddr,
         seed: Option<(Hash, SocketAddr)>,
+        deadline: &p2p::Deadline,
     ) -> Result<(), String> {
-        let offer = self.self_offer()?;
+        let (offer, generation) = self.self_offer()?;
         let maximum = self.lock()?.list_batch;
-        let (confirmed, records) =
-            request(peer, offer.as_ref(), &self.binding, maximum, |address| {
-                self.routes.dial(address).is_some()
-            })
-            .map_err(|_| "mesh introduction response rejected")?;
+        let (confirmed, records) = request(
+            peer,
+            offer.as_ref(),
+            &self.binding,
+            maximum,
+            |address| self.routes.dial(address).is_some(),
+            deadline,
+        )
+        .map_err(|_| "mesh introduction response rejected")?;
         let mut state = self.lock()?;
         let now = Instant::now();
         if let Some((id, address)) = seed
@@ -515,18 +662,23 @@ impl Discovery {
             seed.last_reply = Some(now);
         }
         if confirmed
+            && generation == state.mapping_generation
             && offer
                 .as_ref()
                 .zip(state.offer.as_ref())
                 .is_some_and(|(sent, current)| {
                     sent.address() == current.address() && sent.timestamp() == current.timestamp()
                 })
+            && (self.advertise.is_some()
+                || state
+                    .mapped_endpoint
+                    .is_some_and(|(_, until, _)| now < until))
         {
             state.confirmed_at = Some(now);
         }
         for record in records {
             if record.descriptor().fingerprint() != self.local {
-                state.dirty |= state.addresses.learn(record);
+                state.dirty |= state.addresses.learn_from(record, source);
             }
         }
         Ok(())
@@ -540,8 +692,8 @@ impl Discovery {
         role: p2p::Role,
         cancel: p2p::Cancellation,
     ) -> Result<(), String> {
-        let deadline = p2p::Deadline::new(super::INTRODUCTION_TIMEOUT);
-        let offer = receive_offer(&mut peer, &self.binding, &deadline)
+        let deadline = p2p::Deadline::cancellable(INTRODUCTION_TIMEOUT, cancel.clone());
+        let (offer, include_new) = receive_offer(&mut peer, &self.binding, &deadline)
             .map_err(|_| "mesh introduction offer rejected")?;
         let requester = peer.peer();
         {
@@ -570,14 +722,21 @@ impl Discovery {
                 && probe(&mut callback).is_ok()
             {
                 let mut state = self.lock()?;
-                state.dirty |= state.addresses.learn(record.clone());
+                state.dirty |= state.addresses.learn_from(record.clone(), source);
                 confirmed = true;
                 state.dirty |= state.addresses.confirmed(record);
             }
         }
         let records = {
             let state = self.lock()?;
-            sample(&state.addresses, requester, state.list_batch)?
+            let seeds = state.seeds.keys().copied().collect();
+            sample(
+                &state.addresses,
+                requester,
+                &seeds,
+                state.list_batch,
+                include_new,
+            )?
         };
         respond(&mut peer, confirmed, &records, &deadline)
             .map_err(|_| "mesh introduction response unavailable".into())
@@ -589,20 +748,54 @@ impl Discovery {
     ) -> Result<serde_json::Value, String> {
         let state = self.lock()?;
         let (verified, pending) = state.addresses.counts();
+        let active_mapping = state.mapped_endpoint.filter(|(_, until, _)| now < *until);
         let recent = |time: Instant| now.saturating_duration_since(time) <= CONFIRMATION_FRESHNESS;
         let sources = state
             .seeds
             .values()
             .filter(|seed| seed.last_reply.is_some_and(recent))
             .count();
+        let mapped_reachable = active_mapping
+            .is_some_and(|(address, _, _)| self.routes.accepts_local(address))
+            && state.confirmed_at.is_some_and(recent);
+        let mapping_failure = if state.mapped_endpoint.is_some() && active_mapping.is_none() {
+            Some("lease_expired")
+        } else {
+            state.mapping_failure.or_else(|| {
+                (active_mapping.is_some() && !mapped_reachable).then_some("callback_unverified")
+            })
+        };
         Ok(serde_json::json!({
             "verified_addresses": verified,
             "pending_addresses": pending,
             "introduction_sources": sources,
             "single_introduction_source": sources == 1,
-            "reachable": state.confirmed_at.is_some_and(recent)
-                && (self.advertise.is_some() || state.mapped_endpoint.is_some_and(|(_, until)| now < until)),
+            "reachable": mapped_reachable || (self.advertise.is_some() && state.confirmed_at.is_some_and(recent)),
+            "advertisement_enabled": self.advertise.is_some() || self.mapping_configured,
+            "port_mapping_enabled": self.mapping_configured,
+            "port_mapping_lease": active_mapping.is_some(),
+            "port_mapping_reachable": mapped_reachable,
+            "port_mapping_failure_code": mapping_failure,
+            "port_mapping_protocol": active_mapping.map(|(_, _, protocol)| protocol.name()),
+            "port_mapping_external_port": active_mapping.map(|(address, _, _)| address.port()),
             "address_book_persisted": state.persisted,
         }))
+    }
+}
+
+impl State {
+    fn schedule_probe(&mut self, now: Instant, local: Hash) -> Result<Option<Query>, String> {
+        if now < self.next_probe || self.addresses.counts().1 == 0 {
+            return Ok(None);
+        }
+        let Some(record) = self
+            .addresses
+            .probe(&nonce()?, &BTreeSet::from([local]), now)
+        else {
+            return Ok(None);
+        };
+        self.next_probe = now + PROBE_INTERVAL;
+        self.probe_turn = false;
+        Ok(Some(Query::Probe(record)))
     }
 }

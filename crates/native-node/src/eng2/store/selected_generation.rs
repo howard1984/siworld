@@ -152,6 +152,14 @@ impl Store {
         Ok(())
     }
 
+    /// Local disk hygiene only. A failure leaves files behind and changes nothing.
+    pub(in crate::eng2) fn remove_superseded_generations(&self) -> usize {
+        match (self.generation_record(), self.generation_directory()) {
+            (Ok(record), Ok(directory)) => record.generation().remove_superseded(directory),
+            _ => 0,
+        }
+    }
+
     pub(in crate::eng2) fn generation_record(&self) -> Result<Record, String> {
         Ok(self
             .generation_control

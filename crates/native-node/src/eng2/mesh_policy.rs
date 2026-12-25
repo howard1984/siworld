@@ -20,6 +20,7 @@ use std::{
 };
 
 pub const MAX_PACKET_BYTES: usize = 96 * 1024;
+pub(super) const MAX_BOOTSTRAPS: usize = 6;
 const DOMAIN: &[u8] = b"siworld mesh network policy v1";
 const POLICY_VERSION: u16 = 1;
 const MAX_SNAPSHOT_BYTES: usize = 2 * MAX_PACKET_BYTES + 128;
@@ -164,13 +165,6 @@ impl Values {
     }
 }
 
-// The loopback rotation fixture uses a documentation subnet as its published alias.
-#[cfg(test)]
-pub(super) fn policy_fixture_alias(address: SocketAddr) -> bool {
-    address.port() != 0
-        && matches!(address.ip(), std::net::IpAddr::V4(ip) if ip.octets()[..3] == [203, 0, 113])
-}
-
 impl Verified {
     pub fn decode(bytes: &[u8], binding: &Binding, current: &ActiveRoster) -> Result<Self, Error> {
         if bytes.len() > MAX_PACKET_BYTES {
@@ -192,7 +186,7 @@ impl Verified {
             || values
                 .bootstrap
                 .as_ref()
-                .is_some_and(|list| list.is_empty() || list.len() > 6)
+                .is_some_and(|list| list.is_empty() || list.len() > MAX_BOOTSTRAPS)
         {
             return Err(Error::Bounds);
         }
@@ -215,10 +209,7 @@ impl Verified {
                 let mut ids = BTreeSet::new();
                 list.iter()
                     .map(|entry| {
-                        let allowed = public_endpoint(entry.address);
-                        #[cfg(test)]
-                        let allowed = allowed || policy_fixture_alias(entry.address);
-                        if !allowed || !ips.insert(entry.address.ip()) {
+                        if !public_endpoint(entry.address) || !ips.insert(entry.address.ip()) {
                             return Err(Error::Bootstrap);
                         }
                         let public = hex_bytes::<DESCRIPTOR_BYTES>(&entry.descriptor)?;

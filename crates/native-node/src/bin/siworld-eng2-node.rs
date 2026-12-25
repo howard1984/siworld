@@ -3,7 +3,7 @@
 use siworld_native_node::{eng2::resident, service};
 use std::path::Path;
 
-const HELP: &str = "siworld-eng2-node: explicitly selected engineering network\n\ngenesis-id DIRECTORY\nidentity-init DIRECTORY --expected-genesis ID\nidentity-public DIRECTORY --expected-genesis ID\ncheckpoint-votes-init DIRECTORY KEY_FILE --expected-genesis ID\ninit-store DIRECTORY --expected-genesis ID\nqualify-restart DIRECTORY --expected-genesis ID\nrestart-check DIRECTORY --expected-genesis ID\npeer-pin DIRECTORY DESCRIPTOR_FILE FINGERPRINT --expected-genesis ID\nconfigure-miner DIRECTORY holder|voyager ADDRESS_FILE --expected-genesis ID\nbootstrap-signed DIRECTORY PEER_CONFIG POLICY_FILE --expected-genesis ID\nresume-signed DIRECTORY PEER_CONFIG POLICY_FILE --expected-genesis ID\nrun DIRECTORY PEER_CONFIG --expected-genesis ID\nstatus DIRECTORY\nhistorical-submit DIRECTORY REQUEST_FILE\nhistorical-result DIRECTORY SEQUENCE\nhistorical-exchange DIRECTORY REQUEST_FILE MAXIMUM_WAIT_MS\nhistorical-verify DISPOSABLE_DIRECTORY\nsubmit-operations DIRECTORY PUBLIC_BUNDLE_FILE RUN_ID PARENT NEXT_HEIGHT --expected-genesis ID\noperations-result DIRECTORY RUN_ID\nstop DIRECTORY EXPECTED_RUN_ID\n\nEvery start loads an existing versioned identity and authenticated committed state.\nOnly identity-init explicitly creates a fresh peer identity. No command regenerates keys, migrates V1 state, changes genesis, or falls back to historical replay.\nSigned bootstrap is outbound-only, requires existing independent service pins and explicit resource/work policy, and never starts mining.\nWindows run requires a durable signed import and no listener or checkpoint signing key.\nqualify-restart is a separate explicit native audit of an existing unqualified store.\nProduction requires RAYON_NUM_THREADS=4 and SIWORLD_COMPOSITION_HIDING_WORKERS=2.\nThe eng2-runtime feature is an owner-operated build and is excluded from CI build features.";
+const HELP: &str = "siworld-eng2-node: explicitly selected engineering network\n\ngenesis-id DIRECTORY\nidentity-init DIRECTORY --expected-genesis ID\nidentity-public DIRECTORY --expected-genesis ID\ncheckpoint-votes-init DIRECTORY KEY_FILE --expected-genesis ID\ninit-store DIRECTORY --expected-genesis ID\nqualify-restart DIRECTORY --expected-genesis ID\nrestart-check DIRECTORY --expected-genesis ID\npeer-pin DIRECTORY DESCRIPTOR_FILE FINGERPRINT --expected-genesis ID\nconfigure-miner DIRECTORY holder|voyager ADDRESS_FILE --expected-genesis ID\nbootstrap-signed DIRECTORY PEER_CONFIG POLICY_FILE --expected-genesis ID\nresume-signed DIRECTORY PEER_CONFIG POLICY_FILE --expected-genesis ID\nrun DIRECTORY PEER_CONFIG --expected-genesis ID\nstatus DIRECTORY\nhistorical-submit DIRECTORY REQUEST_FILE\nhistorical-result DIRECTORY SEQUENCE\nhistorical-exchange DIRECTORY REQUEST_FILE MAXIMUM_WAIT_MS\nhistorical-verify DISPOSABLE_DIRECTORY\nsubmit-operations DIRECTORY PUBLIC_BUNDLE_FILE RUN_ID PARENT NEXT_HEIGHT --expected-genesis ID\noperations-result DIRECTORY RUN_ID\noperations-template-refresh DIRECTORY enable|disable --expected-genesis ID\nstop DIRECTORY EXPECTED_RUN_ID\n\nEvery start loads an existing versioned identity and authenticated committed state.\nOnly identity-init explicitly creates a fresh peer identity. No command regenerates keys, migrates V1 state, changes genesis, or falls back to historical replay.\nSigned bootstrap is outbound-only, requires existing independent service pins and explicit resource/work policy, and never starts mining.\nWindows run requires a durable signed import and no listener or checkpoint signing key.\nqualify-restart is a separate explicit native audit of an existing unqualified store.\nProduction requires RAYON_NUM_THREADS=4 and SIWORLD_COMPOSITION_HIDING_WORKERS=2.\nThe eng2-runtime feature is an owner-operated build and is excluded from CI build features.";
 
 fn run(args: &[String]) -> Result<(), String> {
     let result = match args {
@@ -87,6 +87,17 @@ fn run(args: &[String]) -> Result<(), String> {
                 expected,
             )?
         }
+        #[cfg(unix)]
+        [command, directory, enabled, flag, genesis]
+            if command == "operations-template-refresh" && flag == "--expected-genesis" =>
+        {
+            let enabled = match enabled.as_str() {
+                "enable" => true,
+                "disable" => false,
+                _ => return Err("expected enable or disable".into()),
+            };
+            resident::set_operations_template_refresh(Path::new(directory), genesis, enabled)?
+        }
         [command, directory, run] if command == "stop" => {
             service::request_stop_expected(Path::new(directory), run)?;
             return Ok(());
@@ -115,6 +126,15 @@ fn run(args: &[String]) -> Result<(), String> {
         [command, directory, configuration, flag, expected]
             if command == "run" && flag == "--expected-genesis" =>
         {
+            #[cfg(all(target_os = "macos", feature = "linux-miner"))]
+            if resident::checkpoint_start::prepare(
+                Path::new(directory),
+                Path::new(configuration),
+                expected,
+            )? == resident::checkpoint_start::Outcome::Stopped
+            {
+                return Ok(());
+            }
             resident::run(Path::new(directory), Path::new(configuration), expected)?;
             return Ok(());
         }

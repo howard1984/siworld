@@ -13,21 +13,33 @@ use super::{
 use crate::identity::endpoint::SignedEndpoint;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::atomic::{AtomicBool, Ordering},
     thread::JoinHandle,
 };
 
+mod block_only;
+#[cfg(unix)]
+mod directory;
+mod diversity;
 mod lanes;
-mod renewal;
+pub(in crate::eng2) mod renewal;
+pub(in crate::eng2) const POLICY_ROUND_INTERVAL: u8 = 16;
 use lanes::lane_session;
 pub(super) const MAX_WORKERS: usize = 8;
 const MAX_TOTAL_WORKERS: usize = 3 * MAX_WORKERS;
 const MAX_PENDING_INBOUND: usize = 8;
+const MAX_PENDING_INBOUND_PER_SOURCE: usize = 2;
 const MAX_OUTBOUND_PER_GROUP: usize = 2;
 const CHECKPOINT_STALL_BLOCKS: u64 = 48;
 const ISOLATION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const ISOLATION_NEIGHBORS: usize = 2;
+/// Recovery starts after this long without a new block, then repeats.
+const STALL_RECOVERY_AFTER: Duration = Duration::from_secs(15 * 60);
+const STALL_RECOVERY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Mining may give its CPU time to a stalled chain switch for this long.
+const STALL_YIELD_LIMIT: Duration = Duration::from_secs(30 * 60);
+const STALL_YIELD_BLOCKS: u64 = 2;
 const BEHIND_ROTATION_INTERVAL: Duration = Duration::from_secs(20 * 60);
 const BEHIND_ROTATION_PROTECTED: usize = 4;
 use super::super::transport::lanes::Lane;
@@ -40,6 +52,8 @@ struct Isolation {
     last_progress: Instant,
     active: bool,
     episodes: u64,
+    next_recovery: Option<Instant>,
+    recoveries: u64,
 }
 
 impl Isolation {
@@ -49,6 +63,8 @@ impl Isolation {
             last_progress: now,
             active: false,
             episodes: 0,
+            next_recovery: None,
+            recoveries: 0,
         }
     }
 
@@ -56,6 +72,7 @@ impl Isolation {
         if self.head != Some(head) {
             self.head = Some(head);
             self.last_progress = now;
+            self.next_recovery = None;
         }
         let active = checkpoint_stalled(head.0, finalized)
             || now.saturating_duration_since(self.last_progress) >= ISOLATION_TIMEOUT;
@@ -65,6 +82,27 @@ impl Isolation {
             self.episodes = self.episodes.saturating_add(1);
         }
         triggered
+    }
+
+    fn stalled(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_progress) >= STALL_RECOVERY_AFTER
+    }
+
+    fn may_yield(&self, now: Instant) -> bool {
+        self.stalled(now)
+            && now.saturating_duration_since(self.last_progress)
+                < STALL_RECOVERY_AFTER + STALL_YIELD_LIMIT
+    }
+
+    /// True once when the stall limit is reached and then once per interval,
+    /// for as long as the selected chain does not move.
+    fn recovery_due(&mut self, now: Instant) -> bool {
+        if !self.stalled(now) || self.next_recovery.is_some_and(|next| now < next) {
+            return false;
+        }
+        self.next_recovery = Some(now + STALL_RECOVERY_INTERVAL);
+        self.recoveries = self.recoveries.saturating_add(1);
+        true
     }
 }
 
@@ -99,6 +137,8 @@ struct ConnectionDiagnostic {
     ordinal: u64,
     initiator: bool,
     exit_code: Option<&'static str>,
+    exit_cause: ExitCause,
+    exit_phase: &'static str,
     sequence: u64,
     cursor: usize,
     overwritten: u64,
@@ -141,11 +181,99 @@ struct ConnectionObservation {
     completed_head: Option<(u64, Hash)>,
     checkpoint_head: Option<(u64, Hash)>,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ExitCause {
+    #[default]
+    Unknown,
+    LocalShutdown,
+    LocalRetire,
+    LocalAdmission,
+    ReadEof,
+    Reset,
+    Deadline,
+    BrokenPipe,
+    Protocol,
+    Completed,
+    Panic,
+}
+
+impl ExitCause {
+    const ALL: [Self; 11] = [
+        Self::Unknown,
+        Self::LocalShutdown,
+        Self::LocalRetire,
+        Self::LocalAdmission,
+        Self::ReadEof,
+        Self::Reset,
+        Self::Deadline,
+        Self::BrokenPipe,
+        Self::Protocol,
+        Self::Completed,
+        Self::Panic,
+    ];
+
+    fn from_error(code: &str, io: Option<p2p::PeerIoFailure>) -> Self {
+        match code {
+            "peer_local_shutdown" => Self::LocalShutdown,
+            "peer_local_retire" => Self::LocalRetire,
+            "peer_local_admission"
+            | "peer_session_admission_rejected"
+            | "block_only_admission_rejected" => Self::LocalAdmission,
+            "peer_worker_completed" => Self::Completed,
+            "peer_worker_panicked" => Self::Panic,
+            "peer_round_protocol_rejected"
+            | "peer_checkpoint_protocol_rejected"
+            | "peer_transaction_protocol_rejected"
+            | "peer_initial_request_ownership_rejected"
+            | "peer_referral_acknowledgment_rejected" => Self::Protocol,
+            "peer_checkpoint_deadline_elapsed" => Self::Deadline,
+            _ => match io {
+                Some(p2p::PeerIoFailure::ReadEof) => Self::ReadEof,
+                Some(p2p::PeerIoFailure::Reset) => Self::Reset,
+                Some(p2p::PeerIoFailure::Deadline) => Self::Deadline,
+                Some(p2p::PeerIoFailure::BrokenPipe) => Self::BrokenPipe,
+                None => Self::Unknown,
+            },
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::LocalShutdown => "local_shutdown",
+            Self::LocalRetire => "local_retire",
+            Self::LocalAdmission => "local_admission",
+            Self::ReadEof => "read_eof",
+            Self::Reset => "connection_reset",
+            Self::Deadline => "deadline",
+            Self::BrokenPipe => "broken_pipe",
+            Self::Protocol => "protocol_rejected",
+            Self::Completed => "completed",
+            Self::Panic => "worker_panicked",
+        }
+    }
+
+    fn direction(self) -> &'static str {
+        match self {
+            Self::LocalShutdown
+            | Self::LocalRetire
+            | Self::LocalAdmission
+            | Self::Deadline
+            | Self::Protocol
+            | Self::Panic => "local",
+            Self::ReadEof => "read",
+            _ => "unknown",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WorkerExitDiagnostic {
     code: &'static str,
     outbound: bool,
     lane: u8,
+    cause: ExitCause,
+    phase: &'static str,
     retry_until: Option<Instant>,
     failures: u32,
 }
@@ -156,11 +284,16 @@ pub(super) struct NetworkObservation {
     last_disconnect: Option<ConnectionDiagnostic>,
     worker_exits: u64,
     last_worker_exit: Option<WorkerExitDiagnostic>,
+    worker_exit_counts: [u64; ExitCause::ALL.len()],
     connections: [Option<ConnectionObservation>; MAX_WORKERS],
     mesh_session_counts: Option<[usize; 3]>,
+    #[cfg(feature = "eng2-rehearsal")]
+    ordinary_body_sessions: Vec<(Hash, u64, u64)>,
     planned_renewals: u64,
     last_planned_renewal: Option<(u64, Instant)>,
     discovery: Option<Value>,
+    pinned_only: Option<Value>,
+    automatic_bootstrap_sessions: Option<usize>,
 }
 fn head_json(head: Option<(u64, Hash)>) -> Value {
     head.map(|(height, id)| json!({"height":height,"id":crate::local::hex(&id)}))
@@ -182,17 +315,23 @@ impl NetworkObservation {
                 "overwritten_fetches":d.overwritten_fetches})
         }).collect();
         let mut observation = json!({"scope":"sampled_snapshot","exact_readiness_transitions":false,
-            "observed_monotonic_ns":monotonic_ns(Some(self.at),origin),"freshness_ns":"30000000000",
+            "observed_monotonic_ns":monotonic_ns(Some(self.at),origin),
+            "freshness_ns":super::READY_FRESHNESS.as_nanos().to_string(),
             "invalidations":self.invalidations,"disconnections":self.disconnections,
             "planned_renewals":self.planned_renewals,
             "last_planned_renewal":self.last_planned_renewal.map(|(ordinal, at)|json!({
                 "ordinal":ordinal,"at_monotonic_ns":monotonic_ns(Some(at),origin)})),
             "closed_history_complete":false,"connections":connections,"rounds":rounds,
-            "worker_exits":self.worker_exits,"last_worker_exit":self.last_worker_exit.map(|exit|json!({
+            "worker_exits":self.worker_exits,"worker_exit_causes":ExitCause::ALL.into_iter()
+                .zip(self.worker_exit_counts).map(|(cause,count)|(cause.code().into(),json!(count)))
+                .collect::<serde_json::Map<String, Value>>(),
+            "last_worker_exit":self.last_worker_exit.map(|exit|json!({
                 "code":exit.code,"outbound":exit.outbound,"lane":exit.lane,"failures":exit.failures,
+                "phase":exit.phase,"close_cause":exit.cause.code(),"close_direction":exit.cause.direction(),
                 "retry_until_monotonic_ns":monotonic_ns(exit.retry_until,origin)})),
             "last_disconnect":self.last_disconnect.map(|d|json!({"ordinal":d.ordinal,
-                "initiator":d.initiator,"code":d.exit_code,
+                "initiator":d.initiator,"code":d.exit_code,"phase":d.exit_phase,
+                "close_cause":d.exit_cause.code(),"close_direction":d.exit_cause.direction(),
                 "last_round":d.rounds[(d.cursor+ROUND_RECORDS-1)%ROUND_RECORDS].map(|r|r.json(d.ordinal,origin)),
                 "latest_fetch":d.latest_fetch.map(|fetch|fetch.json(origin))}))});
         if let Some([inbound, outbound, reserved]) = self.mesh_session_counts {
@@ -203,8 +342,27 @@ impl NetworkObservation {
                 "omitted_from_sample": (inbound + outbound + reserved).saturating_sub(MAX_WORKERS),
             });
         }
+        #[cfg(feature = "eng2-rehearsal")]
+        {
+            observation["ordinary_body_sessions"] = json!(
+                self.ordinary_body_sessions
+                    .iter()
+                    .map(|(peer, generation, session)| json!({
+                        "peer_id": crate::local::hex(peer),
+                        "parent_generation": generation,
+                        "body_session_id": session,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
         if let Some(discovery) = self.discovery {
             observation["mesh_discovery"] = discovery;
+        }
+        if let Some(count) = self.automatic_bootstrap_sessions {
+            observation["automatic_bootstrap_sessions"] = json!(count);
+        }
+        if let Some(pinned_only) = self.pinned_only {
+            observation["pinned_only"] = pinned_only;
         }
         observation
     }
@@ -213,9 +371,11 @@ const _: () = assert!(std::mem::size_of::<RoundRecord>() <= 256);
 pub(super) const fn diagnostic_storage_bytes() -> usize {
     MAX_WORKERS * (std::mem::size_of::<ConnectionDiagnostic>() + std::mem::size_of::<u64>())
         + std::mem::size_of::<Option<ConnectionDiagnostic>>()
+        + std::mem::size_of::<Option<(Instant, (u64, Hash))>>()
         + 5 * std::mem::size_of::<u64>()
         + std::mem::size_of::<Option<(u64, Instant)>>()
         + std::mem::size_of::<Option<WorkerExitDiagnostic>>()
+        + std::mem::size_of::<[u64; ExitCause::ALL.len()]>()
 }
 
 struct Connection {
@@ -224,12 +384,28 @@ struct Connection {
     caught_up: bool,
     checkpoint_head: Option<(u64, Hash)>,
     completed_head: Option<(u64, Hash)>,
+    local_leads: Option<(u64, Hash)>,
     behind_since: Option<Instant>,
+    /// Tip announced in the last completed round.
+    peer_head: Option<(u64, Hash)>,
     mesh: bool,
     seed: bool,
+    main_generation: u64,
+    lane_features: Option<u32>,
     inbound: Option<InboundPeer>,
+    network_group: Option<[u8; 5]>,
     renewable: bool,
     staged: Option<renewal::Candidate>,
+}
+
+fn fresh_neighbor(connection: &Connection, now: Instant) -> bool {
+    connection
+        .last_round
+        .is_some_and(|last| now.saturating_duration_since(last) <= READY_FRESHNESS)
+        && connection
+            .inbound
+            .as_ref()
+            .is_none_or(|peer| !peer.cancel.is_cancelled())
 }
 
 struct InboundPeer {
@@ -239,7 +415,7 @@ struct InboundPeer {
     control_round: Option<Duration>,
 }
 
-fn inbound_victim(status: &StatusInner) -> Option<&InboundPeer> {
+fn inbound_victim<'a>(status: &'a StatusInner, draw: &Hash) -> Option<&'a InboundPeer> {
     let mut candidates: Vec<_> = status
         .connections
         .values()
@@ -263,23 +439,28 @@ fn inbound_victim(status: &StatusInner) -> Option<&InboundPeer> {
     }
     candidates.sort_unstable_by_key(|(ordinal, _)| *ordinal);
     let mut protected = BTreeSet::new();
-    protected.extend(
-        candidates
-            .iter()
-            .take(candidates.len() / 2)
-            .map(|(ordinal, _)| *ordinal),
-    );
+    // Combined class quotas must leave a rotation candidate at small limits.
+    let protection_limit = candidates.len().saturating_sub(1);
+    let mut protect = |ordinal| {
+        if protected.len() < protection_limit {
+            protected.insert(ordinal);
+        }
+    };
+    candidates
+        .iter()
+        .take(candidates.len() / 2)
+        .map(|(ordinal, _)| *ordinal)
+        .for_each(&mut protect);
 
     let mut diverse = candidates.clone();
     diverse.sort_unstable_by_key(|(ordinal, peer)| (groups[&peer.group], *ordinal));
     let mut seen = BTreeSet::new();
-    protected.extend(
-        diverse
-            .iter()
-            .filter(|(_, peer)| seen.insert(peer.group))
-            .take(4)
-            .map(|(ordinal, _)| *ordinal),
-    );
+    diverse
+        .iter()
+        .filter(|(_, peer)| seen.insert(peer.group))
+        .take(4)
+        .map(|(ordinal, _)| *ordinal)
+        .for_each(&mut protect);
 
     let mut contributors: Vec<_> = candidates
         .iter()
@@ -289,23 +470,31 @@ fn inbound_victim(status: &StatusInner) -> Option<&InboundPeer> {
         })
         .collect();
     contributors.sort_unstable();
-    protected.extend(contributors.into_iter().take(4).map(|(_, ordinal)| ordinal));
+    contributors
+        .into_iter()
+        .take(4)
+        .map(|(_, ordinal)| ordinal)
+        .for_each(&mut protect);
 
     let mut quick: Vec<_> = candidates
         .iter()
         .filter_map(|(ordinal, peer)| peer.control_round.map(|time| (time, *ordinal)))
         .collect();
     quick.sort_unstable();
-    protected.extend(quick.into_iter().take(8).map(|(_, ordinal)| ordinal));
+    quick
+        .into_iter()
+        .take(8)
+        .map(|(_, ordinal)| ordinal)
+        .for_each(protect);
 
     candidates
         .into_iter()
         .filter(|(ordinal, _)| !protected.contains(ordinal))
-        .max_by_key(|(ordinal, peer)| (groups[&peer.group], *ordinal))
+        .min_by_key(|(ordinal, _)| *blake3::keyed_hash(draw, &ordinal.to_le_bytes()).as_bytes())
         .map(|(_, peer)| peer)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionClass {
     Inbound = 0,
     Outbound = 1,
@@ -314,9 +503,14 @@ enum SessionClass {
 #[derive(Default)]
 struct StatusInner {
     connections: BTreeMap<Hash, Connection>,
+    block_only: BTreeMap<Hash, block_only::Entry>,
     lane_supported: BTreeSet<Hash>,
+    mesh_probe_backoff: BTreeMap<Hash, Instant>,
     lanes: BTreeSet<(Hash, u8)>,
+    body_sessions: BTreeMap<Hash, (u64, u64)>,
     rounds: u64,
+    /// Last successful caught-up round retained across a transient disconnect.
+    last_completed_round: Option<(Instant, (u64, Hash))>,
     next_connection: u64,
     invalidations: u64,
     disconnections: u64,
@@ -325,8 +519,8 @@ struct StatusInner {
     last_disconnect: Option<ConnectionDiagnostic>,
     worker_exits: u64,
     last_worker_exit: Option<WorkerExitDiagnostic>,
+    worker_exit_counts: [u64; ExitCause::ALL.len()],
     discovery: Option<Value>,
-    isolation_active: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PeerReadiness {
@@ -355,7 +549,18 @@ impl PeerReadiness {
     }
     fn classify(status: &StatusInner, head: (u64, Hash), now: Instant) -> Self {
         if status.connections.is_empty() {
-            return Self::NoConnectedPeers;
+            return match status.last_completed_round {
+                Some((last, completed_head))
+                    if now.saturating_duration_since(last) <= READY_FRESHNESS =>
+                {
+                    if completed_head == head {
+                        Self::Ready
+                    } else {
+                        Self::PeerRoundHeadMismatch
+                    }
+                }
+                _ => Self::NoConnectedPeers,
+            };
         }
         if status
             .connections
@@ -413,12 +618,17 @@ pub(crate) struct NetworkStatus {
     mesh_checkpoints: mesh_checkpoints::Relay,
     mesh_uploads: Arc<super::super::transport::mesh_upload::Uploads>,
     mesh_policy: Mutex<Option<super::super::mesh_policy::PersistentSchedule>>,
+    pinned_routes: Option<BTreeMap<Hash, SocketAddr>>,
+    concurrent_seed_sessions: bool,
+    stalled: AtomicBool,
+    optional_features: super::mesh_optional::Options,
     mesh_guard: super::mesh_peer_guard::Guard,
     #[cfg(test)]
     checkpoint_references: BTreeSet<Hash>,
 }
 pub(super) struct Snapshot {
     pub connections: usize,
+    pub inbound_connections: usize,
     pub header_lanes: usize,
     pub body_lanes: usize,
     #[cfg(test)]
@@ -431,6 +641,8 @@ pub(crate) struct Connected {
     peer: Hash,
     ordinal: u64,
     exit_code: Option<&'static str>,
+    exit_cause: ExitCause,
+    exit_phase: &'static str,
 }
 impl Drop for Connected {
     fn drop(&mut self) {
@@ -439,6 +651,8 @@ impl Drop for Connected {
         {
             status.lane_supported.remove(&self.peer);
             connection.diagnostic.exit_code = self.exit_code;
+            connection.diagnostic.exit_cause = self.exit_cause;
+            connection.diagnostic.exit_phase = self.exit_phase;
             status.last_disconnect = Some(connection.diagnostic);
             status.disconnections = status.disconnections.saturating_add(1);
         }
@@ -450,15 +664,87 @@ pub(crate) struct CheckpointReady<'a> {
 }
 impl NetworkStatus {
     pub(super) fn body_sources(&self) -> Result<BTreeSet<Hash>, String> {
-        Ok(self
-            .inner
-            .lock()
-            .map_err(|_| "peer status lock poisoned")?
+        let status = self.inner.lock().map_err(|_| "peer status lock poisoned")?;
+        Ok(status
             .lanes
             .iter()
             .filter(|(_, lane)| *lane == Lane::Bodies as u8)
             .map(|(peer, _)| *peer)
             .collect())
+    }
+
+    fn body_session_in<'a>(
+        &self,
+        status: &'a StatusInner,
+        peer: &Hash,
+    ) -> Option<(u64, u64, &'a Connection)> {
+        let &(generation, session) = status.body_sessions.get(peer)?;
+        let parent = status.connections.get(peer)?;
+        (parent.lane_features.is_some()
+            && parent.main_generation == generation
+            && status.lanes.contains(&(*peer, Lane::Bodies as u8)))
+        .then_some((generation, session, parent))
+    }
+
+    fn ordinary_body_session_in(&self, status: &StatusInner, peer: &Hash) -> Option<(u64, u64)> {
+        let (generation, session, parent) = self.body_session_in(status, peer)?;
+        (parent.mesh
+            && self.session_class(peer, parent.diagnostic.initiator, parent.seed)
+                != SessionClass::Reserved)
+            .then_some((generation, session))
+    }
+
+    fn ordinary_body_sessions(&self) -> Result<BTreeMap<Hash, (u64, u64)>, String> {
+        let status = self.inner.lock().map_err(|_| "peer status lock poisoned")?;
+        Ok(status
+            .body_sessions
+            .keys()
+            .filter_map(|peer| {
+                self.ordinary_body_session_in(&status, peer)
+                    .map(|lane| (*peer, lane))
+            })
+            .collect())
+    }
+
+    fn current_body_source(
+        &self,
+        peer: Hash,
+        session: u64,
+        mesh: bool,
+    ) -> Result<Option<super::transfers::BodyLaneSource>, String> {
+        let status = self.inner.lock().map_err(|_| "peer status lock poisoned")?;
+        let Some((generation, current, parent)) = self.body_session_in(&status, &peer) else {
+            return Ok(None);
+        };
+        let ordinary = parent.mesh
+            && self.session_class(&peer, parent.diagnostic.initiator, parent.seed)
+                != SessionClass::Reserved;
+        if session != current || ordinary && !mesh {
+            return Ok(None);
+        }
+        Ok(Some(super::transfers::BodyLaneSource {
+            peer,
+            session,
+            ordinary_generation: ordinary.then_some(generation),
+        }))
+    }
+
+    fn register_body_session(
+        &self,
+        peer: Hash,
+        generation: u64,
+        session: u64,
+    ) -> Result<bool, String> {
+        let mut status = self.inner.lock().map_err(|_| "peer status lock poisoned")?;
+        if !status.lanes.contains(&(peer, Lane::Bodies as u8))
+            || !status.connections.get(&peer).is_some_and(|parent| {
+                parent.main_generation == generation && parent.lane_features.is_some()
+            })
+        {
+            return Ok(false);
+        }
+        status.body_sessions.insert(peer, (generation, session));
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -469,7 +755,7 @@ impl NetworkStatus {
             .connections
             .get_mut(&peer)
             .unwrap()
-            .last_round = Some(Instant::now() - Duration::from_secs(31));
+            .last_round = Some(Instant::now() - READY_FRESHNESS - Duration::from_secs(1));
     }
     /// Only independently pinned configuration identities can establish or block
     /// checkpoint readiness. Open miner ingress supplies no reference evidence.
@@ -496,6 +782,10 @@ impl NetworkStatus {
             mesh_checkpoints: mesh_checkpoints::Relay::default(),
             mesh_uploads: Arc::default(),
             mesh_policy: Mutex::default(),
+            pinned_routes: None,
+            concurrent_seed_sessions: false,
+            stalled: AtomicBool::new(false),
+            optional_features: super::mesh_optional::Options::default(),
             mesh_guard: super::mesh_peer_guard::Guard::default(),
             #[cfg(test)]
             checkpoint_references,
@@ -504,6 +794,68 @@ impl NetworkStatus {
     pub(super) fn with_mesh_limits(mut self, limits: Option<config::MeshLimits>) -> Self {
         self.mesh_limits = limits;
         self
+    }
+
+    pub(super) fn with_mesh_upload_budget(
+        mut self,
+        budget: super::super::transport::mesh_upload::UploadBudget,
+    ) -> Self {
+        self.mesh_uploads = Arc::new(super::super::transport::mesh_upload::Uploads::with_budget(
+            budget,
+        ));
+        self
+    }
+
+    pub(super) fn with_pinned_routes(mut self, routes: Option<BTreeMap<Hash, SocketAddr>>) -> Self {
+        self.pinned_routes = routes;
+        self
+    }
+
+    pub(super) fn with_concurrent_seed_sessions(mut self, enabled: bool) -> Self {
+        self.concurrent_seed_sessions = enabled;
+        self
+    }
+
+    pub(super) fn with_optional_mesh_features(
+        mut self,
+        hole_punching: bool,
+        peer_scoring: bool,
+    ) -> Self {
+        self.optional_features = super::mesh_optional::Options {
+            hole_punching,
+            peer_scoring,
+        };
+        self
+    }
+
+    fn reachable_policy_routes(
+        &self,
+        discovery: Option<&Discovery>,
+        now: Instant,
+    ) -> Result<BTreeSet<(SocketAddr, Hash)>, String> {
+        if let Some(discovery) = discovery {
+            return discovery.recent_seeds(now);
+        }
+        let status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        Ok(self
+            .pinned_routes
+            .iter()
+            .flatten()
+            .filter_map(|(peer, address)| {
+                status
+                    .connections
+                    .get(peer)
+                    .filter(|connection| {
+                        connection.last_round.is_some_and(|last| {
+                            now.saturating_duration_since(last) <= READY_FRESHNESS
+                        })
+                    })
+                    .map(|_| (*address, *peer))
+            })
+            .collect())
     }
 
     fn policy(
@@ -553,14 +905,15 @@ impl NetworkStatus {
 
     fn mesh_capacity(&self, configured: config::MeshLimits) -> Result<(usize, usize), String> {
         let schedule = self.policy()?;
-        Ok(schedule.as_ref().and_then(|policy| policy.active()).map_or(
-            (configured.inbound, config::MeshLimits::OUTBOUND),
-            |policy| {
-                (
-                    usize::from(policy.limits().inbound),
-                    usize::from(policy.limits().outbound),
-                )
-            },
+        let limits = schedule
+            .as_ref()
+            .and_then(|policy| policy.active())
+            .map(|policy| policy.limits());
+        Ok((
+            configured.effective_inbound(limits.map(|limits| usize::from(limits.inbound))),
+            limits.map_or(config::MeshLimits::OUTBOUND, |limits| {
+                usize::from(limits.outbound)
+            }),
         ))
     }
 
@@ -584,6 +937,19 @@ impl NetworkStatus {
     }
 
     fn admit_lane(&self, peer: Hash, lane: Lane) -> Result<Option<u64>, String> {
+        self.admit_lane_with_role(peer, lane, false)
+    }
+
+    fn admit_outbound_lane(&self, peer: Hash, lane: Lane) -> Result<Option<u64>, String> {
+        self.admit_lane_with_role(peer, lane, true)
+    }
+
+    fn admit_lane_with_role(
+        &self,
+        peer: Hash,
+        lane: Lane,
+        initiator: bool,
+    ) -> Result<Option<u64>, String> {
         let mut status = self
             .inner
             .lock()
@@ -591,7 +957,21 @@ impl NetworkStatus {
         let Some(connection) = status.connections.get(&peer) else {
             return Ok(None);
         };
+        let outbound_block_lanes = status
+            .lanes
+            .iter()
+            .filter(|(identity, lane_id)| {
+                *lane_id == Lane::Bodies as u8
+                    && status
+                        .connections
+                        .get(identity)
+                        .is_some_and(|entry| entry.diagnostic.initiator && entry.mesh)
+            })
+            .count();
         if (!connection.mesh && !self.lane_identities.contains(&peer))
+            || (initiator
+                && lane == Lane::Bodies
+                && outbound_block_lanes >= config::MeshLimits::BLOCK_OUTBOUND)
             || status.lanes.len()
                 >= 2 * self.mesh_limits.map_or(MAX_WORKERS, |limits| {
                     self.lane_identities.len() + limits.inbound.max(512) + 16 + ISOLATION_NEIGHBORS
@@ -607,6 +987,102 @@ impl NetworkStatus {
         status.lanes.insert((peer, lane as u8));
         status.next_connection = ordinal;
         Ok(Some(ordinal))
+    }
+
+    fn mesh_probe_allowed(&self, peer: Hash, now: Instant) -> Result<bool, String> {
+        let status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        Ok(status
+            .mesh_probe_backoff
+            .get(&peer)
+            .is_none_or(|until| now >= *until))
+    }
+
+    fn defer_mesh_probe(&self, peer: Hash, now: Instant) -> Result<(), String> {
+        const MAX_PROBE_BACKOFFS: usize = 4096;
+        const PROBE_BACKOFF: Duration = Duration::from_secs(600);
+
+        let mut status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        let backoff = &mut status.mesh_probe_backoff;
+        backoff.retain(|_, until| *until > now);
+        if backoff.len() == MAX_PROBE_BACKOFFS
+            && let Some(oldest) = backoff
+                .iter()
+                .min_by_key(|(_, until)| *until)
+                .map(|(id, _)| *id)
+        {
+            backoff.remove(&oldest);
+        }
+        backoff.insert(peer, now + PROBE_BACKOFF);
+        Ok(())
+    }
+
+    fn lane_parent(&self, peer: Hash) -> Result<Option<(u64, u32)>, String> {
+        let status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        Ok(status.connections.get(&peer).and_then(|connection| {
+            connection
+                .lane_features
+                .map(|features| (connection.main_generation, features))
+        }))
+    }
+
+    fn register_lane_features(
+        &self,
+        peer: Hash,
+        generation: u64,
+        features: u32,
+        lanes_supported: bool,
+    ) -> Result<(), String> {
+        let mut status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        let connection = status
+            .connections
+            .get_mut(&peer)
+            .ok_or("established session disappeared")?;
+        connection.main_generation = generation;
+        connection.lane_features = Some(features);
+        if lanes_supported {
+            status.lane_supported.insert(peer);
+        }
+        Ok(())
+    }
+
+    fn direct_push_peers(&self, now: Instant) -> Result<Vec<Hash>, String> {
+        let mut peers = {
+            let status = self
+                .inner
+                .lock()
+                .map_err(|_| "connection registry lock poisoned")?;
+            status
+                .connections
+                .iter()
+                .filter_map(|(&peer, connection)| {
+                    (connection.mesh
+                        && !connection.seed
+                        && !self.lane_identities.contains(&peer)
+                        && fresh_neighbor(connection, now)
+                        && connection.lane_features.is_some_and(|features| {
+                            features & super::super::transport::FEATURE_EXTENDED_BLOCK != 0
+                        })
+                        && status.lanes.contains(&(peer, Lane::Bodies as u8)))
+                    .then_some(peer)
+                })
+                .collect()
+        };
+        let minimum = u64::from(self.policy_limits()?.slow_source_kbit) * 125;
+        self.mesh_guard
+            .rank_recent_sources(&mut peers, minimum, now);
+        Ok(peers)
     }
 
     fn has_session(&self, peer: Hash) -> Result<bool, String> {
@@ -639,6 +1115,12 @@ impl NetworkStatus {
         seed: bool,
         inbound: Option<InboundPeer>,
     ) -> Result<Connected, String> {
+        if inbound.is_some()
+            && self.optional_features.peer_scoring
+            && !self.mesh_guard.admits_inbound(peer, Instant::now())
+        {
+            return Err("mesh peer score below inbound admission threshold".into());
+        }
         let mut status = self
             .inner
             .lock()
@@ -649,21 +1131,35 @@ impl NetworkStatus {
                 let class = self.session_class(&peer, initiator, seed);
                 let maximum = match class {
                     SessionClass::Inbound => self.mesh_capacity(limits)?.0,
-                    SessionClass::Outbound => {
-                        self.mesh_capacity(limits)?.1
-                            + ISOLATION_NEIGHBORS * usize::from(status.isolation_active)
+                    SessionClass::Outbound => self.mesh_capacity(limits)?.1,
+                    SessionClass::Reserved => {
+                        self.lane_identities.len()
+                            + if self.concurrent_seed_sessions {
+                                super::super::mesh_policy::MAX_BOOTSTRAPS
+                            } else {
+                                2
+                            }
                     }
-                    SessionClass::Reserved => self.lane_identities.len() + 2,
                 };
-                self.session_counts(&status)[class as usize] >= maximum
+                let block_inbound = if class == SessionClass::Inbound {
+                    status
+                        .block_only
+                        .values()
+                        .filter(|slot| !slot.outbound)
+                        .count()
+                } else {
+                    0
+                };
+                self.session_counts(&status)[class as usize] + block_inbound >= maximum
             }
         };
-        if status.connections.contains_key(&peer) {
+        if status.connections.contains_key(&peer) || status.block_only.contains_key(&peer) {
             return Err("duplicate or excessive established session".into());
         }
         if full {
             if inbound.is_some()
-                && let Some(victim) = inbound_victim(&status)
+                && let Ok(draw) = mesh_discovery::nonce()
+                && let Some(victim) = inbound_victim(&status, &draw)
             {
                 // Its live worker owns the slot until it observes cancellation.
                 victim.cancel.cancel();
@@ -685,9 +1181,14 @@ impl NetworkStatus {
                 caught_up: false,
                 checkpoint_head: None,
                 completed_head: None,
+                local_leads: None,
                 behind_since: None,
+                peer_head: None,
                 mesh,
                 seed,
+                main_generation: 0,
+                lane_features: None,
+                network_group: inbound.as_ref().map(|peer| peer.group),
                 inbound,
                 renewable: false,
                 staged: None,
@@ -698,6 +1199,8 @@ impl NetworkStatus {
             peer,
             ordinal,
             exit_code: None,
+            exit_cause: ExitCause::Unknown,
+            exit_phase: "admission",
         })
     }
     pub(crate) fn begin_round(&self, peer: Hash) -> Result<(), String> {
@@ -756,6 +1259,115 @@ impl NetworkStatus {
             round.phases[phase + 1].outcome = 1;
         }
     }
+    fn note_local_lead(&self, peer: Hash, head: Option<(u64, Hash)>) -> Result<(), String> {
+        let mut status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        if let Some(entry) = status.connections.get_mut(&peer) {
+            entry.local_leads = head;
+        }
+        Ok(())
+    }
+
+    /// Mining may also continue while every peer still follows a branch that
+    /// has no more work than ours. Signing and exports keep the stricter rule.
+    pub(super) fn mining_ready_at(&self, head: (u64, Hash)) -> Result<bool, String> {
+        let status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        let now = Instant::now();
+        Ok(PeerReadiness::classify(&status, head, now).is_ready()
+            || status.connections.values().any(|entry| {
+                entry.local_leads == Some(head)
+                    && entry
+                        .last_round
+                        .is_some_and(|last| now.saturating_duration_since(last) <= READY_FRESHNESS)
+            }))
+    }
+
+    fn note_peer_head(&self, peer: Hash, head: Option<(u64, Hash)>) -> Result<(), String> {
+        let mut status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        if let Some(entry) = status.connections.get_mut(&peer) {
+            entry.peer_head = head;
+        }
+        Ok(())
+    }
+
+    /// A bootstrap server is on exactly this tip and no neighbor is further
+    /// ahead. Neighbors that are behind or equally stuck do not count.
+    fn tip_confirmed(&self, head: (u64, Hash), now: Instant) -> Result<bool, String> {
+        let status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        let fresh = |entry: &&Connection| {
+            entry
+                .last_round
+                .is_some_and(|last| now.saturating_duration_since(last) <= READY_FRESHNESS)
+        };
+        Ok(status
+            .connections
+            .values()
+            .filter(fresh)
+            .any(|entry| entry.seed && entry.peer_head == Some(head))
+            && !status
+                .connections
+                .values()
+                .filter(fresh)
+                .any(|entry| entry.peer_head.is_some_and(|(height, _)| height > head.0)))
+    }
+
+    /// Only the configured bootstrap servers can make mining yield.
+    fn seed_ahead(&self, head: (u64, Hash), now: Instant) -> Result<bool, String> {
+        let status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        Ok(status.connections.values().any(|entry| {
+            entry.seed
+                && entry
+                    .last_round
+                    .is_some_and(|last| now.saturating_duration_since(last) <= READY_FRESHNESS)
+                && entry
+                    .peer_head
+                    .is_some_and(|(height, _)| height >= head.0.saturating_add(STALL_YIELD_BLOCKS))
+        }))
+    }
+
+    /// The chain has not moved for a long time and no bootstrap server agrees
+    /// with it. Reported to the user; mining and signing rules are unchanged.
+    pub(super) fn checking_chain(&self, head: (u64, Hash)) -> Result<bool, String> {
+        Ok(self.concurrent_seed_sessions
+            && self.stalled.load(Ordering::Acquire)
+            && !self.tip_confirmed(head, Instant::now())?)
+    }
+
+    /// The oldest outgoing neighbor that offers nothing beyond the local tip.
+    fn outbound_without_progress(&self, head: (u64, Hash)) -> Result<Option<Hash>, String> {
+        let status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        Ok(status
+            .connections
+            .iter()
+            .filter(|(peer, entry)| {
+                entry.mesh
+                    && matches!(
+                        self.session_class(peer, entry.diagnostic.initiator, entry.seed),
+                        SessionClass::Outbound
+                    )
+                    && entry.peer_head.is_some_and(|(height, _)| height <= head.0)
+            })
+            .min_by_key(|(_, entry)| entry.diagnostic.ordinal)
+            .map(|(peer, _)| *peer))
+    }
+
     fn note_verified_prefix(&self, peer: Hash, behind: bool, now: Instant) -> Result<(), String> {
         let mut status = self
             .inner
@@ -801,6 +1413,26 @@ impl NetworkStatus {
             .collect())
     }
 
+    fn diversity_sample(&self, now: Instant) -> Result<(usize, diversity::Groups), String> {
+        let status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        let mut count = 0;
+        let mut groups = diversity::Groups::new();
+        // Dedicated lane sessions are tracked separately from full sessions.
+        for connection in status.connections.values() {
+            if !fresh_neighbor(connection, now) {
+                continue;
+            }
+            count += 1;
+            if let Some(group) = connection.network_group {
+                *groups.entry(group).or_default() += 1;
+            }
+        }
+        Ok((count, groups))
+    }
+
     pub(super) fn note_block_source(&self, source: Hash) {
         if let Ok(mut status) = self.inner.lock()
             && let Some(peer) = status
@@ -830,8 +1462,9 @@ impl NetworkStatus {
                 checkpoint_head: entry.checkpoint_head,
             })
         });
+        let readiness = PeerReadiness::classify(&status, head, at);
         Ok((
-            PeerReadiness::classify(&status, head, at),
+            readiness,
             NetworkObservation {
                 at,
                 invalidations: status.invalidations,
@@ -841,9 +1474,38 @@ impl NetworkStatus {
                 last_disconnect: status.last_disconnect,
                 worker_exits: status.worker_exits,
                 last_worker_exit: status.last_worker_exit,
+                worker_exit_counts: status.worker_exit_counts,
                 connections,
                 mesh_session_counts: self.mesh_limits.map(|_| self.session_counts(&status)),
+                #[cfg(feature = "eng2-rehearsal")]
+                ordinary_body_sessions: status
+                    .body_sessions
+                    .keys()
+                    .filter_map(|peer| {
+                        self.ordinary_body_session_in(&status, peer)
+                            .map(|(generation, session)| (*peer, generation, session))
+                    })
+                    .take(MAX_WORKERS)
+                    .collect(),
                 discovery: status.discovery.clone(),
+                automatic_bootstrap_sessions: self.concurrent_seed_sessions.then(|| {
+                    status
+                        .connections
+                        .values()
+                        .filter(|session| session.seed)
+                        .count()
+                }),
+                pinned_only: self.pinned_routes.as_ref().map(|routes| {
+                    json!({
+                        "configured": routes.len(),
+                        "connected": status.connections.len(),
+                        "reason": if status.connections.is_empty() {
+                            "pinned_peers_unavailable"
+                        } else {
+                            readiness.code()
+                        },
+                    })
+                }),
             },
         ))
     }
@@ -867,6 +1529,11 @@ impl NetworkStatus {
         entry.caught_up = accepted < ROUND_BLOCKS;
         entry.checkpoint_head = if entry.caught_up { checked_head } else { None };
         entry.completed_head = entry.checkpoint_head;
+        if entry.caught_up
+            && let Some(completed_head) = entry.completed_head
+        {
+            status.last_completed_round = Some((Instant::now(), completed_head));
+        }
         status.rounds = status
             .rounds
             .checked_add(1)
@@ -925,13 +1592,21 @@ impl NetworkStatus {
             .lock()
             .map_err(|_| "connection registry lock poisoned")?;
         status.invalidations = status.invalidations.saturating_add(1);
+        status.last_completed_round = None;
         for connection in status.connections.values_mut() {
             connection.completed_head = None;
+            connection.local_leads = None;
             connection.checkpoint_head = None;
             connection.caught_up = false;
         }
         Ok(())
     }
+    pub(super) fn upload_observation(
+        &self,
+    ) -> Option<super::super::transport::mesh_upload::UploadSnapshot> {
+        self.mesh_uploads.snapshot(Instant::now())
+    }
+
     pub(super) fn snapshot(&self) -> Result<Snapshot, String> {
         let status = self
             .inner
@@ -939,6 +1614,11 @@ impl NetworkStatus {
             .map_err(|_| "connection registry lock poisoned")?;
         Ok(Snapshot {
             connections: status.connections.len(),
+            inbound_connections: status
+                .connections
+                .values()
+                .filter(|connection| !connection.diagnostic.initiator)
+                .count(),
             header_lanes: status
                 .lanes
                 .iter()
@@ -963,22 +1643,75 @@ impl NetworkStatus {
         })
     }
 }
+#[derive(Default)]
+struct PendingInboundSources(Arc<Mutex<BTreeMap<IpAddr, usize>>>);
+
+impl PendingInboundSources {
+    fn reserve(&self, source: IpAddr) -> Option<PendingInboundSource> {
+        let source = source.to_canonical();
+        let mut pending = self.0.lock().ok()?;
+        let count = pending.entry(source).or_default();
+        if *count >= MAX_PENDING_INBOUND_PER_SOURCE {
+            return None;
+        }
+        *count += 1;
+        Some(PendingInboundSource {
+            counts: self.0.clone(),
+            source,
+        })
+    }
+}
+
+struct PendingInboundSource {
+    counts: Arc<Mutex<BTreeMap<IpAddr, usize>>>,
+    source: IpAddr,
+}
+
+impl Drop for PendingInboundSource {
+    fn drop(&mut self) {
+        let Ok(mut pending) = self.counts.lock() else {
+            return;
+        };
+        if let std::collections::btree_map::Entry::Occupied(mut count) = pending.entry(self.source)
+        {
+            if *count.get() == 1 {
+                count.remove();
+            } else {
+                *count.get_mut() -= 1;
+            }
+        }
+    }
+}
+
 enum Job {
     Dial(SocketAddr, Hash, Option<Lane>),
     DialSeed(SocketAddr, p2p::ExpectedPeer, Option<Lane>),
-    DialMesh(SignedEndpoint, Option<Lane>, bool),
+    DialMesh(SignedEndpoint, Option<Lane>),
+    DialBlockOnly(SignedEndpoint),
     Discover(Query),
-    Accept(TcpStream, Instant, Option<p2p::Reservation>, RouteAdmission),
+    #[cfg(unix)]
+    Directory(directory::Route),
+    Accept(
+        TcpStream,
+        Instant,
+        Option<p2p::Reservation>,
+        Option<PendingInboundSource>,
+        RouteAdmission,
+    ),
 }
 struct Worker {
-    handle: JoinHandle<Result<(), String>>,
+    handle: JoinHandle<WorkerOutcome>,
     outbound: Option<(Hash, u8)>,
     authenticated: Arc<AtomicBool>,
     discover: bool,
     mesh_primary: Option<SignedEndpoint>,
     seed: Option<(Hash, SocketAddr)>,
-    isolation_extra: bool,
+    block_peer: Option<SignedEndpoint>,
     retire: Option<Arc<AtomicBool>>,
+}
+struct WorkerOutcome {
+    code: &'static str,
+    cause: ExitCause,
 }
 struct AdmissionWorker {
     handle: Option<JoinHandle<Result<(), String>>>,
@@ -1038,17 +1771,51 @@ fn session(
     discovery: Option<&Discovery>,
     seed: bool,
     mut dialer: Option<renewal::Dialer>,
+    source: Option<std::net::IpAddr>,
 ) -> Result<(), String> {
     let fingerprint = peer.peer();
+    #[cfg(feature = "eng2-rehearsal")]
+    peer.bind_bootstrap_body_trace();
     peer.bind_mesh_uploads(shared.network.mesh_uploads.clone(), shared.cancel.clone());
     if initiator {
         if let Some(lane) = lane {
             return lane_session(peer, None, lane, shared);
         }
     } else {
+        let _ = p2p::PeerIoFailure::take();
         let initial = peer
             .receive_request()
             .map_err(|_| "initial authenticated request rejected")?;
+        #[cfg(unix)]
+        if let super::super::transport::Request::Header { height } = initial.1
+            && height == super::super::transport::directory::CAPABILITY_HEIGHT
+        {
+            drop(inbound);
+            let Some(directory) = shared.directory.as_ref().filter(|_| {
+                shared.network.has_session(fingerprint).unwrap_or(false)
+                    && source.is_some_and(|ip| {
+                        shared
+                            .network
+                            .mesh_guard
+                            .verified(fingerprint, ip, Instant::now())
+                    })
+            }) else {
+                return peer
+                    .send_unavailable(initial.0, height)
+                    .map_err(|_| "directory capability unavailable".into());
+            };
+            if directory.serve(&mut peer, initial.0, shared.cancel.child(), |bytes| {
+                shared
+                    .network
+                    .mesh_uploads
+                    .reserve_directory(fingerprint, bytes, Instant::now())
+            }) {
+                shared
+                    .network
+                    .invalid_mesh_data(fingerprint, Instant::now());
+            }
+            return Ok(());
+        }
         if let super::super::transport::Request::Header { height } = initial.1
             && let Some(lane) = Lane::from_height(height)
         {
@@ -1068,6 +1835,9 @@ fn session(
             last_block: None,
             control_round: None,
         });
+    let inbound_cancel = inbound.as_ref().map(|(_, _, cancel)| cancel.clone());
+    let _ = p2p::PeerIoFailure::take();
+    let mut phase = "admission";
     let mut connected =
         shared
             .network
@@ -1076,17 +1846,20 @@ fn session(
     let renewable = peer
         .mesh_protocol()
         .is_some_and(|version| version >= MESH_RENEWAL_VERSION);
-    if renewable {
+    {
         let mut status = shared
             .network
             .inner
             .lock()
             .map_err(|_| "connection registry lock poisoned")?;
-        status
+        let connection = status
             .connections
             .get_mut(&fingerprint)
-            .ok_or("established session disappeared")?
-            .renewable = true;
+            .ok_or("established session disappeared")?;
+        connection.renewable = renewable;
+        if let Some(address) = source {
+            connection.network_group = Some(network_group(SocketAddr::new(address, 0)));
+        }
     }
     let result: Result<(), String> = (|| {
         let lanes = mesh || shared.network.lane_identities.contains(&fingerprint);
@@ -1101,20 +1874,13 @@ fn session(
         let mut sequence = network::Sequence::default();
         let mut checkpoint_cursor = 0;
         let mut policy_round = 0u8;
-        if initiator
-            && lanes
+        phase = "lane_probe";
+        let mut prelude_requests = u16::from(initiator && lanes);
+        let lanes_supported = prelude_requests != 0
             && peer
                 .probe_lanes(sequence.next().map_err(|_| "peer sequence exhausted")?)
-                .map_err(|_| "optional lane probe failed")?
-        {
-            shared
-                .network
-                .inner
-                .lock()
-                .map_err(|_| "connection registry lock poisoned")?
-                .lane_supported
-                .insert(fingerprint);
-        }
+                .map_err(|_| "optional lane probe failed")?;
+        let mut feature_generation = None;
         while !shared.cancel.is_cancelled()
             && retire.is_none_or(|retire| !retire.load(Ordering::Acquire))
             && (!mesh
@@ -1127,6 +1893,35 @@ fn session(
             if mesh {
                 peer.begin_mesh_main_round(shared.network.policy_limits()?.receipt_ceiling_seconds);
             }
+            let generation = peer.propagation_session_id();
+            if initiator
+                && feature_generation != Some(generation)
+                && peer.mesh_protocol().is_some_and(|version| version >= 2)
+                && shared
+                    .network
+                    .mesh_probe_allowed(fingerprint, Instant::now())?
+            {
+                phase = "mesh_feature_probe";
+                let features = super::super::transport::ACTIVE_MESH_FEATURES;
+                let selected = peer.probe_mesh_features(
+                    sequence.next().map_err(|_| "peer sequence exhausted")?,
+                    sequence.next().map_err(|_| "peer sequence exhausted")?,
+                    features,
+                    features,
+                );
+                let selected = match selected {
+                    Ok(selected) => selected,
+                    Err(_) => {
+                        shared
+                            .network
+                            .defer_mesh_probe(fingerprint, Instant::now())?;
+                        return Err("optional mesh feature probe failed".into());
+                    }
+                };
+                prelude_requests += if selected == 0 { 1 } else { 2 };
+            }
+            phase = "block_round";
+            let _ = p2p::PeerIoFailure::take();
             let checkpoint_headers = shared
                 .checkpoint_observer
                 .lock()
@@ -1135,7 +1930,7 @@ fn session(
             let mut round_started = initiator;
             let round = if initiator {
                 shared.network.begin_round(fingerprint)?;
-                network::initiate_with_checkpoint_headers(
+                network::initiate_with_prelude(
                     &mut peer,
                     &shared.owner,
                     &mut sequence,
@@ -1143,6 +1938,7 @@ fn session(
                         blocks: ROUND_BLOCKS,
                     },
                     checkpoint_headers,
+                    std::mem::take(&mut prelude_requests),
                 )
             } else {
                 network::respond_with_checkpoint_headers(
@@ -1161,6 +1957,13 @@ fn session(
                 )
             };
             if round_started {
+                let fetch = peer.take_fetch_observation();
+                if mesh {
+                    shared
+                        .network
+                        .mesh_guard
+                        .note_timed_download(fingerprint, fetch.0);
+                }
                 shared.network.observe_phase(
                     fingerprint,
                     0,
@@ -1169,7 +1972,7 @@ fn session(
                         .as_ref()
                         .ok()
                         .map(|round| (round.accepted, round.checked_head)),
-                    Some(peer.take_fetch_observation()),
+                    Some(fetch),
                 );
             }
             let round = round.map_err(|error| match error {
@@ -1192,18 +1995,33 @@ fn session(
                 network::Error::Discovery(_) => "peer_round_discovery_unavailable",
                 _ => "peer_round_unavailable",
             })?;
+            if feature_generation != Some(generation) {
+                shared.network.register_lane_features(
+                    fingerprint,
+                    generation,
+                    peer.mesh_features().unwrap_or(0),
+                    lanes_supported,
+                )?;
+                feature_generation = Some(generation);
+            }
+            phase = "checkpoint";
+            let _ = p2p::PeerIoFailure::take();
             let checkpoint = checkpoint_phase(&mut peer, initiator, shared, &mut checkpoint_cursor);
             shared
                 .network
                 .observe_phase(fingerprint, 1, checkpoint.is_ok(), None, None);
             checkpoint?;
-            if let Some(discovery) = discovery.filter(|_| mesh) {
+            if mesh && (discovery.is_some() || shared.network.pinned_routes.is_some()) {
                 if policy_round == 0 {
+                    phase = "policy";
+                    let _ = p2p::PeerIoFailure::take();
                     policy_phase(&mut peer, initiator, shared, discovery)?;
                 }
-                policy_round = (policy_round + 1) % 16;
+                policy_round = (policy_round + 1) % POLICY_ROUND_INTERVAL;
             }
             use super::super::transaction_exchange;
+            phase = "transactions";
+            let _ = p2p::PeerIoFailure::take();
             let transactions = if initiator {
                 transaction_exchange::initiate_observed(&mut peer, &shared.owner)
             } else {
@@ -1230,6 +2048,12 @@ fn session(
             shared
                 .network
                 .round(fingerprint, round.accepted, round.checked_head)?;
+            shared
+                .network
+                .note_local_lead(fingerprint, round.local_leads)?;
+            shared
+                .network
+                .note_peer_head(fingerprint, round.peer_head)?;
             if initiator && mesh && !seed {
                 shared.network.note_verified_prefix(
                     fingerprint,
@@ -1238,6 +2062,8 @@ fn session(
                 )?;
             }
             if renewable {
+                phase = "renewal";
+                let _ = p2p::PeerIoFailure::take();
                 let candidate =
                     renewal::exchange(&mut peer, dialer.as_mut(), &shared.network, &shared.cancel)
                         .map_err(|_| "mesh renewal control phase failed")?;
@@ -1256,11 +2082,30 @@ fn session(
         }
         Ok(())
     })();
-    connected.exit_code = Some(match &result {
-        Ok(()) => "peer_worker_completed",
-        Err(error) => worker_error_code(error),
-    });
-    result
+    let local_exit = if shared.cancel.is_cancelled() {
+        Some("peer_local_shutdown")
+    } else if retire.is_some_and(|retire| retire.load(Ordering::Acquire)) {
+        Some("peer_local_retire")
+    } else if inbound_cancel
+        .as_ref()
+        .is_some_and(p2p::Cancellation::is_cancelled)
+        || result.is_ok()
+    {
+        // A live main session can finish its loop only after a local limit
+        // changes or one of the explicit controls above requests closure.
+        Some("peer_local_admission")
+    } else {
+        None
+    };
+    let code = match (local_exit, &result) {
+        (Some(code), _) => code,
+        (None, Err(error)) => worker_error_code(error),
+        (None, Ok(())) => "peer_worker_completed",
+    };
+    connected.exit_code = Some(code);
+    connected.exit_cause = ExitCause::from_error(code, p2p::PeerIoFailure::last());
+    connected.exit_phase = phase;
+    local_exit.map_or(result, |code| Err(code.into()))
 }
 // Keep diagnostics bounded and independent of endpoint and application data.
 fn worker_error_code(error: &str) -> &'static str {
@@ -1274,6 +2119,14 @@ fn worker_error_code(error: &str) -> &'static str {
         "peer_round_owner_unavailable" => "peer_round_owner_unavailable",
         "peer_round_discovery_unavailable" => "peer_round_discovery_unavailable",
         "peer authentication unavailable" => "peer_authentication_unavailable",
+        "block_only_authentication_unavailable" => "block_only_authentication_unavailable",
+        "block_only_admission_rejected" => "block_only_admission_rejected",
+        "block_only_round_rejected" => "block_only_round_rejected",
+        "initial authenticated request rejected" => "peer_initial_request_rejected",
+        "initial request ownership rejected" => "peer_initial_request_ownership_rejected",
+        "peer_local_shutdown" => "peer_local_shutdown",
+        "peer_local_retire" => "peer_local_retire",
+        "peer_local_admission" => "peer_local_admission",
         "duplicate or excessive established session" => "peer_session_admission_rejected",
         "optional lane probe failed" => "peer_lane_probe_failed",
         "checkpoint control phase budget exhausted" => "peer_checkpoint_budget_exhausted",
@@ -1282,6 +2135,8 @@ fn worker_error_code(error: &str) -> &'static str {
         "checkpoint peer phase rejected" => "peer_checkpoint_protocol_rejected",
         "checkpoint peer phase capacity exhausted" => "peer_checkpoint_transport_capacity",
         "mesh network policy exchange failed" => "peer_policy_exchange_failed",
+        "mesh referral acknowledgment rejected" => "peer_referral_acknowledgment_rejected",
+        "mesh referral negotiation unavailable" => "peer_referral_negotiation_unavailable",
         "transaction owner wait elapsed" => "peer_transaction_owner_wait_elapsed",
         "checkpoint owner wait elapsed" => "peer_checkpoint_owner_wait_elapsed",
         "policy owner wait elapsed" => "peer_policy_owner_wait_elapsed",
@@ -1293,11 +2148,34 @@ fn worker_error_code(error: &str) -> &'static str {
         _ => "peer_worker_other_failure",
     }
 }
+fn worker_phase(code: &str, discovery: bool, lane: u8) -> &'static str {
+    if discovery {
+        return "discovery";
+    }
+    match code {
+        "peer_authentication_unavailable" | "block_only_authentication_unavailable" => {
+            "authentication"
+        }
+        "block_only_admission_rejected" => "admission",
+        "block_only_round_rejected" => "block_round",
+        "peer_initial_request_rejected" | "peer_initial_request_ownership_rejected" => {
+            "initial_request"
+        }
+        "peer_lane_probe_failed" => "lane_probe",
+        "peer_policy_exchange_failed" | "peer_policy_owner_wait_elapsed" => "policy",
+        "peer_renewal_control_failed" => "renewal",
+        code if code.starts_with("peer_round_") => "block_round",
+        code if code.starts_with("peer_checkpoint_") => "checkpoint",
+        code if code.starts_with("peer_transaction_") => "transactions",
+        _ if lane != 0 => "auxiliary_lane",
+        _ => "worker",
+    }
+}
 fn policy_phase(
     peer: &mut Peer<p2p::NativeTlsChannel>,
     initiator: bool,
     shared: &Shared,
-    discovery: &Discovery,
+    discovery: Option<&Discovery>,
 ) -> Result<(), String> {
     let (sequence, bytes) = {
         let schedule = shared.network.policy()?;
@@ -1316,7 +2194,9 @@ fn policy_phase(
     else {
         return Ok(());
     };
-    let reachable = discovery.recent_seeds(Instant::now())?;
+    let reachable = shared
+        .network
+        .reachable_policy_routes(discovery, Instant::now())?;
     let owner = owner_before(
         shared,
         &p2p::Deadline::new(peer.owner_wait(p2p::CONTROL_TIMEOUT)),
@@ -1362,7 +2242,7 @@ impl PolicyInbox {
         &mut self,
         path: &Path,
         shared: &Shared,
-        discovery: &Discovery,
+        discovery: Option<&Discovery>,
         now: Instant,
     ) -> Result<(), String> {
         use super::super::mesh_policy::{Error, MAX_PACKET_BYTES};
@@ -1386,7 +2266,7 @@ impl PolicyInbox {
         if self.checked == Some(identity) {
             return Ok(());
         }
-        let reachable = discovery.recent_seeds(now)?;
+        let reachable = shared.network.reachable_policy_routes(discovery, now)?;
         let Ok(owner) = shared.owner.try_lock() else {
             return Ok(());
         };
@@ -1612,15 +2492,20 @@ fn spawn(
         Job::DialSeed(_, expected, lane) => {
             Some((expected.fingerprint(), lane.map_or(0, |lane| lane as u8)))
         }
-        Job::DialMesh(record, lane, _) => Some((
+        Job::DialMesh(record, lane) => Some((
             record.descriptor().fingerprint(),
             lane.map_or(0, |lane| lane as u8),
         )),
+        Job::DialBlockOnly(record) => {
+            Some((record.descriptor().fingerprint(), block_only::WORKER_CLASS))
+        }
+        #[cfg(unix)]
+        Job::Directory(route) => Some((route.peer(), directory::WORKER_LANE)),
         _ => None,
     };
     let discover = matches!(job, Job::Discover(_));
     let mesh_primary = match &job {
-        Job::DialMesh(record, None, _) => Some(record.clone()),
+        Job::DialMesh(record, None) => Some(record.clone()),
         _ => None,
     };
     let seed = match &job {
@@ -1629,43 +2514,76 @@ fn spawn(
     };
     let authenticated = Arc::new(AtomicBool::new(false));
     let worker_authenticated = authenticated.clone();
-    let isolation_extra = matches!(job, Job::DialMesh(_, None, true));
-    let retire =
-        (seed.is_some() || mesh_primary.is_some()).then(|| Arc::new(AtomicBool::new(false)));
+    let block_peer = match &job {
+        Job::DialBlockOnly(record) => Some(record.clone()),
+        _ => None,
+    };
+    let retire = (seed.is_some() || mesh_primary.is_some() || block_peer.is_some())
+        .then(|| Arc::new(AtomicBool::new(false)));
     let worker_retire = retire.clone();
     let handle = std::thread::Builder::new()
         .name("eng2-peer-worker".into())
         .stack_size(2 * 1024 * 1024)
         .spawn(move || {
             let _charge = reservation;
-            let source = match &job {
-                Job::Dial(endpoint, _, _) | Job::DialSeed(endpoint, _, _) => Some(endpoint.ip()),
-                Job::DialMesh(record, _, _) => Some(record.address().ip()),
-                Job::Accept(socket, ..) => socket.peer_addr().ok().map(|address| address.ip()),
-                Job::Discover(_) => None,
-            };
-            if discovery.is_some()
-                && source
-                    .is_some_and(|ip| !shared.network.mesh_guard.admits_address(ip, Instant::now()))
-            {
-                return Ok(());
-            }
-            let renewal_destination = match &job {
-                Job::DialSeed(endpoint, expected, None) => Some(renewal::Destination {
-                    endpoint: *endpoint,
-                    expected: expected.clone(),
-                }),
-                Job::DialMesh(record, None, _) => Some(renewal::Destination {
-                    endpoint: discovery
+            let result: Result<(), String> = (|| {
+                let source = match &job {
+                    Job::Dial(endpoint, _, _) | Job::DialSeed(endpoint, _, _) => {
+                        Some(endpoint.ip())
+                    }
+                    Job::DialMesh(record, _) | Job::DialBlockOnly(record) => {
+                        Some(record.address().ip())
+                    }
+                    Job::Accept(socket, ..) => socket.peer_addr().ok().map(|address| address.ip()),
+                    Job::Discover(_) => None,
+                    #[cfg(unix)]
+                    Job::Directory(_) => None,
+                };
+                if (discovery.is_some() || shared.network.pinned_routes.is_some())
+                    && source.is_some_and(|ip| {
+                        !shared.network.mesh_guard.admits_address(ip, Instant::now())
+                    })
+                {
+                    return Err("peer_local_admission".into());
+                }
+                if let Job::DialBlockOnly(record) = &job {
+                    let route = discovery
                         .as_ref()
                         .ok_or("mesh discovery is unavailable")?
-                        .dial(record)?,
-                    expected: p2p::ExpectedPeer::from_signed_endpoint(record),
-                }),
-                _ => None,
-            };
-            let (peer, initiator, lane, pending_inbound) =
-                match job {
+                        .dial(record)?;
+                    let peer = connector
+                        .connect_mesh(
+                            record,
+                            route,
+                            MeshRoute::BlockOnly,
+                            role,
+                            shared.cancel.clone(),
+                        )
+                        .map_err(|_| "block_only_authentication_unavailable")?;
+                    return block_only::run(
+                        peer,
+                        &shared,
+                        route.ip(),
+                        None,
+                        &worker_authenticated,
+                        worker_retire.as_deref(),
+                    );
+                }
+                let renewal_destination = match &job {
+                    Job::DialSeed(endpoint, expected, None) => Some(renewal::Destination {
+                        endpoint: *endpoint,
+                        expected: expected.clone(),
+                    }),
+                    Job::DialMesh(record, None) => Some(renewal::Destination {
+                        endpoint: discovery
+                            .as_ref()
+                            .ok_or("mesh discovery is unavailable")?
+                            .dial(record)?,
+                        expected: p2p::ExpectedPeer::from_signed_endpoint(record),
+                    }),
+                    _ => None,
+                };
+                let (peer, initiator, lane, pending_inbound) = match job {
                     Job::Dial(endpoint, peer, lane) => (
                         connector.connect(endpoint, peer, role, shared.cancel.clone()),
                         true,
@@ -1678,7 +2596,8 @@ fn spawn(
                         lane,
                         None,
                     ),
-                    Job::DialMesh(record, lane, _) => (
+                    Job::DialBlockOnly(_) => unreachable!("block-only job dispatched separately"),
+                    Job::DialMesh(record, lane) => (
                         connector.connect_mesh(
                             &record,
                             discovery
@@ -1693,15 +2612,22 @@ fn spawn(
                         lane,
                         None,
                     ),
-                    Job::Discover(query) => {
-                        return discovery.ok_or("mesh discovery is unavailable")?.query(
-                            query,
-                            &connector,
-                            role,
-                            shared.cancel.clone(),
-                        );
+                    #[cfg(unix)]
+                    Job::Directory(route) => {
+                        return route.fetch(&connector, role, &shared, discovery.as_deref());
                     }
-                    Job::Accept(socket, accepted, pending_inbound, admission) => {
+                    Job::Discover(query) => {
+                        return discovery
+                            .ok_or("mesh discovery is unavailable")?
+                            .query_with_options(
+                                query,
+                                &connector,
+                                role,
+                                shared.cancel.clone(),
+                                shared.network.optional_features.hole_punching,
+                            );
+                    }
+                    Job::Accept(socket, accepted, pending_inbound, pending_source, admission) => {
                         let address = socket
                             .peer_addr()
                             .map_err(|_| "peer source address unavailable")?;
@@ -1709,8 +2635,15 @@ fn spawn(
                         let (mut peer, mesh) = connector
                             .accept_routed(socket, accepted, role, cancel.clone(), admission)
                             .map_err(|_| "peer authentication unavailable")?;
+                        drop(pending_source);
                         match mesh {
                             Some(MeshRoute::Probe) => {
+                                if shared.network.optional_features.hole_punching {
+                                    return super::mesh_optional::respond_probe_or_punch(
+                                        &mut peer, true,
+                                    )
+                                    .map_err(|_| "mesh probe request failed".into());
+                                }
                                 return mesh_discovery::respond_probe(&mut peer)
                                     .map_err(|_| "mesh probe request failed".into());
                             }
@@ -1718,6 +2651,19 @@ fn spawn(
                                 return discovery
                                     .ok_or("mesh discovery is unavailable")?
                                     .introduce(peer, address.ip(), &connector, role, cancel);
+                            }
+                            Some(MeshRoute::BlockOnly) => {
+                                return block_only::run(
+                                    peer,
+                                    &shared,
+                                    address.ip(),
+                                    Some((
+                                        pending_inbound.ok_or("block_only_admission_rejected")?,
+                                        cancel,
+                                    )),
+                                    &worker_authenticated,
+                                    None,
+                                );
                             }
                             Some(MeshRoute::Renewal) => {
                                 if !shared.network.mesh_guard.verified(
@@ -1738,38 +2684,49 @@ fn spawn(
                         }
                     }
                 };
-            let peer = peer.map_err(|_| "peer authentication unavailable")?;
-            if peer.is_mesh_session()
-                && source.is_some_and(|ip| {
-                    !shared
-                        .network
-                        .mesh_guard
-                        .verified(peer.peer(), ip, Instant::now())
-                })
-            {
-                return Ok(());
-            }
-            worker_authenticated.store(true, Ordering::Release);
-            let dialer = renewal_destination.map(|destination| {
-                renewal::Dialer::new(
-                    destination,
-                    connector,
-                    role,
-                    shared.cancel.clone(),
-                    shared.budget.clone(),
+                let peer = peer.map_err(|_| "peer authentication unavailable")?;
+                if peer.is_mesh_session()
+                    && source.is_some_and(|ip| {
+                        !shared
+                            .network
+                            .mesh_guard
+                            .verified(peer.peer(), ip, Instant::now())
+                    })
+                {
+                    return Err("peer_local_admission".into());
+                }
+                worker_authenticated.store(true, Ordering::Release);
+                let dialer = renewal_destination.map(|destination| {
+                    renewal::Dialer::new(
+                        destination,
+                        connector,
+                        role,
+                        shared.cancel.clone(),
+                        shared.budget.clone(),
+                    )
+                });
+                session(
+                    peer,
+                    initiator,
+                    &shared,
+                    lane,
+                    pending_inbound,
+                    worker_retire.as_deref(),
+                    discovery.as_deref(),
+                    seed.is_some(),
+                    dialer,
+                    source,
                 )
-            });
-            session(
-                peer,
-                initiator,
-                &shared,
-                lane,
-                pending_inbound,
-                worker_retire.as_deref(),
-                discovery.as_deref(),
-                seed.is_some(),
-                dialer,
-            )
+            })();
+            let code = match &result {
+                Ok(()) => "peer_worker_completed",
+                Err(_) if shared.cancel.is_cancelled() => "peer_local_shutdown",
+                Err(error) => worker_error_code(error),
+            };
+            WorkerOutcome {
+                code,
+                cause: ExitCause::from_error(code, p2p::PeerIoFailure::take()),
+            }
         })
         .map_err(|_| "peer worker creation failed")?;
     Ok(Worker {
@@ -1779,13 +2736,14 @@ fn spawn(
         discover,
         mesh_primary,
         seed,
-        isolation_extra,
+        block_peer,
         retire,
     })
 }
 pub(super) fn run(
     directory: &Path,
     config: config::Configuration,
+    mapping: super::mesh_port_mapping::Preparation,
     genesis: Arc<Genesis>,
     identity: Arc<NativeIdentity>,
     shared: Arc<Shared>,
@@ -1796,9 +2754,10 @@ pub(super) fn run(
         .fingerprint();
     let discovery = config
         .mesh_limits
+        .filter(|_| !config.mesh_pinned_only)
         .map(|_| Discovery::open(directory, identity.clone(), &config).map(Arc::new))
         .transpose()?;
-    if discovery.is_some() {
+    if config.mesh_limits.is_some() {
         let owner = shared
             .owner
             .lock()
@@ -1827,20 +2786,23 @@ pub(super) fn run(
                 .engine()
                 .body_policy(),
         )
-        .map_err(|_| "resident connector configuration rejected")?,
+        .map_err(|_| "resident connector configuration rejected")?
+        .with_pinned_routes(config.pinned_routes()),
     );
     connector.set_minimum_mesh_protocol(shared.network.minimum_mesh_protocol()?);
-    let listener = config
-        .listen
-        .map(|address| {
+    let automatic = mapping.listener.is_some();
+    let listener = match (mapping.listener, config.listen) {
+        (Some(listener), _) => Some(listener),
+        (None, Some(address)) => {
             let socket =
                 TcpListener::bind(address).map_err(|_| "explicit resident listener unavailable")?;
             socket
                 .set_nonblocking(true)
                 .map_err(|_| "resident listener mode unavailable")?;
-            Ok::<_, String>(socket)
-        })
-        .transpose()?;
+            Some(socket)
+        }
+        (None, None) => None,
+    };
     let admission_charge = shared
         .budget
         .reserve(WORKER_BYTES)
@@ -1858,15 +2820,23 @@ pub(super) fn run(
         handle: Some(admission),
         cancel: shared.cancel.clone(),
     };
-    let _port_mapping = config
-        .mesh_port_mapping_gateway
-        .zip(config.listen)
-        .zip(discovery.clone())
-        .map(|((gateway, listener), discovery)| {
-            super::mesh_port_mapping::Worker::start(gateway, listener, discovery, &shared.cancel)
-                .map_err(|_| "port mapping worker creation failed")
-        })
-        .transpose()?;
+    let port_mapping = discovery.as_ref().and_then(|discovery| {
+        let router = match mapping.router {
+            Ok(router) => router?,
+            Err(code) => {
+                let _ = discovery.set_mapping_failure(Some(code));
+                return None;
+            }
+        };
+        match super::mesh_port_mapping::Worker::start(router, discovery.clone(), &shared.cancel) {
+            Ok(worker) => Some(worker),
+            Err(_) => {
+                let _ = discovery.set_mapping_failure(Some("worker_unavailable"));
+                None
+            }
+        }
+    });
+    let concurrent_seeds = shared.network.concurrent_seed_sessions;
     let mut workers: Vec<Worker> = Vec::new();
     let max_workers = config.mesh_limits.map_or(MAX_TOTAL_WORKERS, |limits| {
         let inbound = limits.inbound.max(512);
@@ -1875,14 +2845,19 @@ pub(super) fn run(
     let inbound_handshakes = config
         .mesh_limits
         .map(|_| p2p::Budget::new(MAX_PENDING_INBOUND));
+    let pending_sources = PendingInboundSources::default();
     let mut backoff: BTreeMap<(Hash, u8), Backoff> = BTreeMap::new();
     let mut rotating_peer = None;
     let mut outbound_rotations = 0u64;
     let mut next_mesh_sample = Instant::now();
     let mut next_policy_inbox = next_mesh_sample;
+    #[cfg(unix)]
+    let mut directory_schedule = self::directory::Schedule::default();
     let policy_inbox_path = directory.join("mesh-network-policy-inbox.json");
     let mut policy_inbox = PolicyInbox::default();
     let mut isolation = Isolation::new(next_mesh_sample);
+    let mut diversity = diversity::Diversity::default();
+    let mut diversity_recovery = "idle";
     let mut anchor_candidates = Vec::new();
     let mut seeds = Vec::new();
     let result = (|| {
@@ -1895,15 +2870,20 @@ pub(super) fn run(
                 if workers[index].handle.is_finished() {
                     let worker = workers.swap_remove(index);
                     let result = worker.handle.join();
-                    let code = match &result {
-                        Ok(Ok(())) => "peer_worker_completed",
-                        Err(_) => "peer_worker_panicked",
-                        Ok(Err(error)) => worker_error_code(error),
-                    };
+                    let WorkerOutcome { code, cause } = result.unwrap_or(WorkerOutcome {
+                        code: "peer_worker_panicked",
+                        cause: ExitCause::Panic,
+                    });
                     let mut diagnostic = WorkerExitDiagnostic {
                         code,
                         outbound: worker.outbound.is_some(),
                         lane: worker.outbound.map_or(0, |p| p.1),
+                        cause,
+                        phase: worker_phase(
+                            code,
+                            worker.discover,
+                            worker.outbound.map_or(0, |p| p.1),
+                        ),
                         retry_until: None,
                         failures: 0,
                     };
@@ -1931,6 +2911,8 @@ pub(super) fn run(
                         .lock()
                         .map_err(|_| "connection registry lock poisoned")?;
                     status.worker_exits = status.worker_exits.saturating_add(1);
+                    let count = &mut status.worker_exit_counts[cause as usize];
+                    *count = count.saturating_add(1);
                     status.last_worker_exit = Some(diagnostic);
                 } else {
                     index += 1;
@@ -1946,35 +2928,56 @@ pub(super) fn run(
                 .filter(|(active, _)| *active)
                 .map(|(_, seed)| (seed.expected.fingerprint(), seed.endpoint))
                 .collect();
-            let mut seed_in_use = workers.iter().any(|worker| worker.seed.is_some());
-            let mut active_seed_in_use = workers.iter().any(|worker| {
-                worker
-                    .seed
-                    .is_some_and(|seed| active_routes.contains(&seed))
-            });
-            let mut active_seed_connected = false;
-            for worker in &workers {
-                if let Some(route) = worker.seed
-                    && active_routes.contains(&route)
-                    && shared.network.has_session(route.0)?
-                {
-                    active_seed_connected = true;
-                    break;
+            let mut seed_in_use = false;
+            let mut active_seed_in_use = false;
+            if concurrent_seeds {
+                // Retire only an address no longer authorized by the discovery
+                // roster. A healthy fallback can coexist with active routes.
+                let authorized: BTreeSet<_> = seeds
+                    .iter()
+                    .map(|(_, seed)| (seed.expected.fingerprint(), seed.endpoint))
+                    .collect();
+                for worker in &workers {
+                    if worker
+                        .seed
+                        .is_some_and(|route| !authorized.contains(&route))
+                        && let Some(retire) = &worker.retire
+                    {
+                        retire.store(true, Ordering::Release);
+                    }
                 }
-            }
-            for worker in &workers {
-                if let Some((id, address)) = worker.seed
-                    && !active_routes.contains(&(id, address))
-                    && (active_seed_connected || active_routes.iter().any(|(peer, _)| *peer == id))
-                    && let Some(retire) = &worker.retire
-                {
-                    retire.store(true, Ordering::Release);
+            } else if !config.mesh_pinned_only {
+                seed_in_use = workers.iter().any(|worker| worker.seed.is_some());
+                active_seed_in_use = workers.iter().any(|worker| {
+                    worker
+                        .seed
+                        .is_some_and(|seed| active_routes.contains(&seed))
+                });
+                let mut active_seed_connected = false;
+                for worker in &workers {
+                    if let Some(route) = worker.seed
+                        && active_routes.contains(&route)
+                        && shared.network.has_session(route.0)?
+                    {
+                        active_seed_connected = true;
+                        break;
+                    }
+                }
+                for worker in &workers {
+                    if let Some((id, address)) = worker.seed
+                        && !active_routes.contains(&(id, address))
+                        && (active_seed_connected
+                            || active_routes.iter().any(|(peer, _)| *peer == id))
+                        && let Some(retire) = &worker.retire
+                    {
+                        retire.store(true, Ordering::Release);
+                    }
                 }
             }
             let fixed = || {
                 config
                     .outbound_peers()
-                    .filter(|destination| !destination.mesh_seed)
+                    .filter(|destination| config.mesh_pinned_only || !destination.mesh_seed)
             };
             for (active, destination) in fixed()
                 .map(|peer| (false, peer))
@@ -1986,7 +2989,10 @@ pub(super) fn run(
                 let peer = destination.expected.fingerprint();
                 // One deterministic dialer for two listening service peers;
                 // outbound-only miners always initiate their pinned route.
-                if (destination.mesh_seed && (active_seed_in_use || !active && seed_in_use))
+                if (destination.mesh_seed
+                    && !config.mesh_pinned_only
+                    && !concurrent_seeds
+                    && (active_seed_in_use || !active && seed_in_use))
                     || (!destination.mesh_seed && listener.is_some() && local > peer)
                     || workers.iter().any(|w| w.outbound == Some((peer, 0)))
                     || backoff
@@ -2074,26 +3080,96 @@ pub(super) fn run(
                     }
                 }
             }
-            if let Some(discovery) = &discovery {
+            if mesh_tick && config.mesh_limits.is_some() {
                 let now = Instant::now();
-                if mesh_tick {
-                    next_mesh_sample = now + Duration::from_secs(1);
+                next_mesh_sample = now + Duration::from_secs(1);
+                if let Some(discovery) = &discovery {
                     discovery.maintenance(now)?;
-                    if now >= next_policy_inbox {
-                        next_policy_inbox = now + Duration::from_secs(15);
-                        policy_inbox.check(&policy_inbox_path, &shared, discovery, now)?;
-                    }
-                    if let Ok(owner) = shared.owner.try_lock()
-                        && let Ok(head) = owner.head()
-                    {
+                }
+                if now >= next_policy_inbox {
+                    next_policy_inbox = now + Duration::from_secs(15);
+                    policy_inbox.check(&policy_inbox_path, &shared, discovery.as_deref(), now)?;
+                }
+                if let Ok(mut owner) = shared.owner.try_lock()
+                    && let Ok(head) = owner.head()
+                {
+                    if let Some(discovery) = &discovery {
                         let finalized = owner.store().finality_fence().map(|(height, _)| height);
                         if isolation.observe(now, (head.height, head.id), finalized) {
                             discovery.retry_seeds(now)?;
                         }
-                        if let Some(schedule) = shared.network.policy()?.as_mut() {
-                            let _ = schedule.advance(head.height);
+                        let tip = (head.height, head.id);
+                        shared
+                            .network
+                            .stalled
+                            .store(isolation.stalled(now), Ordering::Release);
+                        shared.headers.yield_search(
+                            isolation.may_yield(now) && shared.network.seed_ahead(tip, now)?,
+                        );
+                        if isolation.stalled(now)
+                            && !shared.network.tip_confirmed(tip, now)?
+                            && isolation.recovery_due(now)
+                        {
+                            // Do what a restart would do, without stopping: ask the
+                            // bootstrap servers again, forget failed searches and
+                            // give up one neighbor that has nothing newer.
+                            let _ = owner.restart_branch_search();
+                            discovery.retry_seeds(now)?;
+                            backoff.retain(|(peer, _), _| {
+                                !seeds
+                                    .iter()
+                                    .any(|(_, seed)| seed.expected.fingerprint() == *peer)
+                            });
+                            if rotating_peer.is_none()
+                                && let Some(peer) = shared.network.outbound_without_progress(tip)?
+                                && let Some(retire) = workers
+                                    .iter()
+                                    .find(|worker| {
+                                        worker.outbound == Some((peer, 0))
+                                            && worker.mesh_primary.is_some()
+                                    })
+                                    .and_then(|worker| worker.retire.as_ref())
+                            {
+                                retire.store(true, Ordering::Release);
+                                rotating_peer = Some((peer, 0));
+                                outbound_rotations = outbound_rotations.saturating_add(1);
+                            }
                         }
                     }
+                    if let Some(schedule) = shared.network.policy()?.as_mut() {
+                        let _ = schedule.advance(head.height);
+                    }
+                }
+                let schedule = shared.network.policy()?;
+                let active = schedule.as_ref().and_then(|policy| policy.active());
+                connector.set_minimum_mesh_protocol(
+                    active.map_or(1, |policy| policy.limits().minimum_protocol),
+                );
+                if let Some(policy) = active {
+                    let limits = policy.limits();
+                    shared
+                        .network
+                        .mesh_uploads
+                        .configure(
+                            usize::from(limits.send_parallelism),
+                            Duration::from_secs(u64::from(limits.send_queue_seconds)),
+                        )
+                        .map_err(|_| "mesh upload policy unavailable")?;
+                }
+            }
+            if let Some(discovery) = &discovery {
+                let now = Instant::now();
+                let (neighbors, independent_groups) = if mesh_tick {
+                    let sample = shared.network.diversity_sample(now)?;
+                    diversity.observe(sample.0, &sample.1);
+                    if diversity.warning.is_none() {
+                        diversity_recovery = "idle";
+                    }
+                    sample
+                } else {
+                    (0, diversity::Groups::new())
+                };
+                if mesh_tick {
                     let mut observation = discovery.status(now)?;
                     {
                         let schedule = shared.network.policy()?;
@@ -2102,10 +3178,8 @@ pub(super) fn run(
                             json!(active.map_or(0, |policy| policy.sequence()));
                         observation["policy_upgrade_hint"] =
                             json!(active.map(|policy| policy.upgrade_hint()));
-                        let minimum_protocol =
-                            active.map_or(1, |policy| policy.limits().minimum_protocol);
-                        observation["minimum_protocol"] = json!(minimum_protocol);
-                        connector.set_minimum_mesh_protocol(minimum_protocol);
+                        observation["minimum_protocol"] =
+                            json!(active.map_or(1, |policy| policy.limits().minimum_protocol));
                         if let Some(policy) = active {
                             let limits = policy.limits();
                             discovery.apply_policy(
@@ -2114,26 +3188,34 @@ pub(super) fn run(
                                 limits,
                                 now,
                             )?;
-                            shared
-                                .network
-                                .mesh_uploads
-                                .configure(
-                                    usize::from(limits.send_parallelism),
-                                    Duration::from_secs(u64::from(limits.send_queue_seconds)),
-                                )
-                                .map_err(|_| "mesh upload policy unavailable")?;
                         }
                     }
                     let (inbound, outbound) = shared
                         .network
                         .mesh_capacity(config.mesh_limits.ok_or("mesh node limits unavailable")?)?;
-                    observation["inbound_limit"] = json!(inbound);
+                    let accepting =
+                        listener.is_some() && (!automatic || discovery.mapping_active());
+                    observation["inbound_limit"] = json!(if accepting { inbound } else { 0 });
+                    observation["listen_port"] = json!(config.listen.map(|listen| listen.port()));
                     observation["outbound_limit"] = json!(outbound);
+                    observation["block_only"] = shared.network.block_only_status()?;
                     observation["outbound_rotations"] = json!(outbound_rotations);
                     observation["isolation_active"] = json!(isolation.active);
                     observation["policy_inbox"] = json!(policy_inbox.status);
                     observation["isolation_events"] = json!(isolation.episodes);
+                    observation["chain_recoveries"] = json!(isolation.recoveries);
+                    observation["neighbor_diversity"] = json!({
+                        "warning": diversity.warning.map(diversity::Risk::code),
+                        "recent_full_neighbors": neighbors,
+                        "network_groups": independent_groups.len(),
+                        "recovery_checks": diversity.recovery_checks,
+                        "recovery": diversity_recovery,
+                    });
                     observation["peer_guard"] = shared.network.mesh_guard.report(Instant::now());
+                    observation["optional_features"] = json!({
+                        "hole_punching": shared.network.optional_features.hole_punching,
+                        "peer_scoring": shared.network.optional_features.peer_scoring,
+                    });
                     {
                         let mut status = shared
                             .network
@@ -2153,16 +3235,6 @@ pub(super) fn run(
                         candidates.sort_unstable();
                         anchor_candidates = candidates.into_iter().map(|(_, peer)| peer).collect();
                         status.discovery = Some(observation);
-                        status.isolation_active = isolation.active;
-                    }
-                    if !isolation.active {
-                        for retire in workers
-                            .iter()
-                            .filter(|worker| worker.isolation_extra)
-                            .filter_map(|worker| worker.retire.as_ref())
-                        {
-                            retire.store(true, Ordering::Release);
-                        }
                     }
                     backoff.retain(|_, retry| {
                         now.saturating_duration_since(retry.until) < Duration::from_secs(3600)
@@ -2200,19 +3272,29 @@ pub(super) fn run(
                 }
                 let mut groups = BTreeMap::new();
                 let mut dynamic = 0;
-                let mut excluded: BTreeSet<_> = shared
-                    .network
-                    .inner
-                    .lock()
-                    .map_err(|_| "connection registry lock poisoned")?
-                    .connections
-                    .keys()
-                    .copied()
-                    .collect();
+                let mut excluded: BTreeSet<_> = {
+                    let status = shared
+                        .network
+                        .inner
+                        .lock()
+                        .map_err(|_| "connection registry lock poisoned")?;
+                    status
+                        .connections
+                        .keys()
+                        .chain(status.block_only.keys())
+                        .copied()
+                        .collect()
+                };
                 excluded.insert(local);
                 excluded.extend(config.peers.iter().map(|peer| peer.expected.fingerprint()));
                 excluded.extend(seeds.iter().map(|(_, seed)| seed.expected.fingerprint()));
+                let mut block_outbound = 0;
                 for worker in &workers {
+                    if let Some(record) = &worker.block_peer {
+                        *groups.entry(network_group(record.address())).or_insert(0) += 1;
+                        excluded.insert(record.descriptor().fingerprint());
+                        block_outbound += 1;
+                    }
                     if let Some(record) = &worker.mesh_primary {
                         let group = network_group(record.address());
                         *groups.entry(group).or_insert(0) += 1;
@@ -2228,7 +3310,53 @@ pub(super) fn run(
                 let (_, outbound) = shared
                     .network
                     .mesh_capacity(config.mesh_limits.expect("mesh discovery requires limits"))?;
-                let target = outbound + ISOLATION_NEIGHBORS * usize::from(isolation.active);
+                let target = outbound;
+                let mut preferred = None;
+                if mesh_tick && diversity.recovery_due(now) {
+                    preferred = discovery
+                        .candidates(&excluded, 32)?
+                        .into_iter()
+                        .find(|entry| {
+                            let group = network_group(entry.address());
+                            !independent_groups.contains_key(&group)
+                                && groups.get(&group).copied().unwrap_or(0) < MAX_OUTBOUND_PER_GROUP
+                                && shared
+                                    .network
+                                    .mesh_guard
+                                    .admits_address(entry.address().ip(), now)
+                                && shared
+                                    .network
+                                    .mesh_guard
+                                    .admits_peer(entry.descriptor().fingerprint(), now)
+                        });
+                    diversity_recovery = "no_verified_route_in_new_group";
+                    if preferred.is_some() && dynamic < target {
+                        diversity_recovery = "verified_route_available";
+                    } else if preferred.is_some() {
+                        diversity_recovery = "at_capacity";
+                        // Respect the signed session limit. Only rotate a route
+                        // from a group represented by another recent full session.
+                        let victim = workers.iter().find(|worker| {
+                            rotating_peer.is_none()
+                                && worker.mesh_primary.as_ref().is_some_and(|record| {
+                                    diversity::redundant_route(
+                                        neighbors,
+                                        &independent_groups,
+                                        network_group(record.address()),
+                                    )
+                                })
+                        });
+                        if let Some(worker) = victim
+                            && let (Some(outbound), Some(retire)) =
+                                (worker.outbound, &worker.retire)
+                        {
+                            retire.store(true, Ordering::Release);
+                            rotating_peer = Some(outbound);
+                            outbound_rotations = outbound_rotations.saturating_add(1);
+                            diversity_recovery = "rotating_redundant_route";
+                        }
+                    }
+                }
                 if mesh_tick && dynamic >= outbound && rotating_peer.is_none() {
                     for peer in shared.network.outbound_behind(now)? {
                         let Some(worker) = workers
@@ -2262,17 +3390,41 @@ pub(super) fn run(
                     }
                 }
                 if mesh_tick && dynamic < target && workers.len() < max_workers - 1 {
-                    for record in discovery.candidates(&excluded, 32)? {
+                    let mut candidates = discovery.candidates(&excluded, 32)?;
+                    if let Some(preferred) = preferred {
+                        candidates.retain(|entry| {
+                            entry.descriptor().fingerprint() != preferred.descriptor().fingerprint()
+                        });
+                        candidates.insert(0, preferred);
+                    } else if diversity.warning.is_some() {
+                        // A preceding recovery check may have retired a redundant
+                        // route. Fill the free slot through the existing dial path.
+                        candidates.sort_by_key(|entry| {
+                            independent_groups.contains_key(&network_group(entry.address()))
+                        });
+                    }
+                    let mut full_route_available = false;
+                    for record in candidates {
                         let group = network_group(record.address());
                         let count = groups.entry(group).or_insert(0);
-                        if *count >= MAX_OUTBOUND_PER_GROUP {
+                        if *count >= MAX_OUTBOUND_PER_GROUP
+                            || !shared
+                                .network
+                                .mesh_guard
+                                .admits_address(record.address().ip(), now)
+                            || !shared
+                                .network
+                                .mesh_guard
+                                .admits_peer(record.descriptor().fingerprint(), now)
+                        {
                             continue;
                         }
+                        full_route_available = true;
                         match admit_worker(
                             shared.budget.reserve_observed(WORKER_BYTES),
                             |charge| {
                                 spawn(
-                                    Job::DialMesh(record, None, dynamic >= outbound),
+                                    Job::DialMesh(record.clone(), None),
                                     connector.clone(),
                                     config.role,
                                     shared.clone(),
@@ -2285,8 +3437,84 @@ pub(super) fn run(
                             WorkerAdmission::Deferred => break,
                         }
                         *count += 1;
+                        excluded.insert(record.descriptor().fingerprint());
                         dynamic += 1;
                         if dynamic == target || workers.len() == max_workers - 1 {
+                            break;
+                        }
+                    }
+                    // A full-slot deficit can persist when every remaining eligible
+                    // identity is already assigned to the optional block pool.
+                    // Release one stream so its identity can compete for SWM1.
+                    if !full_route_available
+                        && !workers.iter().any(|worker| {
+                            worker.block_peer.is_some()
+                                && worker
+                                    .retire
+                                    .as_ref()
+                                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                        })
+                    {
+                        let victim = workers.iter().find(|worker| {
+                            let Some(record) = &worker.block_peer else {
+                                return false;
+                            };
+                            let identity = record.descriptor().fingerprint();
+                            worker.authenticated.load(Ordering::Acquire)
+                                && backoff
+                                    .get(&(identity, 0))
+                                    .is_none_or(|retry| retry.ready(now))
+                                && shared.network.mesh_guard.admits_peer(identity, now)
+                        });
+                        if let Some(retire) = victim.and_then(|worker| worker.retire.as_ref()) {
+                            retire.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                if mesh_tick
+                    && dynamic >= target
+                    && block_outbound < config::MeshLimits::BLOCK_OUTBOUND
+                {
+                    let mut block_excluded = excluded;
+                    block_excluded.extend(backoff.iter().filter_map(|(&(peer, kind), retry)| {
+                        (kind == block_only::WORKER_CLASS && !retry.ready(now)).then_some(peer)
+                    }));
+                    for record in discovery.candidates(&block_excluded, 32)? {
+                        if workers.len() >= max_workers - 1 {
+                            break;
+                        }
+                        let count = groups.entry(network_group(record.address())).or_insert(0);
+                        if *count >= MAX_OUTBOUND_PER_GROUP
+                            || !shared
+                                .network
+                                .mesh_guard
+                                .admits_address(record.address().ip(), now)
+                            || !shared
+                                .network
+                                .mesh_guard
+                                .admits_peer(record.descriptor().fingerprint(), now)
+                        {
+                            continue;
+                        }
+                        match admit_worker(
+                            shared.budget.reserve_observed(WORKER_BYTES),
+                            |charge| {
+                                spawn(
+                                    Job::DialBlockOnly(record),
+                                    connector.clone(),
+                                    config.role,
+                                    shared.clone(),
+                                    charge,
+                                    Some(discovery.clone()),
+                                )
+                            },
+                        )? {
+                            WorkerAdmission::Ready(worker) => workers.push(worker),
+                            WorkerAdmission::Deferred => break,
+                        }
+                        *count += 1;
+                        block_outbound += 1;
+                        if block_outbound == config::MeshLimits::BLOCK_OUTBOUND {
                             break;
                         }
                     }
@@ -2309,9 +3537,22 @@ pub(super) fn run(
                             .cloned()
                             .collect::<Vec<_>>()
                     };
+                    let mut block_lane_workers = workers
+                        .iter()
+                        .filter(|worker| {
+                            worker
+                                .outbound
+                                .is_some_and(|(_, lane)| lane == Lane::Bodies as u8)
+                        })
+                        .count();
                     for record in supported {
                         let peer = record.descriptor().fingerprint();
                         for lane in [Lane::Headers, Lane::Bodies] {
+                            if lane == Lane::Bodies
+                                && block_lane_workers >= config::MeshLimits::BLOCK_OUTBOUND
+                            {
+                                break;
+                            }
                             if workers.len() >= max_workers - 1 {
                                 break;
                             }
@@ -2325,7 +3566,7 @@ pub(super) fn run(
                                 shared.budget.reserve_observed(WORKER_BYTES),
                                 |charge| {
                                     spawn(
-                                        Job::DialMesh(record.clone(), Some(lane), false),
+                                        Job::DialMesh(record.clone(), Some(lane)),
                                         connector.clone(),
                                         config.role,
                                         shared.clone(),
@@ -2334,18 +3575,49 @@ pub(super) fn run(
                                     )
                                 },
                             )? {
-                                WorkerAdmission::Ready(worker) => workers.push(worker),
+                                WorkerAdmission::Ready(worker) => {
+                                    if lane == Lane::Bodies {
+                                        block_lane_workers += 1;
+                                    }
+                                    workers.push(worker)
+                                }
                                 WorkerAdmission::Deferred => break,
                             }
                         }
                     }
                 }
             }
+            #[cfg(unix)]
+            if workers.len() < max_workers - 1
+                && let Some(route) = directory_schedule.candidate(
+                    &shared,
+                    &workers,
+                    fixed().chain(seeds.iter().map(|(_, seed)| seed)),
+                    Instant::now(),
+                )
+                && let WorkerAdmission::Ready(worker) =
+                    admit_worker(shared.budget.reserve_observed(WORKER_BYTES), |charge| {
+                        spawn(
+                            Job::Directory(route),
+                            connector.clone(),
+                            config.role,
+                            shared.clone(),
+                            charge,
+                            discovery.clone(),
+                        )
+                    })?
+            {
+                workers.push(worker);
+            }
             for _ in 0..2 {
                 if workers.len() >= max_workers - usize::from(discovery.is_some()) {
                     break;
                 }
-                let Some(listener) = &listener else {
+                let accept_enabled = !automatic
+                    || discovery
+                        .as_ref()
+                        .is_some_and(|discovery| discovery.mapping_active());
+                let Some(listener) = listener.as_ref().filter(|_| accept_enabled) else {
                     break;
                 };
                 let pending_inbound = match &inbound_handshakes {
@@ -2357,20 +3629,35 @@ pub(super) fn run(
                 };
                 match admit_worker(shared.budget.reserve_observed(WORKER_BYTES), |charge| {
                     match listener.accept() {
-                        Ok((socket, _)) => spawn(
-                            Job::Accept(
-                                socket,
-                                Instant::now(),
-                                pending_inbound,
-                                config.route_admission(),
-                            ),
-                            connector.clone(),
-                            config.role,
-                            shared.clone(),
-                            charge,
-                            discovery.clone(),
-                        )
-                        .map(Some),
+                        Ok((socket, address)) => {
+                            let accepted = Instant::now();
+                            // The shared permit bounds the map and covers the first request.
+                            // The address permit only covers authentication, so authenticated
+                            // nodes behind one NAT or proxy retain independent session slots.
+                            let pending_source = if pending_inbound.is_some() {
+                                let Some(permit) = pending_sources.reserve(address.ip()) else {
+                                    return Ok(None);
+                                };
+                                Some(permit)
+                            } else {
+                                None
+                            };
+                            spawn(
+                                Job::Accept(
+                                    socket,
+                                    accepted,
+                                    pending_inbound,
+                                    pending_source,
+                                    config.route_admission(),
+                                ),
+                                connector.clone(),
+                                config.role,
+                                shared.clone(),
+                                charge,
+                                discovery.clone(),
+                            )
+                            .map(Some)
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
                         Err(_) => Err("resident listener accept failed".into()),
                     }
@@ -2384,6 +3671,7 @@ pub(super) fn run(
         Ok(())
     })();
     shared.cancel.cancel();
+    drop(port_mapping);
     for worker in workers {
         let _ = worker.handle.join();
     }
@@ -2393,6 +3681,23 @@ pub(super) fn run(
     if result.is_ok()
         && let Some(discovery) = discovery
     {
+        // The final stopped observation must not retain the last live lease.
+        if let Some(observation) = shared
+            .network
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?
+            .discovery
+            .as_mut()
+        {
+            observation["reachable"] = json!(false);
+            observation["inbound_limit"] = json!(0);
+            observation["port_mapping_lease"] = json!(false);
+            observation["port_mapping_reachable"] = json!(false);
+            observation["port_mapping_protocol"] = serde_json::Value::Null;
+            observation["port_mapping_external_port"] = serde_json::Value::Null;
+            observation["port_mapping_failure_code"] = serde_json::Value::Null;
+        }
         discovery.save_anchors(&anchor_candidates)?;
     }
     result
@@ -2418,11 +3723,164 @@ mod tests {
     }
 
     #[test]
+    fn a_long_stall_starts_recovery_and_repeats_until_the_chain_moves() {
+        let start = Instant::now();
+        let mut isolation = Isolation::new(start);
+        let head = (5093, [9; 32]);
+        isolation.observe(start, head, Some(5064));
+        assert!(!isolation.recovery_due(start + STALL_RECOVERY_AFTER - Duration::from_secs(1)));
+        let first = start + STALL_RECOVERY_AFTER;
+        isolation.observe(first, head, Some(5064));
+        assert!(isolation.recovery_due(first));
+        assert!(!isolation.recovery_due(first + Duration::from_secs(1)));
+        // Mining gives way for a limited time only.
+        assert!(!isolation.may_yield(first - Duration::from_secs(1)));
+        assert!(isolation.may_yield(first));
+        assert!(!isolation.may_yield(first + STALL_YIELD_LIMIT));
+        // The search repeats for hours, not once per stall.
+        for round in 1..=90 {
+            assert!(isolation.recovery_due(first + STALL_RECOVERY_INTERVAL * round));
+        }
+        let moved = first + STALL_RECOVERY_INTERVAL * 91;
+        isolation.observe(moved, (5094, [1; 32]), Some(5064));
+        assert!(!isolation.stalled(moved));
+        assert!(!isolation.recovery_due(moved + STALL_RECOVERY_INTERVAL));
+        assert!(isolation.recovery_due(moved + STALL_RECOVERY_AFTER));
+    }
+
+    #[test]
+    fn an_equally_stuck_neighbor_cannot_confirm_a_stalled_tip() {
+        let seed = [40; 32];
+        let neighbor = [1; 32];
+        let status = Arc::new(
+            NetworkStatus::with_pinned_peers([])
+                .with_mesh_limits(Some(config::MeshLimits {
+                    inbound: 16,
+                    inbound_ceiling: None,
+                }))
+                .with_concurrent_seed_sessions(true),
+        );
+        let _seed = status
+            .admit_session_from(seed, true, true, true, None)
+            .unwrap();
+        let _neighbor = status.admit_session(neighbor, true, true).unwrap();
+        let stuck = (5093, [9; 32]);
+        let now = Instant::now();
+        // The neighbor stopped on the same losing block; the bootstrap server moved on.
+        status.round(neighbor, 0, Some(stuck)).unwrap();
+        status.note_peer_head(neighbor, Some(stuck)).unwrap();
+        status.round(seed, 0, None).unwrap();
+        status.note_peer_head(seed, Some((5182, [7; 32]))).unwrap();
+        assert!(status.ready_at(stuck).unwrap());
+        assert!(!status.checking_chain(stuck).unwrap());
+        status.stalled.store(true, Ordering::Release);
+        assert!(!status.tip_confirmed(stuck, now).unwrap());
+        assert!(status.checking_chain(stuck).unwrap());
+        assert!(status.seed_ahead(stuck, now).unwrap());
+        assert!(!status.seed_ahead((5181, [7; 32]), now).unwrap());
+        // Two connections are below every rotation quota, but this one still goes.
+        assert!(
+            status
+                .outbound_behind(now + BEHIND_ROTATION_INTERVAL)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            status.outbound_without_progress(stuck).unwrap(),
+            Some(neighbor)
+        );
+        // An ordinary neighbor cannot make mining yield.
+        status.note_peer_head(seed, Some(stuck)).unwrap();
+        status
+            .note_peer_head(neighbor, Some((9999, [7; 32])))
+            .unwrap();
+        assert!(!status.seed_ahead(stuck, now).unwrap());
+        status.note_peer_head(seed, Some((5182, [7; 32]))).unwrap();
+        // A neighbor with a newer tip and the bootstrap session are kept.
+        status
+            .note_peer_head(neighbor, Some((5182, [7; 32])))
+            .unwrap();
+        assert_eq!(status.outbound_without_progress(stuck).unwrap(), None);
+        // A quiet network is not a stuck node: the bootstrap server agrees.
+        status.note_peer_head(neighbor, Some(stuck)).unwrap();
+        status.round(seed, 0, Some(stuck)).unwrap();
+        status.note_peer_head(seed, Some(stuck)).unwrap();
+        assert!(status.tip_confirmed(stuck, Instant::now()).unwrap());
+        assert!(!status.checking_chain(stuck).unwrap());
+        // A bootstrap server that is itself behind confirms nothing.
+        status.note_peer_head(seed, Some((5092, [6; 32]))).unwrap();
+        assert!(!status.tip_confirmed(stuck, Instant::now()).unwrap());
+    }
+
+    #[test]
+    fn pending_authentication_slots_are_bounded_per_source_and_reusable() {
+        let sources = PendingInboundSources::default();
+        let shared = p2p::Budget::new(MAX_PENDING_INBOUND);
+        let ipv4 = "192.0.2.1".parse().unwrap();
+        let mapped = "::ffff:192.0.2.1".parse().unwrap();
+        let other = "192.0.2.2".parse().unwrap();
+        let acquire = |address| {
+            let global = shared.reserve(1).ok()?;
+            let source = sources.reserve(address)?;
+            Some((global, source))
+        };
+
+        let first = acquire(ipv4).unwrap();
+        let second = acquire(mapped).unwrap();
+        for _ in 0..MAX_PENDING_INBOUND {
+            assert!(acquire(ipv4).is_none());
+        }
+        let unrelated = acquire(other).unwrap();
+        drop(first);
+        let third = acquire(mapped).unwrap();
+        assert!(acquire(ipv4).is_none());
+        drop((unrelated, second, third));
+        assert!(sources.0.lock().unwrap().is_empty());
+        let fresh: Vec<_> = (3..3 + MAX_PENDING_INBOUND)
+            .map(|last| acquire(format!("192.0.2.{last}").parse().unwrap()).unwrap())
+            .collect();
+        assert!(acquire(ipv4).is_none());
+        drop(fresh);
+        assert!(acquire(ipv4).is_some());
+    }
+
+    #[test]
+    fn authenticated_inbound_capacity_rejects_duplicate_and_excess_sessions() {
+        for limit in [0, 32, 64] {
+            let network = Arc::new(NetworkStatus::with_pinned_peers([]).with_mesh_limits(Some(
+                config::MeshLimits {
+                    inbound: limit,
+                    inbound_ceiling: Some(limit),
+                },
+            )));
+            let mut accepted = Vec::new();
+            for id in 1..=limit {
+                let peer = [id as u8; 32];
+                accepted.push(network.admit_session(peer, false, true).unwrap());
+                assert!(network.admit_session(peer, false, true).is_err());
+            }
+            assert!(network.admit_session([100; 32], false, true).is_err());
+            assert_eq!(network.snapshot().unwrap().connections, limit);
+
+            if let Some(session) = accepted.pop() {
+                drop(session);
+                let unrelated = network.admit_session([100; 32], false, true).unwrap();
+                assert_eq!(network.snapshot().unwrap().connections, limit);
+                drop(unrelated);
+            }
+        }
+    }
+
+    #[test]
     fn established_mesh_sessions_keep_inbound_outbound_and_pinned_capacity_separate() {
         let pinned = [40; 32];
         let status = Arc::new(
-            NetworkStatus::with_pinned_peers([(pinned, false)])
-                .with_mesh_limits(Some(config::MeshLimits { inbound: 1 })),
+            NetworkStatus::with_pinned_peers([(pinned, false)]).with_mesh_limits(Some(
+                config::MeshLimits {
+                    inbound: 1,
+                    inbound_ceiling: None,
+                },
+            )),
         );
         let incoming = status.admit_session([1; 32], false, false).unwrap();
         assert!(status.admit_session([2; 32], false, false).is_err());
@@ -2447,11 +3905,147 @@ mod tests {
     }
 
     #[test]
+    fn inbound_rotation_only_draws_from_unprotected_peers() {
+        let now = Instant::now();
+        let network = Arc::new(NetworkStatus::with_pinned_peers([]).with_mesh_limits(Some(
+            config::MeshLimits {
+                inbound: 32,
+                inbound_ceiling: None,
+            },
+        )));
+        let sessions: Vec<_> = (1_u8..=24)
+            .map(|id| {
+                let subnet = if (13..=16).contains(&id) { id } else { 0 };
+                network
+                    .admit_session_from(
+                        [id; 32],
+                        false,
+                        true,
+                        false,
+                        Some(InboundPeer {
+                            group: [4, 10, subnet, 0, 0],
+                            cancel: p2p::Cancellation::default(),
+                            last_block: (id == 17).then_some(now),
+                            control_round: (id == 18).then_some(Duration::from_millis(10)),
+                        }),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let status = network.inner.lock().unwrap();
+        let mut chosen = BTreeSet::new();
+        for seed in 0..64 {
+            let victim = inbound_victim(&status, &[seed; 32]).unwrap();
+            let id = status
+                .connections
+                .iter()
+                .find_map(|(peer, connection)| {
+                    connection
+                        .inbound
+                        .as_ref()
+                        .is_some_and(|entry| std::ptr::eq(entry, victim))
+                        .then_some(peer[0])
+                })
+                .unwrap();
+            assert!((19..=24).contains(&id));
+            chosen.insert(id);
+        }
+        assert!(chosen.len() > 1);
+        inbound_victim(&status, &[0; 32]).unwrap().cancel.cancel();
+        assert!(inbound_victim(&status, &[1; 32]).is_none());
+        drop(status);
+        drop(sessions);
+    }
+
+    #[test]
+    fn inbound_rotation_retains_a_candidate_when_classes_cover_the_listener() {
+        let network = Arc::new(NetworkStatus::with_pinned_peers([]).with_mesh_limits(Some(
+            config::MeshLimits {
+                inbound: 4,
+                inbound_ceiling: None,
+            },
+        )));
+        let sessions: Vec<_> = (1_u8..=4)
+            .map(|id| {
+                network
+                    .admit_session_from(
+                        [id; 32],
+                        false,
+                        true,
+                        false,
+                        Some(InboundPeer {
+                            group: [4, 10, id, 0, 0],
+                            cancel: p2p::Cancellation::default(),
+                            last_block: None,
+                            control_round: None,
+                        }),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let status = network.inner.lock().unwrap();
+        let victim = inbound_victim(&status, &[0; 32]).unwrap();
+        assert_eq!(victim.group, [4, 10, 4, 0, 0]);
+        drop(status);
+        drop(sessions);
+    }
+
+    #[test]
+    fn diversity_counts_only_recent_uncancelled_full_sessions() {
+        let group = [4, 10, 1, 0, 0];
+        let pinned = [3; 32];
+        let pinned_group = [4, 10, 2, 0, 0];
+        let network = Arc::new(NetworkStatus::with_pinned_peers([(pinned, false)]));
+        let cancel = p2p::Cancellation::default();
+        let _inbound = network
+            .admit_session_from(
+                [1; 32],
+                false,
+                true,
+                false,
+                Some(InboundPeer {
+                    group,
+                    cancel: cancel.clone(),
+                    last_block: None,
+                    control_round: None,
+                }),
+            )
+            .unwrap();
+        let _outbound = network.admit_session([2; 32], true, true).unwrap();
+        let _pinned = network.admit_session(pinned, true, true).unwrap();
+        let _unready = network.admit_session([4; 32], true, true).unwrap();
+        let now = Instant::now();
+        {
+            let mut inner = network.inner.lock().unwrap();
+            inner.connections.get_mut(&[1; 32]).unwrap().last_round = Some(now);
+            inner.connections.get_mut(&[2; 32]).unwrap().last_round =
+                Some(now - READY_FRESHNESS - Duration::from_nanos(1));
+            let full_session = inner.connections.get_mut(&pinned).unwrap();
+            full_session.last_round = Some(now);
+            full_session.network_group = Some(pinned_group);
+            inner.lanes.insert((pinned, Lane::Bodies as u8));
+        }
+        assert_eq!(
+            network.diversity_sample(now).unwrap(),
+            (2, diversity::Groups::from([(group, 1), (pinned_group, 1)])),
+        );
+        cancel.cancel();
+        assert_eq!(
+            network.diversity_sample(now).unwrap(),
+            (1, diversity::Groups::from([(pinned_group, 1)])),
+        );
+    }
+
+    #[test]
     fn mesh_rotates_only_fresh_verified_lower_work_outbound_neighbors() {
         let pinned = [40; 32];
         let status = Arc::new(
-            NetworkStatus::with_pinned_peers([(pinned, false)])
-                .with_mesh_limits(Some(config::MeshLimits { inbound: 16 })),
+            NetworkStatus::with_pinned_peers([(pinned, false)]).with_mesh_limits(Some(
+                config::MeshLimits {
+                    inbound: 16,
+                    inbound_ceiling: None,
+                },
+            )),
         );
         let _pinned = status.admit_session(pinned, true, true).unwrap();
         let _inbound = status.admit_session([7; 32], false, true).unwrap();
@@ -2484,11 +4078,15 @@ mod tests {
     }
 
     #[test]
-    fn full_mesh_listener_retires_only_the_newest_unprotected_crowded_peer() {
+    fn full_mesh_listener_retires_one_unprotected_crowded_peer() {
         let pinned = [40; 32];
         let status = Arc::new(
-            NetworkStatus::with_pinned_peers([(pinned, false)])
-                .with_mesh_limits(Some(config::MeshLimits { inbound: 16 })),
+            NetworkStatus::with_pinned_peers([(pinned, false)]).with_mesh_limits(Some(
+                config::MeshLimits {
+                    inbound: 16,
+                    inbound_ceiling: None,
+                },
+            )),
         );
         let parent = p2p::Cancellation::default();
         let connection = |id: u8| {
@@ -2505,23 +4103,26 @@ mod tests {
                 cancel,
             )
         };
-        let retained: Vec<_> = (1..16)
+        let mut admitted: Vec<_> = (1..=16)
             .map(|id| {
                 let (slot, cancel) = connection(id);
-                (slot.unwrap(), cancel)
+                (id, slot.unwrap(), cancel)
             })
             .collect();
-        let (last, last_cancel) = connection(16);
-        let last = last.unwrap();
         let reserved = status.admit_session(pinned, false, false).unwrap();
         status.note_block_source([15; 32]);
         assert!(connection(17).0.is_err());
-        assert!(last_cancel.is_cancelled());
         assert!(connection(18).0.is_err());
-        assert!(retained.iter().all(|(_, cancel)| !cancel.is_cancelled()));
+        let mut cancelled = admitted
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, cancel))| cancel.is_cancelled());
+        let (index, (id, _, _)) = cancelled.next().unwrap();
+        assert!(matches!(*id, 9..=14 | 16));
+        assert!(cancelled.next().is_none());
         assert!(!parent.is_cancelled());
         assert!(status.has_session(pinned).unwrap());
-        drop(last);
+        drop(admitted.swap_remove(index));
         let (replacement, replacement_cancel) = connection(17);
         assert!(replacement.is_ok());
         parent.cancel();
@@ -2638,6 +4239,17 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_snapshot_reports_configured_readiness_freshness() {
+        let status = Arc::new(NetworkStatus::default());
+        let (_, observed) = status.observed_readiness_at((0, [0; 32])).unwrap();
+        let value = observed.json(Instant::now());
+        assert_eq!(
+            value["freshness_ns"],
+            super::READY_FRESHNESS.as_nanos().to_string()
+        );
+    }
+
+    #[test]
     fn diagnostic_full_snapshot_keeps_eight_rounds_per_connection() {
         let status = Arc::new(NetworkStatus::default());
         let origin = Instant::now();
@@ -2691,6 +4303,15 @@ mod tests {
             status.readiness_at(head).unwrap(),
             PeerReadiness::PeerRoundHeadMismatch
         );
+        // A peer on a branch without more work keeps mining, not signing.
+        status.round([1; 32], 0, None).unwrap();
+        assert!(!status.mining_ready_at(head).unwrap());
+        status.note_local_lead([1; 32], Some(head)).unwrap();
+        assert!(status.mining_ready_at(head).unwrap());
+        assert!(!status.mining_ready_at((51, [8; 32])).unwrap());
+        assert!(!status.ready_at(head).unwrap());
+        status.note_local_lead([1; 32], None).unwrap();
+        assert!(!status.mining_ready_at(head).unwrap());
         status.round([1; 32], 0, Some(head)).unwrap();
         assert_eq!(status.readiness_at(head).unwrap(), PeerReadiness::Ready);
         assert!(status.ready_at(head).unwrap());
@@ -2927,7 +4548,7 @@ mod tests {
         assert!(!status.ready_at(old).unwrap());
         status.round([5; 32], 0, Some(old)).unwrap();
         drop(connection);
-        assert!(!status.ready_at(old).unwrap());
+        assert!(status.ready_at(old).unwrap());
     }
     #[test]
     fn pinned_lane_only_peer_does_not_establish_or_block_checkpoint_readiness() {
@@ -2965,6 +4586,35 @@ mod tests {
     }
 
     #[test]
+    fn outbound_block_lanes_are_limited_to_two_independent_sessions() {
+        let status = Arc::new(NetworkStatus::with_pinned_peers([]));
+        let mut connections = Vec::new();
+        let peers: Vec<_> = (1_u8..=3)
+            .map(|id| {
+                let peer = [id; 32];
+                connections.push(status.admit_session(peer, true, true).unwrap());
+                peer
+            })
+            .collect();
+        assert!(
+            status
+                .admit_outbound_lane(peers[0], Lane::Bodies)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            status
+                .admit_outbound_lane(peers[1], Lane::Bodies)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            status.admit_outbound_lane(peers[2], Lane::Bodies).unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn checkpoint_ready_guard_pins_exact_head_and_expires_without_changing_mining_readiness() {
         let status = Arc::new(NetworkStatus::new([[1; 32]]));
         let _connection = status.connected([1; 32]).unwrap();
@@ -2989,7 +4639,11 @@ mod tests {
             .connections
             .get_mut(&[1; 32])
             .unwrap()
-            .last_round = Some(Instant::now() - Duration::from_secs(31));
+            .last_round = Some(Instant::now() - READY_FRESHNESS - Duration::from_secs(1));
+        status.inner.lock().unwrap().last_completed_round = Some((
+            Instant::now() - READY_FRESHNESS - Duration::from_secs(1),
+            (0, [0; 32]),
+        ));
         assert!(status.checkpoint_ready(head).is_err());
         status.round([1; 32], 0, Some(head)).unwrap();
         assert!(status.checkpoint_ready(head).is_ok());
@@ -3010,7 +4664,7 @@ mod tests {
             .connections
             .get_mut(&[1; 32])
             .unwrap()
-            .last_round = Some(Instant::now() - Duration::from_secs(31));
+            .last_round = Some(Instant::now() - READY_FRESHNESS - Duration::from_secs(1));
         assert!(!status.snapshot().unwrap().ready);
         status.round([1; 32], 0, Some((0, [0; 32]))).unwrap();
         drop(connection);
@@ -3018,5 +4672,25 @@ mod tests {
         assert_eq!(snapshot.connections, 0);
         assert!(!snapshot.ready);
         assert_eq!(snapshot.rounds, 3);
+    }
+
+    #[test]
+    fn recent_same_head_round_survives_transient_disconnect_until_freshness_expires() {
+        let status = Arc::new(NetworkStatus::default());
+        let head = (300, [9; 32]);
+        let connection = status.connected([1; 32]).unwrap();
+        status.round([1; 32], 0, Some(head)).unwrap();
+        drop(connection);
+
+        assert_eq!(status.readiness_at(head).unwrap(), PeerReadiness::Ready);
+
+        status.inner.lock().unwrap().last_completed_round = Some((
+            Instant::now() - READY_FRESHNESS - Duration::from_nanos(1),
+            head,
+        ));
+        assert_eq!(
+            status.readiness_at(head).unwrap(),
+            PeerReadiness::NoConnectedPeers
+        );
     }
 }

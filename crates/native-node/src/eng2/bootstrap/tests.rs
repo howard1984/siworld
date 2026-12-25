@@ -4,6 +4,37 @@ use crate::eng2::{
     commitment::{COMPONENTS, Component, ComponentId},
 };
 
+#[test]
+fn bootstrap_range_snapshot_requires_exact_descriptor_before_slicing() {
+    let provider = transport_fixture();
+    let descriptor = provider.manifest().snapshot;
+    for mismatch in [
+        Descriptor {
+            length: descriptor.length + 1,
+            ..descriptor
+        },
+        Descriptor {
+            digest: [0; 32],
+            ..descriptor
+        },
+    ] {
+        assert!(
+            provider
+                .snapshot_chunk(1, 3, Some(mismatch))
+                .unwrap()
+                .is_none()
+        );
+    }
+    let range = provider
+        .snapshot_chunk(1, 3, Some(descriptor))
+        .unwrap()
+        .unwrap();
+    assert_eq!(range.descriptor, descriptor);
+    assert_eq!(range.bytes, b"ixt");
+    let legacy = provider.snapshot_chunk(5, 4, None).unwrap().unwrap();
+    assert_eq!(legacy.bytes, b"re");
+}
+
 pub(crate) fn framing_fixture() -> (Genesis, ImportLimits, Manifest) {
     let state = crate::eng2::snapshot::tests::bootstrap();
     let genesis = Genesis::seal(
@@ -70,7 +101,6 @@ pub(crate) fn framing_fixture() -> (Genesis, ImportLimits, Manifest) {
     (genesis, limits, manifest)
 }
 /// Deliberately synthetic transport fixture, inaccessible in production builds.
-#[cfg(feature = "eng2-runtime")]
 pub(crate) fn transport_fixture() -> Provider {
     transport_fixture_tag(7)
 }
@@ -85,6 +115,7 @@ pub(crate) fn transport_fixture_tag(tag: u8) -> Provider {
         manifest,
         encoded,
         snapshot: b"fixture".to_vec(),
+        maximum_head: None,
         _reservation: p2p::Budget::default().reserve(1024 * 1024).unwrap(),
     }
 }
@@ -199,6 +230,63 @@ pub(crate) fn framing_tail_manifest(headers: &[crate::eng2::header::Header]) -> 
     manifest.cumulative_work = Work::from(manifest.tip_height);
     manifest.certificate.statement.checkpoint_block = headers[71].id().unwrap();
     manifest.certificate.statement.authorization_block = headers[95].id().unwrap();
+    manifest.bundle = *blake3::hash(&manifest.prefix().unwrap()).as_bytes();
+    manifest
+}
+
+/// A transport fixture with a valid synthetic checkpoint certificate and
+/// authorization witness. The snapshot bytes exercise framing only.
+#[cfg(feature = "eng2-runtime")]
+pub(crate) fn signed_framing_manifest(
+    genesis: &Genesis,
+    headers: &[crate::eng2::header::Header],
+    certificate: Certificate,
+    witness: AuthorizationWitness,
+) -> Manifest {
+    signed_framing_manifest_with_snapshot(genesis, headers, certificate, witness, b"fixture")
+}
+
+#[cfg(feature = "eng2-runtime")]
+pub(crate) fn signed_framing_manifest_with_snapshot(
+    genesis: &Genesis,
+    headers: &[crate::eng2::header::Header],
+    certificate: Certificate,
+    witness: AuthorizationWitness,
+    snapshot: &[u8],
+) -> Manifest {
+    let mut manifest = framing_tail_manifest(headers);
+    manifest.snapshot = Descriptor {
+        length: snapshot.len() as u64,
+        digest: *blake3::hash(snapshot).as_bytes(),
+    };
+    manifest.network = genesis.config().network;
+    manifest.genesis = genesis.id();
+    manifest.rules = genesis.rules_commitment();
+    manifest.certificate = certificate;
+    manifest.witness = witness;
+    manifest.bundle = *blake3::hash(&manifest.prefix().unwrap()).as_bytes();
+    manifest
+}
+
+/// Incomplete framing-only offer for a loopback failure at the reported height.
+#[cfg(feature = "eng2-runtime")]
+pub(crate) fn resume_manifest(
+    headers: &[crate::eng2::header::Header],
+    snapshot: &[u8],
+) -> Manifest {
+    let mut manifest = framing_tail_manifest(headers);
+    let checkpoint = manifest.tip_height - 25;
+    let statement = &mut manifest.certificate.statement;
+    statement.checkpoint_height = checkpoint;
+    statement.checkpoint_block = headers[(checkpoint - 1) as usize].id().unwrap();
+    statement.authorization_height = checkpoint + 24;
+    statement.authorization_block = headers[(statement.authorization_height - 1) as usize]
+        .id()
+        .unwrap();
+    manifest.snapshot = Descriptor {
+        length: snapshot.len() as u64,
+        digest: *blake3::hash(snapshot).as_bytes(),
+    };
     manifest.bundle = *blake3::hash(&manifest.prefix().unwrap()).as_bytes();
     manifest
 }

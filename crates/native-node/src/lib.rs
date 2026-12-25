@@ -1,5 +1,8 @@
 //! Native V1 engineering chain and network interfaces, separate from the retained node.
 #![forbid(unsafe_code)]
+// The resident node and miner use code that narrower library builds leave idle.
+#![cfg_attr(not(feature = "linux-miner"), allow(dead_code, unused_imports))]
+#![allow(clippy::style, clippy::complexity)]
 
 pub(crate) mod chain_transition;
 
