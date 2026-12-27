@@ -12,7 +12,7 @@ documentation. See [what is published](#what-is-published).
 Status: public testnet.
 
 The node, library, and Linux miner source here corresponds to SIWORLD Miner
-0.1.5 and the engine used by SIVault 0.1.7. Packages are distributed through
+0.1.6 and the engine used by SIVault 0.1.8. Packages are distributed through
 the official download page.
 
 [![CI](https://github.com/howard1984/siworld/actions/workflows/ci.yml/badge.svg)](https://github.com/howard1984/siworld/actions/workflows/ci.yml)
@@ -121,11 +121,11 @@ Download packages from the [official downloads page](https://siworld.io/sivault.
 
 | Package | SHA-256 |
 | --- | --- |
-| SIVault 0.1.7 for macOS arm64 | `f30ddbe4c4b94d8af1a225f3836451208ba5f540fb3b4e006ec84073793cc4f5` |
-| SIVault 0.1.7 for Windows | `0aecfc353ec950bf2b3a791ca8dfe8a201df968415e16a671c1f80507fb19c6e` |
-| SIWORLD Miner 0.1.5 for Linux x86-64 baseline | `2609d2128ed23c6c15306492d16c425d8b612be33b9218812266afaee9f0d7d6` |
-| SIWORLD Miner 0.1.5 for Linux x86-64-v3 | `90957e20045fe08696f9f99b1739f88950a1f0dfa73f8ef6e08c48ee12285cf0` |
-| SIWORLD Miner 0.1.5 for Linux AArch64 | `df772ca0a5dc20e89cb7d1e5b013229e53a3964789646425769999d87c816fbc` |
+| SIVault 0.1.8 for macOS arm64 | `6d1ccd842696d0c9dad850c7d8aa014f0b073d48f4fabeb94986554efac1e2d6` |
+| SIVault 0.1.8 for Windows | `b654529255fc1e0e48f01c6987f5c7336e243a4fd01e8ab37d0be6b110b7249a` |
+| SIWORLD Miner 0.1.6 for Linux x86-64 baseline | `290c332ab14a5ab4aa222c644bcaf6b417c98b79318c9037d2e8b879fe71cf1a` |
+| SIWORLD Miner 0.1.6 for Linux x86-64-v3 | `8dc34dd78404859bba069091d50e5a2372b43ceda32a1d972ce2c687bc48fd0c` |
+| SIWORLD Miner 0.1.6 for Linux AArch64 | `58c56f232786b134272b391235d38eb9e76f083d5e2940e7243559306a292491` |
 
 ## Security and license
 

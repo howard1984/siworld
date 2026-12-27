@@ -344,6 +344,9 @@ pub struct Host {
     retained_failure: Option<retained_diagnostic::Failure>,
     #[cfg(feature = "eng2-runtime")]
     retained_budget_failures: u64,
+    /// "dropped" or "failed" once a record from before the local chain data was met.
+    #[cfg(feature = "eng2-runtime")]
+    superseded_record: Option<&'static str>,
     wallet: Option<WalletPublisher>,
     wallet_requested: bool,
     wallet_paused: bool,
@@ -410,8 +413,11 @@ fn wallet_failure_code(error: &str) -> &'static str {
 impl Host {
     #[cfg(feature = "eng2-runtime")]
     pub(crate) fn retained_failure_diagnostic(&self) -> Option<serde_json::Value> {
-        self.retained_failure
-            .map(retained_diagnostic::Failure::json)
+        self.retained_failure.map(|failure| {
+            let mut value = failure.json();
+            value["saved_record"] = serde_json::json!(self.superseded_record);
+            value
+        })
     }
     #[cfg(feature = "eng2-runtime")]
     pub(crate) fn retained_budget_failures(&self) -> u64 {
@@ -466,6 +472,8 @@ impl Host {
             retained_failure: None,
             #[cfg(feature = "eng2-runtime")]
             retained_budget_failures: 0,
+            #[cfg(feature = "eng2-runtime")]
+            superseded_record: None,
             wallet: None,
             wallet_requested: false,
             wallet_paused: false,
@@ -514,6 +522,8 @@ impl Host {
             retained_failure: None,
             #[cfg(feature = "eng2-runtime")]
             retained_budget_failures: 0,
+            #[cfg(feature = "eng2-runtime")]
+            superseded_record: None,
             wallet: None,
             wallet_requested: false,
             wallet_paused: false,

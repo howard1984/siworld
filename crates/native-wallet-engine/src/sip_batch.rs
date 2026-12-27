@@ -1,7 +1,7 @@
 //! Private payment reservations and submission records shared by desktop and browser wallets.
 
 use crate::{
-    SipBatchQuote, SipPaymentPart,
+    SipBatchQuote, SipPaymentPart, SipPaymentPlanError,
     consolidation_auth::ConsolidationSigner,
     consolidation_reservations::{ForegroundReservationDraft, ReservationSnapshot},
     eng2_light::{Eng2LightState, PaymentAnchor, VerifiedCheckpoint},
@@ -15,6 +15,12 @@ use native::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
+
+mod combine;
+pub use combine::{
+    SipCombinePlan, SipCombineQuote, SipCombineRelease, SipPaymentRequest, SipRequestState,
+    is_sip_combine,
+};
 
 const RECORD_MAGIC: [u8; 8] = *b"SW2SIP01";
 const INDEX_MAGIC: [u8; 8] = *b"SW2SIX01";
@@ -570,6 +576,37 @@ impl SipBatchIndex {
         retire: Option<((Hash, u32), &SipBatchAttempt)>,
         final_absences: &BTreeMap<Hash, Snapshot>,
     ) -> Result<Zeroizing<Vec<u8>>, String> {
+        self.encode_revision(
+            reservation,
+            replacement,
+            retire,
+            final_absences,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// The next revision without the reservations, attempts and observations
+    /// of `released`. The caller must have settled every one of them.
+    fn encode_without(&self, released: &BTreeSet<Hash>) -> Result<Zeroizing<Vec<u8>>, String> {
+        let statements = self
+            .attempts()
+            .chain(self.retired_attempts())
+            .filter(|((id, _), _)| released.contains(id))
+            .map(|(_, attempt)| attempt.statement_id)
+            .collect::<BTreeSet<_>>();
+        let mut final_absences = self.final_absences.clone();
+        final_absences.retain(|id, _| !statements.contains(id));
+        self.encode_revision(None, None, None, &final_absences, released)
+    }
+
+    fn encode_revision(
+        &self,
+        reservation: Option<&SipBatchReservation>,
+        replacement: Option<((Hash, u32), AttemptRecord<'_>)>,
+        retire: Option<((Hash, u32), &SipBatchAttempt)>,
+        final_absences: &BTreeMap<Hash, Snapshot>,
+        released: &BTreeSet<Hash>,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
         let revision = self
             .revision
             .checked_add(1)
@@ -577,7 +614,10 @@ impl SipBatchIndex {
         let rows = self
             .reservations
             .values()
-            .filter(|saved| !reservation.is_some_and(|next| next.id == saved.id))
+            .filter(|saved| {
+                !released.contains(&saved.id)
+                    && !reservation.is_some_and(|next| next.id == saved.id)
+            })
             .chain(reservation)
             .map(SipBatchReservation::local_record)
             .collect::<Result<Vec<_>, _>>()?;
@@ -587,7 +627,10 @@ impl SipBatchIndex {
         for ((id, part), entry) in self
             .attempts
             .iter()
-            .filter(|(key, _)| !replacement.is_some_and(|(replace, _)| **key == replace))
+            .filter(|(key, _)| {
+                !released.contains(&key.0)
+                    && !replacement.is_some_and(|(replace, _)| **key == replace)
+            })
             .map(|(&key, entry)| (key, entry.record()))
             .chain(replacement)
         {
@@ -621,10 +664,14 @@ impl SipBatchIndex {
             .iter()
             .map(|(&id, floor)| (id, floor.height, floor.block_id))
             .collect::<Vec<_>>();
-        let encoded = if retire.is_some() || !self.retired.is_empty() {
-            let history = self
-                .retired_attempts()
-                .chain(retire)
+        let history = self
+            .retired_attempts()
+            .filter(|((id, _), _)| !released.contains(id))
+            .chain(retire)
+            .collect::<Vec<_>>();
+        let encoded = if !history.is_empty() {
+            let history = history
+                .into_iter()
                 .map(|((id, part), entry)| entry.detached_record(id, part))
                 .collect::<Result<Vec<_>, _>>()?;
             postcard::to_allocvec(&(

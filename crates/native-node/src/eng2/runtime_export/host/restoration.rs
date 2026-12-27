@@ -32,6 +32,7 @@ impl Host {
             tick_failure: None,
             retained_failure: None,
             retained_budget_failures: 0,
+            superseded_record: None,
             wallet: None,
             wallet_requested: false,
             wallet_paused: false,
@@ -71,6 +72,35 @@ impl Host {
         self.restoration_unready_since.is_some_and(|since| {
             now.saturating_duration_since(since) >= std::time::Duration::from_secs(300)
         })
+    }
+    /// Chain data imported at a checkpoint holds no archive from before it. A
+    /// publication saved earlier on this computer can then never be checked
+    /// again and would keep a miner from following every later checkpoint, so
+    /// its cursor is dropped. Such a record is always below the finality floor
+    /// that the import wrote to the chain store. That floor, the immutable files
+    /// and every check of the next checkpoint stay as they are. A host with a
+    /// signing key keeps its records.
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn drop_publication_before_import(&mut self, store: &Store) -> Result<bool, String> {
+        let Some(imported) = store.imported_checkpoint_height() else {
+            return Ok(false);
+        };
+        if self.signer.is_some()
+            || !self
+                .export
+                .publication_cursor_height()?
+                .is_some_and(|height| height < imported)
+        {
+            return Ok(false);
+        }
+        self.superseded_record = Some("failed");
+        self.pause_reorganization_exports()?;
+        self.latest = None;
+        self.last_exported = None;
+        self.export.drop_publication_cursor()?;
+        self.superseded_record = Some("dropped");
+        self.restoration_unready_since = None;
+        Ok(true)
     }
     /// Each fresh restoration examines actual artifact contents, including on
     /// an unchanged head. Pending or failed work only pauses checkpoint exports.

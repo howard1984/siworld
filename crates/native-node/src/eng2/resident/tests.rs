@@ -2,6 +2,23 @@ use super::*;
 use crate::identity::PeerPin;
 use std::io::Write;
 
+#[cfg(unix)]
+#[test]
+fn a_miner_restores_checkpoints_outside_the_shared_memory_budget() {
+    assert_eq!(
+        checkpoint_worker_bytes(None, true),
+        Some(MINER_CHECKPOINT_BYTES as usize)
+    );
+    assert_eq!(checkpoint_worker_bytes(None, false), None);
+    assert_eq!(checkpoint_worker_bytes(Some(128), true), Some(128));
+    // Values reported by a miner at height 5,874 whose restoration never finished.
+    let shared = p2p::Budget::new(MEMORY_BYTES);
+    let _used = shared.reserve(524_926_413).unwrap();
+    assert!(shared.reserve(604_995_904).is_err());
+    let separate = p2p::Budget::new(checkpoint_worker_bytes(None, true).unwrap());
+    assert!(separate.reserve(604_995_904).is_ok());
+}
+
 #[test]
 fn native_status_publishes_r3_hashrate_windows() {
     let mut production = ProductionStatus::default();

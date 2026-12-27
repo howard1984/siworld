@@ -88,13 +88,22 @@ impl VersionedLedgers<'_> {
 pub struct ExecutionPreview {
     commitment: Hash,
     nullifiers: super::nullifiers::NullifierSet,
+    clock: CommitmentClock,
 }
 impl ExecutionPreview {
-    pub(crate) fn new(commitment: Hash, nullifiers: super::nullifiers::NullifierSet) -> Self {
+    pub(crate) fn new(
+        commitment: Hash,
+        nullifiers: super::nullifiers::NullifierSet,
+        clock: CommitmentClock,
+    ) -> Self {
         Self {
             commitment,
             nullifiers,
+            clock,
         }
+    }
+    pub(crate) fn clock(&self) -> &CommitmentClock {
+        &self.clock
     }
     pub fn commitment(&self) -> Hash {
         self.commitment
@@ -104,6 +113,35 @@ impl ExecutionPreview {
     }
     pub fn into_parts(self) -> (Hash, super::nullifiers::NullifierSet) {
         (self.commitment, self.nullifiers)
+    }
+}
+
+/// Recalculates a template's execution commitment for a later block time. The
+/// block time is the last value of the chain context; the other ten components
+/// of the same template do not depend on it.
+#[derive(Clone)]
+pub(crate) struct CommitmentClock {
+    network: Hash,
+    height: u64,
+    parent: Hash,
+    context: Vec<u8>,
+    components: [commitment::Descriptor; 11],
+}
+impl CommitmentClock {
+    pub(crate) fn commitment_at(&self, timestamp: u64) -> Result<Hash, String> {
+        let mut context = self.context.clone();
+        let at = context
+            .len()
+            .checked_sub(8)
+            .ok_or("template chain context is incomplete")?;
+        context[at..].copy_from_slice(&timestamp.to_le_bytes());
+        let mut components = self.components;
+        components[0] =
+            Component::from_local_encoding(ComponentId::ChainContext, &context, context.len())
+                .map_err(|_| "template chain context byte bound")?
+                .descriptor();
+        commitment::aggregate_descriptors(self.network, self.height, self.parent, &components)
+            .map_err(|_| "template component order differs".into())
     }
 }
 
@@ -136,6 +174,7 @@ pub(crate) struct ExecutionComponents {
     network: Hash,
     height: u64,
     parent: Hash,
+    context: Vec<u8>,
     first: [Component; 4],
     assets: Component,
 }
@@ -299,6 +338,7 @@ impl ExecutionComponents {
                 component(ComponentId::RecentRoots, &snapshots)?,
             ],
             assets: component(ComponentId::AssetRegistry, &assets.bytes)?,
+            context: context.bytes,
         })
     }
     /// The compact components used by native execution, without reconstructing
@@ -309,6 +349,17 @@ impl ExecutionComponents {
         [a, b, c, d, e, f, g, h, i, j, self.assets]
             .each_ref()
             .map(Component::descriptor)
+    }
+    pub(crate) fn clock(&self, external: &[Component; 6]) -> CommitmentClock {
+        let [a, b, c, d] = &self.first;
+        let [e, f, g, h, i, j] = external;
+        CommitmentClock {
+            network: self.network,
+            height: self.height,
+            parent: self.parent,
+            context: self.context.clone(),
+            components: [a, b, c, d, e, f, g, h, i, j, &self.assets].map(Component::descriptor),
+        }
     }
     pub(crate) fn assemble(self, external: [Component; 6]) -> Result<Hash, String> {
         let components: Vec<_> = self
@@ -735,10 +786,12 @@ impl ChainComponents {
     /// The external order is Holder pool, fund, destination, governance,
     /// issuance/burn and locked rewards. Every component ID is checked again.
     pub fn assemble(self, external: [Component; 6]) -> Result<Hash, String> {
+        let [context, ..] = self.encodings;
         ExecutionComponents {
             network: self.network,
             height: self.height,
             parent: self.parent,
+            context,
             first: self.first,
             assets: self.assets,
         }

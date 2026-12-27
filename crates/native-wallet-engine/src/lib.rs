@@ -38,6 +38,7 @@ pub mod local {
         b.iter().map(|v| format!("{v:02x}")).collect()
     }
 }
+pub mod address_probe;
 pub mod commitment;
 pub mod compact;
 pub mod consolidation_auth;
@@ -55,7 +56,8 @@ mod sip_spend;
 pub use sip_batch::{
     CoordinatedSipBatchReplan, MAX_SIP_BATCH_INDEX_BYTES, SipBatchAttempt, SipBatchConfirmation,
     SipBatchDetachedAttempt, SipBatchFinalization, SipBatchIndex, SipBatchOriginal, SipBatchPacket,
-    SipBatchReplacement, SipBatchReservation,
+    SipBatchReplacement, SipBatchReservation, SipCombinePlan, SipCombineQuote, SipCombineRelease,
+    SipPaymentRequest, SipRequestState, is_sip_combine,
 };
 pub use sip_spend::{SipBatchQuote, SipPaymentPart, SipPaymentPlanError, SipSpendQuote};
 #[path = "../../native-node/src/eng2/header.rs"]

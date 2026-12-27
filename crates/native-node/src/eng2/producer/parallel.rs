@@ -249,6 +249,7 @@ mod tests {
             pow_iterations: 0,
             randomx: None,
             reward_secret: Zeroizing::new(Vec::new()),
+            clock: None,
         };
         let initial_work = test_work();
         let seed = initial_work.header.pow_seed().unwrap();
@@ -334,6 +335,7 @@ mod tests {
             pow_iterations: 0,
             randomx: None,
             reward_secret: Zeroizing::new(Vec::new()),
+            clock: None,
         };
         let seed = work.header.pow_seed().unwrap();
         assert!(siworld_core::pow::meets_target(
@@ -386,6 +388,7 @@ mod tests {
             pow_iterations: 0,
             randomx: None,
             reward_secret: Zeroizing::new(Vec::new()),
+            clock: None,
         };
         let workers = pool(1);
         let mut cursor = NonceCursor::new(&workers);

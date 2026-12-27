@@ -83,6 +83,16 @@ mod tests;
 
 const MAX_GENESIS_BYTES: usize = 1024 * 1024;
 const MEMORY_BYTES: usize = 1024 * 1024 * 1024;
+/// Mining, the proof queue and peers already take about half of the shared
+/// budget. Restoring a checkpoint needs more than the rest, and the need grows
+/// with the chain, so a miner accounts for that work separately.
+#[cfg(unix)]
+const MINER_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+#[cfg(unix)]
+fn checkpoint_worker_bytes(configured: Option<usize>, mining: bool) -> Option<usize> {
+    configured
+        .or_else(|| mining.then(|| usize::try_from(MINER_CHECKPOINT_BYTES).unwrap_or(usize::MAX)))
+}
 /// A completed peer round remains useful for one target block interval.
 const READY_FRESHNESS: Duration = Duration::from_secs(300);
 const _: () = assert!(
@@ -1163,7 +1173,8 @@ fn run_configured(
             .map_err(|_| "mesh body source limits unavailable")?;
     }
     #[cfg(unix)]
-    let checkpoint_worker_budget_bytes = config.checkpoint_worker_budget_bytes;
+    let checkpoint_worker_budget_bytes =
+        checkpoint_worker_bytes(config.checkpoint_worker_budget_bytes, mining);
     #[cfg(unix)]
     let checkpoint_budget = checkpoint_worker_budget_bytes
         .map(p2p::Budget::new)
@@ -1628,6 +1639,12 @@ fn run_configured(
                                     "checkpoint_retained_restoration_pending"
                                 });
                             checkpoint_tick_reason = Some("retained_restoration");
+                            // A miner follows the network again without help
+                            // after its chain data was replaced by newer data.
+                            if mining && restored.is_err() {
+                                let _ =
+                                    checkpoint_host.drop_publication_before_import(owner.store());
+                            }
                         } else {
                             // Persist the authenticated restored floor before allowing a new
                             // checkpoint tick. Failure must not grant signing or export authority.

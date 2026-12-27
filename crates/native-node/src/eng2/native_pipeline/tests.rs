@@ -219,6 +219,19 @@ fn randomx_economic_chain(revised: bool) {
             .unwrap()
             .prepare_work(engine, &verifier)
             .unwrap();
+        // A later block time keeps the proved body and is accepted in full by an
+        // independent store. Going back in time changes nothing.
+        let first = work.header().clone();
+        assert!(!work.advance_time(timestamp).unwrap());
+        assert_eq!(work.header(), &first);
+        assert!(work.advance_time(timestamp + 100).unwrap());
+        assert!(work.advance_time(timestamp + 200).unwrap());
+        assert_eq!(work.header().timestamp, timestamp + 200);
+        assert_ne!(
+            work.header().execution_commitment,
+            first.execution_commitment
+        );
+        assert_eq!(work.header().body_commitment, first.body_commitment);
         let search_start = Instant::now();
         let block = loop {
             assert!(search_start.elapsed() < Duration::from_secs(90));

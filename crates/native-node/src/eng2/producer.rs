@@ -99,6 +99,7 @@ pub struct Work {
     pow_iterations: u64,
     randomx: Option<super::proof_of_work::MiningKeys>,
     reward_secret: Zeroizing<Vec<u8>>,
+    clock: Option<super::state_components::CommitmentClock>,
 }
 
 #[cfg(all(test, feature = "eng2-runtime"))]
@@ -109,6 +110,7 @@ pub(super) fn search_fixture(header: Header) -> Work {
         pow_iterations: 0,
         randomx: None,
         reward_secret: Zeroizing::new(Vec::new()),
+        clock: None,
     }
 }
 
@@ -122,6 +124,7 @@ pub(super) fn proved_fixture(parent: Hash, timestamp: u64, body: Body) -> Proved
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Search {
     Found(ProducedBlock),
     Pending(Work),
@@ -302,8 +305,8 @@ impl ProvedBlock {
     /// template. A changed parent rejects the stale candidate before work.
     pub fn prepare_work(self, engine: &Engine, verifier: &NativeVerifier) -> Result<Work, String> {
         self.check_parent(engine)?;
-        let header = engine.prepare_header(&self.body, self.timestamp, verifier)?;
-        self.into_work(engine, header)
+        let (header, clock) = engine.prepare_timed_header(&self.body, self.timestamp, verifier)?;
+        self.into_work(engine, header, clock)
     }
 
     #[cfg(feature = "eng2-runtime")]
@@ -313,9 +316,9 @@ impl ProvedBlock {
         verifier: &NativeVerifier,
     ) -> Result<(Work, super::execution::SettlementCheck), String> {
         self.check_parent(engine)?;
-        let (header, check) =
+        let (header, (check, clock)) =
             engine.prepare_staged_search_header(&self.body, self.timestamp, verifier)?;
-        Ok((self.into_work(engine, header)?, check))
+        Ok((self.into_work(engine, header, clock)?, check))
     }
 
     fn check_parent(&self, engine: &Engine) -> Result<(), String> {
@@ -327,7 +330,12 @@ impl ProvedBlock {
         Ok(())
     }
 
-    fn into_work(self, engine: &Engine, header: Header) -> Result<Work, String> {
+    fn into_work(
+        self,
+        engine: &Engine,
+        header: Header,
+        clock: super::state_components::CommitmentClock,
+    ) -> Result<Work, String> {
         let config = &engine.state().chain().config;
         let randomx = if config.pow_algorithm() == siworld_core::pow::Algorithm::SiworldRandomX {
             Some(super::proof_of_work::MiningKeys::for_template(
@@ -338,16 +346,31 @@ impl ProvedBlock {
         } else {
             None
         };
+        let commitment = header.execution_commitment;
         Ok(Work {
             header,
             body: self.body,
             pow_iterations: config.pow_iterations,
             randomx,
             reward_secret: self.reward_secret,
+            // Without an exact match the template simply keeps its first time.
+            clock: (clock.commitment_at(self.timestamp)? == commitment).then_some(clock),
         })
     }
 }
 impl Work {
+    /// Move an unpublished template to a later block time. The body, its proofs
+    /// and the reward stay the same. Search has no progress that could be lost.
+    /// Returns whether the header changed.
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn advance_time(&mut self, now: u64) -> Result<bool, String> {
+        let Some(clock) = self.clock.as_ref().filter(|_| now > self.header.timestamp) else {
+            return Ok(false);
+        };
+        self.header.execution_commitment = clock.commitment_at(now)?;
+        self.header.timestamp = now;
+        Ok(true)
+    }
     #[cfg(feature = "eng2-runtime")]
     pub(crate) fn header(&self) -> &Header {
         &self.header
@@ -440,6 +463,7 @@ mod cancellation_tests {
             pow_iterations: 0,
             randomx: None,
             reward_secret: Zeroizing::new(Vec::new()),
+            clock: None,
         };
         let mut polls = 0;
         let searched = work

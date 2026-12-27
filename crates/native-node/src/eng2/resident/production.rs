@@ -192,6 +192,9 @@ struct SearchedParent {
     policy_revision: u64,
 }
 
+/// How often an unfinished search moves its block time forward.
+const BLOCK_TIME_REFRESH: Duration = Duration::from_secs(60);
+
 impl Candidate {
     fn searched_parent(&self, id: Hash) -> SearchedParent {
         SearchedParent {
@@ -1137,6 +1140,7 @@ fn continuous(
         cursor.reset();
         let mut recheck = false;
         let mut check_refresh_at = Instant::now();
+        let mut advance_time_at = Instant::now() + BLOCK_TIME_REFRESH;
         let mut checked_pending = pending_revision;
         loop {
             let settlement_rejected = verification.rejected();
@@ -1193,6 +1197,19 @@ fn continuous(
                     {
                         break;
                     }
+                }
+            }
+            // The next block's target follows the time in this header. Keep it
+            // close to when the block is found, not to when the search began.
+            if Instant::now() >= advance_time_at {
+                advance_time_at = Instant::now() + BLOCK_TIME_REFRESH;
+                let before = work.header().clone();
+                let now = unix_ms().map_err(|_| Failure::PrepareClock)? / 1000;
+                if work.advance_time(now).map_err(|_| Failure::WorkPrepare)?
+                    && !verification.follow_time(&before, work.header())
+                {
+                    submission.fail("stale_parent");
+                    break;
                 }
             }
             let searched_parent = candidate.searched_parent(work.header().parent);

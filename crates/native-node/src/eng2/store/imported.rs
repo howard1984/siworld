@@ -168,6 +168,10 @@ pub(super) fn resume_context_with_floor(
 }
 
 impl Store {
+    #[cfg(test)]
+    pub(crate) fn set_imported_checkpoint_height_for_test(&mut self, height: u64) {
+        self.imported_prefix = height;
+    }
     pub fn imported_checkpoint_height(&self) -> Option<u64> {
         (self.imported_prefix != 0).then_some(self.imported_prefix)
     }

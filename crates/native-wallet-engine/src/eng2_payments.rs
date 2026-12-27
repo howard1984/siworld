@@ -56,7 +56,7 @@ impl Eng2LightState {
             .then_some(note.value)
     }
 
-    fn sip_inputs(&self, reserved: &[DigestBytes]) -> Vec<SipInput> {
+    pub(crate) fn sip_inputs(&self, reserved: &[DigestBytes]) -> Vec<SipInput> {
         let height = self.height();
         let reserved = reserved.iter().collect::<BTreeSet<_>>();
         let mut inputs = self
@@ -75,7 +75,7 @@ impl Eng2LightState {
         inputs
     }
 
-    fn sip_fee(&self, priority: bool) -> Result<u64, String> {
+    pub(crate) fn sip_fee(&self, priority: bool) -> Result<u64, String> {
         base_fee(self.height())
             .checked_mul(if priority { 4 } else { 1 })
             .ok_or_else(|| "eng2 payment fee overflow".into())
@@ -167,7 +167,11 @@ impl Eng2LightState {
         ))
     }
 
-    fn sip_background_ready(&self, commitment: &DigestBytes, now: u64) -> Result<bool, String> {
+    pub(crate) fn sip_background_ready(
+        &self,
+        commitment: &DigestBytes,
+        now: u64,
+    ) -> Result<bool, String> {
         Ok(self
             .wallet
             .automatic_ready_timestamp(commitment)?

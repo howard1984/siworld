@@ -6,13 +6,21 @@ use native::{
 use p3_field::PrimeCharacteristicRing;
 use std::collections::BTreeMap;
 type Path = Vec<(Digest, bool)>;
+pub(crate) type OwnedMap = BTreeMap<[u8; 48], (u64, Path)>;
+/// Unspent outputs that one wallet can follow.
+pub(crate) const MAX_OWNED: usize = 5000;
+/// Paths of another wallet that follow the same public tree.
+pub(crate) struct SharedPath {
+    pub(crate) owned: OwnedMap,
+    pub(crate) retain: bool,
+}
 #[derive(Clone)]
 pub struct OwnedPaths {
     count: u64,
     frontier: Vec<Digest>,
     zeros: Vec<Digest>,
     root: Digest,
-    owned: BTreeMap<[u8; 48], (u64, Path)>,
+    owned: OwnedMap,
 }
 impl Default for OwnedPaths {
     fn default() -> Self {
@@ -51,6 +59,19 @@ impl OwnedPaths {
             })
             .collect::<Result<_, _>>()?;
         Ok(paths)
+    }
+    /// The same public tree with another wallet's paths.
+    pub(crate) fn with_owned(&self, owned: OwnedMap) -> Self {
+        Self {
+            count: self.count,
+            frontier: self.frontier.clone(),
+            zeros: self.zeros.clone(),
+            root: self.root,
+            owned,
+        }
+    }
+    pub(crate) fn into_owned(self) -> OwnedMap {
+        self.owned
     }
     pub fn count(&self) -> u64 {
         self.count
@@ -98,7 +119,7 @@ impl OwnedPaths {
             Ok(part.to_vec())
         };
         let count = u32::from_le_bytes(take(&mut bytes, 4)?.try_into().unwrap()) as usize;
-        if count > 5000 || bytes.len() != count * (56 + TREE_DEPTH * 49) {
+        if count > MAX_OWNED || bytes.len() != count * (56 + TREE_DEPTH * 49) {
             return Err("Local path cache size differs.".into());
         }
         let h = Hasher::new();
@@ -138,12 +159,33 @@ impl OwnedPaths {
         self.owned.remove(commitment);
     }
     pub fn append(&mut self, leaf: Digest, retain: bool) -> Result<(), String> {
-        if self.count >= (1u64 << TREE_DEPTH) || retain && self.owned.len() >= 5000 {
+        self.append_shared::<SharedPath>(leaf, retain, &mut [], |row| row)
+    }
+    /// One tree update for several wallets. Nothing changes on failure.
+    pub(crate) fn append_shared<T>(
+        &mut self,
+        leaf: Digest,
+        retain: bool,
+        others: &mut [T],
+        shared: impl Fn(&mut T) -> &mut SharedPath,
+    ) -> Result<(), String> {
+        let cm = encode_digest(&leaf);
+        let check = |owned: &OwnedMap, retain: bool| -> Result<(), String> {
+            if retain && owned.len() >= MAX_OWNED {
+                return Err("Light commitment or owned-path capacity.".into());
+            }
+            if retain && owned.contains_key(&cm) {
+                return Err("Owned commitment reused.".into());
+            }
+            Ok(())
+        };
+        if self.count >= (1u64 << TREE_DEPTH) {
             return Err("Light commitment or owned-path capacity.".into());
         }
-        let cm = encode_digest(&leaf);
-        if retain && self.owned.contains_key(&cm) {
-            return Err("Owned commitment reused.".into());
+        check(&self.owned, retain)?;
+        for row in &mut *others {
+            let row = shared(row);
+            check(&row.owned, row.retain)?;
         }
         let h = Hasher::new();
         let index = self.count;
@@ -170,12 +212,19 @@ impl OwnedPaths {
             }
             at >>= 1;
         }
-        for (old, proof) in self.owned.values_mut() {
-            let level = (*old ^ index).ilog2() as usize;
-            proof[level] = (trace[level], false);
-        }
-        if retain {
-            self.owned.insert(cm, (index, path));
+        let extend = |owned: &mut OwnedMap, retain: bool| {
+            for (old, proof) in owned.values_mut() {
+                let level = (*old ^ index).ilog2() as usize;
+                proof[level] = (trace[level], false);
+            }
+            if retain {
+                owned.insert(cm, (index, path.clone()));
+            }
+        };
+        extend(&mut self.owned, retain);
+        for row in others {
+            let row = shared(row);
+            extend(&mut row.owned, row.retain);
         }
         self.count += 1;
         self.root = node;

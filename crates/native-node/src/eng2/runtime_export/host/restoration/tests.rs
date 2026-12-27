@@ -187,6 +187,69 @@ fn initial_and_failed_authentication_preserve_history_without_restoring_authorit
 }
 
 #[test]
+fn a_record_from_before_the_imported_chain_data_is_dropped_without_a_signing_key() {
+    use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
+    let directory = Directory::new();
+    let mut store = directory.store();
+    let root = directory.private("record-before-import");
+    let budget = crate::p2p::Budget::new(64 * 1024 * 1024);
+    let mut host = Host::open_resident(&root, &store, limits(), None, &budget).unwrap();
+    let cursor = root.join("checkpoint-eng2.json");
+    let [network, genesis, rules] = host.export.context_for_test();
+    let write = |height: u64, genesis: Hash| {
+        let _ = fs::remove_file(&cursor);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&cursor)
+            .unwrap()
+            .write_all(
+                serde_json::json!({
+                    "version": 2,
+                    "network": crate::local::hex(&network),
+                    "genesis": crate::local::hex(&genesis),
+                    "rules_commitment": crate::local::hex(&rules),
+                    "height": height,
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+    };
+    write(1728, genesis);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while host.reconcile_retained_async(&store, || Ok(None)).is_ok() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // However often it fails, it stays while the chain data may still hold it.
+    assert!(!host.drop_publication_before_import(&store).unwrap());
+    store.set_imported_checkpoint_height_for_test(1728);
+    assert!(!host.drop_publication_before_import(&store).unwrap());
+    store.set_imported_checkpoint_height_for_test(5880);
+    write(5880, genesis);
+    assert!(!host.drop_publication_before_import(&store).unwrap());
+    write(1728, [9; 32]);
+    assert!(!host.drop_publication_before_import(&store).unwrap());
+    write(1728, genesis);
+    assert!(host.drop_publication_before_import(&store).unwrap());
+    assert!(!cursor.exists());
+    assert_eq!(
+        host.retained_failure_diagnostic().unwrap()["saved_record"],
+        "dropped"
+    );
+    assert!(!host.drop_publication_before_import(&store).unwrap());
+    store.set_imported_checkpoint_height_for_test(0);
+    while !matches!(host.reconcile_retained_async(&store, || Ok(None)), Ok(true)) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(host.latest_checkpoint().is_none());
+    host.stop_preparation().unwrap();
+}
+
+#[test]
 fn warm_pending_reuse_preserves_collected_votes_and_original_snapshot_guard() {
     use crate::eng2::runtime_export::retained_work::LiveArchive;
     use std::sync::atomic::AtomicBool;

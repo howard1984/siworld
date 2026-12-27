@@ -1749,6 +1749,243 @@ fn sip_batch_wave_schedules_fifty_verified_notes_in_seven_waves() {
 }
 
 #[test]
+#[ignore = "proves every combining transaction and the payment"]
+fn a_payment_larger_than_two_notes_arrives_as_one_exact_payment() {
+    use siworld_native_wallet_engine::{SipPaymentRequest, SipRequestState, is_sip_combine};
+    use std::collections::BTreeMap;
+
+    let (_, template) = common::fixture_slots(16);
+    let config = Config::development(template.network, 4).unwrap();
+    let (genesis, id) = genesis_with_slots(&config, SlotRule::PublicGenesis);
+    let context = Context::from_genesis(&genesis, id).unwrap();
+    let mut sender = Eng2LightState::new(&genesis, id, Zeroizing::new([42; 32]), 0).unwrap();
+    let mut receiver = Eng2LightState::new(&genesis, id, Zeroizing::new([43; 32]), 0).unwrap();
+    let sink = Eng2LightState::new(&genesis, id, Zeroizing::new([44; 32]), 0).unwrap();
+    let mut parent_time = config.genesis_timestamp;
+    let mut included = BTreeMap::new();
+    for height in 1..=2 {
+        let mut block = template.clone();
+        fixture_wallet_rewards(
+            &mut block,
+            &sender.wallet().address(),
+            config.network,
+            height as u32 * 10,
+            |_| 20_000_000,
+        );
+        let (header, receipt) =
+            qualified_block(&config, &context, block, height, sender.tip(), parent_time);
+        for wallet in [&mut sender, &mut receiver] {
+            wallet.append(&header.encode().unwrap(), &receipt).unwrap();
+        }
+        parent_time = header.timestamp;
+    }
+    let funding = 200_000_000u128;
+    let request = SipPaymentRequest {
+        amount_atoms: 130_000_000,
+        priority: false,
+    };
+    let mut index = sender.open_sip_batch_index(None).unwrap();
+    let quote = sender
+        .sip_combine_quote(&index, &[], &[], Some(request.amount_atoms), false)
+        .unwrap();
+    assert_eq!((quote.amount_atoms, quote.transactions), (130_000_000, 5));
+    let fee = quote.fee_atoms / 6;
+    // A second payment cannot count on the same notes.
+    let left = sender
+        .sip_combine_quote(&index, &[], &[request], None, false)
+        .unwrap();
+    assert_eq!(left.amount_atoms, 60_000_000 - 2 * fee);
+    let everything = sender
+        .sip_combine_quote(&index, &[], &[], None, false)
+        .unwrap();
+    assert_eq!(everything.amount_atoms + 9 * fee, funding);
+    assert_eq!(everything.transactions, 8);
+
+    let payment = [19; 32];
+    let mut waiting = vec![request];
+    let mut random = 0u8;
+    let mut merged = 0;
+    let mut blocks = 0;
+    loop {
+        if let Some(released) = sender
+            .release_sip_combines(&index, None, |id| included.get(&id).copied(), |_| false)
+            .unwrap()
+        {
+            panic!("nothing is settled yet: {}", released.packets.len());
+        }
+        loop {
+            let plan = sender
+                .sip_combine_plan(&index, &[], &waiting, None, |id| included.contains_key(&id))
+                .unwrap();
+            let record = match plan.requests.first() {
+                Some(SipRequestState::Ready { excluded }) => {
+                    waiting.clear();
+                    let terms = SipBatchConfirmation {
+                        id: payment,
+                        recipient: &receiver.wallet().address(),
+                        amount_atoms: request.amount_atoms,
+                        fee_ceiling_atoms: fee,
+                        priority: false,
+                    };
+                    sender
+                        .confirm_sip_batch(&index, &terms, Some(excluded))
+                        .unwrap()
+                        .unwrap()
+                }
+                state => {
+                    if let Some(state) = state {
+                        assert_eq!(
+                            state,
+                            &SipRequestState::Combining {
+                                transactions: 5 - merged,
+                            }
+                        );
+                    }
+                    let Some(part) = plan.parts.into_iter().next() else {
+                        break;
+                    };
+                    random += 1;
+                    sender
+                        .stage_sip_combine(&index, [random; 24], part, &[])
+                        .unwrap()
+                }
+            };
+            index = sender.open_sip_batch_index(Some(&record)).unwrap();
+        }
+        let height = sender.height() + 1;
+        let mut block = template.clone();
+        fixture_wallet_rewards(
+            &mut block,
+            &sink.wallet().address(),
+            config.network,
+            height as u32 * 10,
+            |_| 20_000_000,
+        );
+        let mut submitted = Vec::new();
+        while let Some((batch, part)) = sender
+            .next_sip_batch_submission(&index, 16, &[], |id| included.contains_key(&id))
+            .unwrap()
+        {
+            merged += usize::from(is_sip_combine(&batch));
+            let proved = sender
+                .prove_sip_batch_part(&index, batch, part, &[])
+                .unwrap();
+            let detached = index
+                .stage_detached_attempt(proved, 100 + submitted.len() as u64)
+                .unwrap();
+            index = sender.open_sip_batch_index(Some(&detached.index)).unwrap();
+            let split = detached.packet.len() - SIDECAR_BYTES;
+            block.transactions[submitted.len()] =
+                Transaction::decode_envelope(&detached.packet[..split], &config.network).unwrap();
+            submitted.push(index.attempt(&batch, part).unwrap().statement_id());
+        }
+        assert!((1..=4).contains(&submitted.len()));
+        let (header, receipt) =
+            qualified_block(&config, &context, block, height, sender.tip(), parent_time);
+        for wallet in [&mut sender, &mut receiver] {
+            wallet.append(&header.encode().unwrap(), &receipt).unwrap();
+        }
+        for id in submitted {
+            let block = sender
+                .authenticated_payment_receipt(height, &receipt, id)
+                .unwrap();
+            included.insert(id, block);
+        }
+        parent_time = header.timestamp;
+        blocks += 1;
+        if waiting.is_empty() && included.len() == merged + 1 {
+            break;
+        }
+    }
+    assert_eq!((merged, blocks), (5, 3));
+    let history: serde_json::Value = receiver.history_json().parse().unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history[0]["amount_atoms"], "130000000");
+    assert_eq!(
+        sender.sip_spend_quote(false, &[]).unwrap().available_atoms,
+        funding - quote.amount_atoms - quote.fee_atoms
+    );
+
+    // The notes that stay behind are combined without a payment.
+    let reserved = index.reserved_inputs().copied().collect::<Vec<_>>();
+    let notes = sender.sip_payment_plan(None, false, &reserved).unwrap();
+    assert!(
+        notes
+            .iter()
+            .flat_map(|part| part.inputs.iter().flatten())
+            .count()
+            > 2
+    );
+    assert!(
+        sender
+            .sip_combine_plan(&index, &[], &[], None, |_| false)
+            .unwrap()
+            .parts
+            .is_empty()
+    );
+    // Notes from the first two blocks count as settled at height 8.
+    for height in sender.height() + 1..=8 {
+        let plan = sender
+            .sip_combine_plan(&index, &[], &[], Some(u64::MAX / 2), |id| {
+                included.contains_key(&id)
+            })
+            .unwrap();
+        assert_eq!(plan.parts.len(), 0);
+        let mut block = template.clone();
+        fixture_wallet_rewards(
+            &mut block,
+            &sink.wallet().address(),
+            config.network,
+            height as u32 * 10,
+            |_| 20_000_000,
+        );
+        let (header, receipt) =
+            qualified_block(&config, &context, block, height, sender.tip(), parent_time);
+        sender.append(&header.encode().unwrap(), &receipt).unwrap();
+        parent_time = header.timestamp;
+    }
+    let plan = sender
+        .sip_combine_plan(&index, &[], &[], Some(u64::MAX / 2), |id| {
+            included.contains_key(&id)
+        })
+        .unwrap();
+    assert_eq!(plan.parts.len(), 1);
+    let record = sender
+        .stage_sip_combine(&index, [77; 24], plan.parts[0].clone(), &[])
+        .unwrap();
+    let pending = sender.open_sip_batch_index(Some(&record)).unwrap();
+    assert_eq!(sender.sip_combining(&pending).0, 1);
+    let plan = sender
+        .sip_combine_plan(&pending, &[], &[], Some(u64::MAX / 2), |id| {
+            included.contains_key(&id)
+        })
+        .unwrap();
+    assert_eq!(plan.parts.len(), 0);
+
+    // Settled self payments leave the journal. The payment itself stays.
+    let mut floor = [0; 72];
+    floor[..32].copy_from_slice(&id);
+    floor[32..40].copy_from_slice(&sender.height().to_le_bytes());
+    floor[40..].copy_from_slice(&sender.tip());
+    let floor = sender.restore_local_checkpoint(&floor).unwrap();
+    let released = sender
+        .release_sip_combines(
+            &pending,
+            Some(floor),
+            |id| included.get(&id).copied(),
+            |_| false,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(released.packets.len(), 5);
+    let left = sender.open_sip_batch_index(Some(&released.index)).unwrap();
+    assert_eq!(left.revision(), pending.revision() + 1);
+    assert_eq!(left.reservations().count(), 2);
+    assert!(left.attempt(&payment, 0).is_some());
+    assert_eq!(left.attempts().count(), 1);
+}
+
+#[test]
 #[ignore = "proves and separately verifies all 25 parts of a synthetic payment"]
 fn sip_batch_send_all_independent_wallets_reconcile_seven_proven_waves() {
     use std::{collections::BTreeSet, time::Instant};
@@ -3381,9 +3618,29 @@ fn export_desktop_batch_submission_fixture() {
             if i == 0 { 20_000_000 } else { 0 }
         },
     );
-    let (new_funding_header, new_funding_receipt) =
+    let (new_funding_header, new_funding_receipt) = qualified_block(
+        &config,
+        &context,
+        branch.clone(),
+        1,
+        id,
+        config.genesis_timestamp,
+    );
+    fixture_wallet_rewards(
+        &mut branch,
+        &wallet.wallet().address(),
+        config.network,
+        70,
+        |_| 20_000_000,
+    );
+    let (many_notes_header, many_notes_receipt) =
         qualified_block(&config, &context, branch, 1, id, config.genesis_timestamp);
     for (name, bytes) in [
+        (
+            "many-notes-header",
+            many_notes_header.encode().unwrap().to_vec(),
+        ),
+        ("many-notes-receipt", many_notes_receipt),
         ("genesis", genesis),
         ("genesis-id", id.to_vec()),
         ("header", header.encode().unwrap().to_vec()),
@@ -4554,6 +4811,70 @@ fn payment_inclusion_requires_a_committed_header_and_body_authenticated_statemen
 }
 
 #[test]
+fn another_address_reuses_only_headers_that_were_checked_before() {
+    let (config, genesis, id, block) = fixture();
+    let context = Context::from_genesis(&genesis, id).unwrap();
+    let (header, receipt) =
+        qualified_block(&config, &context, block, 1, id, config.genesis_timestamp);
+    let raw = header.encode().unwrap();
+    let new =
+        |account| Eng2LightState::new(&genesis, id, Zeroizing::new([42; 32]), account).unwrap();
+    let mut first = new(0);
+    assert_eq!(first.verified_headers().unwrap().height(), 0);
+    let none = first.verified_headers().unwrap();
+    first.append(&raw, &receipt).unwrap();
+    let known = first.verified_headers().unwrap();
+    assert_eq!(known.height(), 1);
+    // The same nonce rule holds for a header that is not in the list, even
+    // when everything else is the same.
+    let mut weak = header.clone();
+    weak.nonce = (0..4096)
+        .find(|nonce| {
+            !pow::meets_target(
+                &pow::pow_hash(&weak.pow_seed().unwrap(), *nonce, config.pow_iterations),
+                &weak.target,
+            )
+        })
+        .unwrap();
+    let mut second = new(1);
+    let before = second.local_cache().unwrap();
+    for list in [&none, &known] {
+        let error = second
+            .append_with_known_headers(&weak.encode().unwrap(), &receipt, list, |_| ())
+            .unwrap_err();
+        assert!(error.contains("work"));
+    }
+    // A known header does not excuse a damaged receipt.
+    let mut damaged = receipt.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(
+        second
+            .append_with_known_headers(&raw, &damaged, &known, |_| ())
+            .is_err()
+    );
+    assert_eq!(second.local_cache().unwrap().as_slice(), before.as_slice());
+    second
+        .append_with_known_headers(&raw, &receipt, &known, |_| ())
+        .unwrap();
+    assert!(
+        second
+            .append_with_known_headers(&raw, &receipt, &known, |_| ())
+            .is_err()
+    );
+    let mut full = new(1);
+    full.append(&raw, &receipt).unwrap();
+    assert_eq!(
+        second.local_cache().unwrap().as_slice(),
+        full.local_cache().unwrap().as_slice()
+    );
+    // An unknown header is computed as usual.
+    let mut third = new(2);
+    third
+        .append_with_known_headers(&raw, &receipt, &none, |_| ())
+        .unwrap();
+    assert_eq!(third.tip(), first.tip());
+}
+#[test]
 fn isolated_cached_prefix_replays_a_branch_without_mutating_the_accepted_wallet() {
     let (config, genesis, id, block) = fixture();
     let context = Context::from_genesis(&genesis, id).unwrap();
@@ -5141,6 +5462,155 @@ fn verify_checkpoint_history(browser_randomx: bool) {
     assert!(
         fresh
             .restore_local_checkpoint(&floor.local_record())
+            .is_err()
+    );
+}
+
+#[test]
+fn address_search_finds_the_funded_addresses_of_one_phrase() {
+    use siworld_native_wallet_engine::address_probe::{ADDRESSES, AddressProbe, listed};
+    let (config, genesis, id, template) = fixture();
+    let context = Context::from_genesis(&genesis, id).unwrap();
+    let seed = || Zeroizing::new([42; 32]);
+    let accounts = (0..ADDRESSES).collect::<Vec<_>>();
+    let mut probe = AddressProbe::new(&genesis, id, &seed(), &accounts).unwrap();
+    assert_eq!(listed(&probe.totals()), 1);
+    let mut wallets = (0..3)
+        .map(|account| Eng2LightState::new(&genesis, id, seed(), account).unwrap())
+        .collect::<Vec<_>>();
+
+    // The third address receives SIP. The first two hold nothing.
+    let mut funding = template.clone();
+    fixture_wallet_rewards(
+        &mut funding,
+        &wallets[2].wallet().address(),
+        config.network,
+        10,
+        |i| {
+            if i == 0 { 500_000_000 } else { 0 }
+        },
+    );
+    let (first, first_receipt) =
+        qualified_block(&config, &context, funding, 1, id, config.genesis_timestamp);
+    let first_header = first.encode().unwrap();
+    probe.append(&first_header, &first_receipt).unwrap();
+    for wallet in &mut wallets {
+        wallet.append(&first_header, &first_receipt).unwrap();
+    }
+    assert_eq!(listed(&probe.totals()), 3);
+    let saved = probe.state();
+    assert!(probe.append(&first_header, &first_receipt).is_err());
+    assert_eq!(probe.state(), saved);
+
+    // It pays the first address and keeps the change.
+    let recipient = wallets[0].wallet().address();
+    let sender = &mut wallets[2];
+    let part = sender
+        .sip_payment_plan(Some(100_000_000), false, &[])
+        .unwrap()
+        .remove(0);
+    sender
+        .prepare_sip_part(
+            config.network,
+            sender.tip_snapshot().selector,
+            &recipient,
+            false,
+            &part,
+            &[],
+        )
+        .unwrap();
+    let packet = sender.prove_sip().unwrap();
+    let (envelope, _) = packet.split_at(packet.len() - SIDECAR_BYTES);
+    let mut payment = template;
+    payment.transactions[0] = Transaction::decode_envelope(envelope, &config.network).unwrap();
+    // The shared fixture pays its miner reward to the first address.
+    let (second, second_receipt) = qualified_block(
+        &config,
+        &context,
+        payment,
+        2,
+        wallets[2].tip(),
+        first.timestamp,
+    );
+    let second_header = second.encode().unwrap();
+
+    // A search resumed from its saved state gives the same result.
+    let mut resumed = AddressProbe::new(&genesis, id, &seed(), &accounts).unwrap();
+    resumed.restore(&saved).unwrap();
+    assert_eq!((resumed.height(), resumed.tip()), (1, first.id().unwrap()));
+    for search in [&mut probe, &mut resumed] {
+        search.append(&second_header, &second_receipt).unwrap();
+    }
+    assert_eq!(probe.totals(), resumed.totals());
+    for (wallet, total) in wallets.iter_mut().zip(probe.totals()) {
+        wallet.append(&second_header, &second_receipt).unwrap();
+        let expected = wallet
+            .wallet()
+            .receipts()
+            .iter()
+            .filter(|row| !row.spent)
+            .map(|row| u128::from(row.note().value))
+            .sum::<u128>();
+        assert_eq!(total.atoms, expected);
+        assert_eq!(total.used, expected > 0);
+    }
+    let totals = probe.totals();
+    assert!(totals[0].atoms >= 100_000_000);
+    assert_eq!(totals[1].atoms, 0);
+    assert!(totals[2].atoms > 0 && totals[2].atoms < 400_000_000);
+    assert_eq!(listed(&totals), 3);
+
+    // One combined pass gives every address exactly its own complete wallet,
+    // also when it is interrupted and continued.
+    let mut lead = Eng2LightState::new(&genesis, id, seed(), 1).unwrap();
+    lead.follow(&seed(), &[0, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap();
+    assert!(lead.follow(&seed(), &[3]).is_err());
+    lead.append(&first_header, &first_receipt).unwrap();
+    let (cache, record) = (lead.local_cache().unwrap(), lead.companion_cache().unwrap());
+    let mut continued = Eng2LightState::open_local(&genesis, id, seed(), 1, &cache).unwrap();
+    assert!(!continued.has_companions());
+    assert!(
+        continued
+            .open_companions(&seed(), &record[..record.len() - 1])
+            .is_err()
+    );
+    assert!(
+        continued
+            .open_companions(&Zeroizing::new([43; 32]), &record)
+            .is_err()
+    );
+    continued.open_companions(&seed(), &record).unwrap();
+    for lead in [&mut lead, &mut continued] {
+        lead.append(&second_header, &second_receipt).unwrap();
+        let mut adopted = AddressProbe::new(&genesis, id, &seed(), &accounts).unwrap();
+        adopted.adopt(1, lead).unwrap();
+        assert_eq!(adopted.state(), probe.state());
+        let split = lead.take_companions();
+        assert_eq!(split.len(), 9);
+        assert_eq!(
+            lead.local_cache().unwrap(),
+            wallets[1].local_cache().unwrap()
+        );
+        for (account, state) in split {
+            if let Some(alone) = wallets.get(account as usize) {
+                assert_eq!(state.local_cache().unwrap(), alone.local_cache().unwrap());
+                assert_eq!(state.balance_json().unwrap(), alone.balance_json().unwrap());
+            }
+            state.check_head(2, second.id().unwrap(), None).unwrap();
+        }
+    }
+    assert!(continued.open_companions(&seed(), &record).is_err());
+
+    // Another phrase or a damaged record is refused without changing the search.
+    let mut damaged = saved.to_vec();
+    damaged.pop();
+    let before = resumed.state();
+    assert!(resumed.restore(&damaged).is_err());
+    assert_eq!(resumed.state(), before);
+    assert!(
+        AddressProbe::new(&genesis, id, &seed(), &[0])
+            .unwrap()
+            .restore(&saved)
             .is_err()
     );
 }

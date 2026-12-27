@@ -373,6 +373,22 @@ impl SettlementVerification {
         }
     }
 
+    /// The checked settlement covers the body, not the block time. Follow the
+    /// same template to its later time, and nothing else.
+    pub(super) fn follow_time(&mut self, before: &Header, after: &Header) -> bool {
+        let mut moved = before.clone();
+        moved.timestamp = after.timestamp;
+        moved.execution_commitment = after.execution_commitment;
+        let (Ok(old), Ok(new)) = (before.pow_seed(), after.pow_seed()) else {
+            return false;
+        };
+        if old != self.seed || moved != *after || after.timestamp <= before.timestamp {
+            return false;
+        }
+        self.seed = new;
+        true
+    }
+
     pub(super) fn try_start(&mut self) -> std::io::Result<()> {
         let Some(job) = &mut self.pending else {
             return Ok(());
@@ -509,6 +525,29 @@ mod tests {
             check.authorize(&header, || Ok(false)).unwrap().unwrap_err(),
             "stale_parent"
         );
+    }
+
+    #[test]
+    fn a_later_block_time_keeps_the_settlement_check_of_the_same_template() {
+        let before = template_header();
+        let mut check = Staging::default().settlement_check(before.pow_seed().unwrap(), |_| true);
+        let mut after = before.clone();
+        after.timestamp += 60;
+        after.execution_commitment = [8; 32];
+        for change in [
+            |header: &mut Header| header.body_commitment = [6; 32],
+            |header: &mut Header| header.parent = [6; 32],
+            |header: &mut Header| header.target = [6; 32],
+            |header: &mut Header| header.timestamp = 1,
+        ] {
+            let mut other = after.clone();
+            change(&mut other);
+            assert!(!check.follow_time(&before, &other));
+        }
+        assert!(check.follow_time(&before, &after));
+        assert!(!check.follow_time(&before, &after));
+        let verified = check.authorize(&after, || Ok(true)).unwrap().unwrap();
+        assert!(verified.matches(&after) && !verified.matches(&before));
     }
 
     #[test]

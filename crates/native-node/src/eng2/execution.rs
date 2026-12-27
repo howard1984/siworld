@@ -6,7 +6,7 @@ use super::{
     genesis::{FeeMode, Genesis},
     header::Header,
     snapshot::SnapshotState,
-    state_components::{Binding, Limits, VersionedLedgers},
+    state_components::{Binding, CommitmentClock, Limits, VersionedLedgers},
 };
 use crate::{
     chain_transition::{Actions, ChainDelta, CheckedActions, Context, PreparedActions},
@@ -174,11 +174,21 @@ impl Engine {
         timestamp: u64,
         verifier: &NativeVerifier,
     ) -> Result<Header, String> {
+        self.prepare_timed_header(body, timestamp, verifier)
+            .map(|(header, _)| header)
+    }
+
+    /// The header, and what is needed to move it to a later block time.
+    pub(super) fn prepare_timed_header(
+        &self,
+        body: &body::Body,
+        timestamp: u64,
+        verifier: &NativeVerifier,
+    ) -> Result<(Header, CommitmentClock), String> {
         self.prepare_work_header(body, timestamp, verifier, |checked| {
             let staged = checked.legacy_delta(verifier, self.limits)?;
-            Ok((staged.commitment, ()))
+            Ok((staged.commitment, staged.clock))
         })
-        .map(|(header, ())| header)
     }
 
     #[cfg(feature = "eng2-runtime")]
@@ -187,14 +197,14 @@ impl Engine {
         body: &body::Body,
         timestamp: u64,
         verifier: &NativeVerifier,
-    ) -> Result<(Header, SettlementCheck), String> {
+    ) -> Result<(Header, (SettlementCheck, CommitmentClock)), String> {
         self.prepare_work_header(body, timestamp, verifier, |checked| {
             let check = SettlementCheck {
                 inputs: checked.legacy_settlement_inputs()?,
                 proof: body.settlement_proof.clone(),
             };
             let staged = checked.legacy_execution_delta(self.limits)?;
-            Ok((staged.commitment, check))
+            Ok((staged.commitment, (check, staged.clock)))
         })
     }
 
@@ -314,6 +324,7 @@ impl Engine {
             ledgers,
             nullifiers,
             commitment,
+            ..
         } = staged;
         if id == [0; 32] {
             return Err("an unmined template cannot be published".into());
@@ -343,6 +354,7 @@ pub(super) struct StagedBlock {
     ledgers: CandidateLedgers,
     nullifiers: super::nullifiers::NullifierSet,
     commitment: Hash,
+    clock: CommitmentClock,
 }
 impl StagedBlock {
     #[cfg(feature = "eng2-runtime")]
@@ -843,10 +855,14 @@ impl NativeTransactions<'_> {
         let delta = self
             .actions
             .finish(identity, |height| FeeMode::LegacyMiner.base_fee(height))?;
-        let (commitment, nullifiers) = delta
-            .preview(&self.parent.chain)?
-            .versioned_execution(self.parent, self.ledgers.view(), self.binding, limits)?
-            .into_parts();
+        let preview = delta.preview(&self.parent.chain)?.versioned_execution(
+            self.parent,
+            self.ledgers.view(),
+            self.binding,
+            limits,
+        )?;
+        let clock = preview.clock().clone();
+        let (commitment, nullifiers) = preview.into_parts();
         if matches!(self.header_use, HeaderUse::Mined)
             && commitment != self.header.execution_commitment
         {
@@ -860,6 +876,7 @@ impl NativeTransactions<'_> {
             ledgers: self.ledgers,
             nullifiers,
             commitment,
+            clock,
         })
     }
     #[cfg(feature = "eng2-runtime")]
@@ -906,12 +923,13 @@ impl NativeTransactions<'_> {
             .actions
             .finish(identity, |height| FeeMode::LegacyMiner.base_fee(height))
             .map_err(precommit_failure)?;
-        let (commitment, nullifiers) = delta
+        let preview = delta
             .preview(&self.parent.chain)
             .map_err(precommit_failure)?
             .versioned_execution(self.parent, self.ledgers.view(), self.binding, limits)
-            .map_err(precommit_failure)?
-            .into_parts();
+            .map_err(precommit_failure)?;
+        let clock = preview.clock().clone();
+        let (commitment, nullifiers) = preview.into_parts();
         if matches!(self.header_use, HeaderUse::Mined)
             && commitment != self.header.execution_commitment
         {
@@ -927,6 +945,7 @@ impl NativeTransactions<'_> {
             ledgers: self.ledgers,
             nullifiers,
             commitment,
+            clock,
         })
     }
 }
