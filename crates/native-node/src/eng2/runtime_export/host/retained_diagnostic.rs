@@ -43,6 +43,7 @@ pub(super) enum Cause {
     Read,
     MaterialChanged,
     Context,
+    Archive,
     Unknown,
 }
 impl Cause {
@@ -83,6 +84,9 @@ impl Cause {
             }
             "saved checkpoint has invalid captured context or byte bound"
             | "checkpoint publication cursor differs from the export context" => Self::Context,
+            "captured checkpoint archive missing within bounded migration window"
+            | "captured checkpoint proof body unavailable before imported prefix"
+            | "captured checkpoint block missing" => Self::Archive,
             _ => Self::Unknown,
         }
     }
@@ -100,6 +104,7 @@ impl Cause {
             Self::Read => "artifact_read_failed",
             Self::MaterialChanged => "material_changed",
             Self::Context => "context_invalid",
+            Self::Archive => "archive_unavailable",
             Self::Unknown => "unknown",
         }
     }

@@ -17,6 +17,14 @@ pub struct Material {
     pub entropy: Zeroizing<[u8; 32]>,
 }
 impl Material {
+    /// Another account of the same recovery phrase.
+    pub fn with_account(&self, account: u32) -> Self {
+        Self {
+            network: self.network,
+            account,
+            entropy: self.entropy.clone(),
+        }
+    }
     pub fn generate(network: [u8; 32], account: u32) -> Result<Self, String> {
         valid_network(network)?;
         let mut entropy = Zeroizing::new([0; 32]);

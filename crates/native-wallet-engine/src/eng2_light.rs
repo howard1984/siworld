@@ -26,6 +26,9 @@ mod cache;
 #[path = "eng2_light_checkpoint.rs"]
 mod checkpoint;
 pub use checkpoint::VerifiedCheckpoint;
+#[path = "eng2_light_companions.rs"]
+mod companions;
+pub use companions::MAX_COMPANION_CACHE;
 #[path = "eng2_payments.rs"]
 mod payments;
 pub use payments::PaymentAnchor;
@@ -132,6 +135,34 @@ impl HeaderValidation {
     }
 }
 
+/// Block identities whose proof of work another wallet state on this computer
+/// has already computed. The identity covers the whole header with its nonce.
+pub struct VerifiedHeaders {
+    binding: Hash,
+    ids: Vec<Hash>,
+}
+
+impl VerifiedHeaders {
+    pub fn height(&self) -> u64 {
+        self.ids.len() as u64
+    }
+
+    fn covers(&self, binding: &Hash, header: &Header) -> bool {
+        self.binding == *binding
+            && header
+                .height
+                .checked_sub(1)
+                .and_then(|index| self.ids.get(usize::try_from(index).ok()?))
+                .is_some_and(|known| header.id().is_ok_and(|id| id == *known))
+    }
+}
+
+enum HeaderWork<'a> {
+    Compute,
+    Attested(Hash),
+    Known(&'a VerifiedHeaders),
+}
+
 pub struct Eng2LightState {
     header_validation: HeaderValidation,
     context: Context,
@@ -144,6 +175,7 @@ pub struct Eng2LightState {
     checkpoint_replay_required: bool,
     prover: Option<native::multi_asset_transaction::TransactionProver>,
     prepared: Option<crate::wallet::PreparedTransfer>,
+    companions: Vec<companions::Companion>,
 }
 impl Eng2LightState {
     pub fn new(
@@ -258,6 +290,7 @@ impl Eng2LightState {
             checkpoint_replay_required: false,
             prover: None,
             prepared: None,
+            companions: Vec::new(),
         })
     }
     pub fn fresh(&self, seed: Zeroizing<[u8; 32]>, account: u32) -> Result<Self, String> {
@@ -364,7 +397,44 @@ impl Eng2LightState {
         bytes: &[u8],
         note_scan_active: impl FnMut(bool),
     ) -> Result<(), String> {
-        self.append_receipt(raw_header, bytes, None, note_scan_active)
+        self.append_receipt(raw_header, bytes, HeaderWork::Compute, note_scan_active)
+    }
+
+    /// The headers of a state that computed every proof of work itself.
+    pub fn verified_headers(&self) -> Option<VerifiedHeaders> {
+        if !self.header_pow_verified()
+            || self.headers.first().is_some_and(|first| first.height != 1)
+        {
+            return None;
+        }
+        let ids = self
+            .headers
+            .iter()
+            .map(Header::id)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        Some(VerifiedHeaders {
+            binding: self.context.genesis(),
+            ids,
+        })
+    }
+
+    /// Another address of the same phrase reads the chain again. Proof of work
+    /// is computed only for headers that `known` does not contain. Continuity,
+    /// difficulty and every receipt and wallet rule are checked as always.
+    pub fn append_with_known_headers(
+        &mut self,
+        raw_header: &[u8],
+        bytes: &[u8],
+        known: &VerifiedHeaders,
+        note_scan_active: impl FnMut(bool),
+    ) -> Result<(), String> {
+        self.append_receipt(
+            raw_header,
+            bytes,
+            HeaderWork::Known(known),
+            note_scan_active,
+        )
     }
 
     /// Reuse the computed PoW hash from a locally attested public receipt.
@@ -380,14 +450,19 @@ impl Eng2LightState {
         work_hash: Hash,
         note_scan_active: impl FnMut(bool),
     ) -> Result<(), String> {
-        self.append_receipt(raw_header, bytes, Some(work_hash), note_scan_active)
+        self.append_receipt(
+            raw_header,
+            bytes,
+            HeaderWork::Attested(work_hash),
+            note_scan_active,
+        )
     }
 
     fn append_receipt(
         &mut self,
         raw_header: &[u8],
         bytes: &[u8],
-        attested_work: Option<Hash>,
+        work: HeaderWork<'_>,
         mut note_scan_active: impl FnMut(bool),
     ) -> Result<(), String> {
         if self.headers.len() >= MAX_HEADERS {
@@ -396,21 +471,25 @@ impl Eng2LightState {
         let header = Header::decode(raw_header, &self.context.config().network)
             .map_err(|_| "eng2 wallet header encoding rejected")?;
         let mut trial = self.state.clone();
-        if let Some(work) = attested_work {
-            verify_header_shape(&trial, &header)?;
-            if self.header_validation != HeaderValidation::FullWork
-                || !pow::meets_target(&work, &header.target)
-            {
-                return Err("eng2 wallet attested header work rejected".into());
+        match work {
+            HeaderWork::Attested(work) => {
+                verify_header_shape(&trial, &header)?;
+                if self.header_validation != HeaderValidation::FullWork
+                    || !pow::meets_target(&work, &header.target)
+                {
+                    return Err("eng2 wallet attested header work rejected".into());
+                }
             }
-        } else {
-            verify_header(
+            HeaderWork::Known(known) if known.covers(&self.context.genesis(), &header) => {
+                verify_header_shape(&trial, &header)?;
+            }
+            HeaderWork::Known(_) | HeaderWork::Compute => verify_header(
                 &self.context,
                 &trial,
                 &self.headers,
                 &header,
                 self.header_validation,
-            )?;
+            )?,
         }
         let encoded: [u8; HEADER_BYTES] = raw_header
             .try_into()
@@ -451,6 +530,11 @@ impl Eng2LightState {
             .filter(|row| row.note().value > 0 && !trial.spent.contains(&row.nullifier))
             .map(|row| row.commitment)
             .collect::<BTreeSet<_>>();
+        // Companions are optional. One that cannot continue never stops the
+        // wallet they accompany; they are dropped and read separately later.
+        let mut companions = self
+            .stage_companions(&receipt, &nullifiers)
+            .unwrap_or_default();
         let mut paths = self.paths.clone();
         for row in self.wallet.receipts() {
             if trial.spent.contains(&row.nullifier) {
@@ -468,8 +552,11 @@ impl Eng2LightState {
             }
             let leaf =
                 decode_digest(&bytes).map_err(|_| "eng2 wallet commitment field rejected")?;
+            if companions.iter_mut().any(|row| !row.output(&bytes)) {
+                companions.clear();
+            }
             trial.tree.append(leaf)?;
-            paths.append(leaf, retain)?;
+            paths.append_shared(leaf, retain, &mut companions, |row| &mut row.path)?;
         }
         if paths.root() != trial.tree.root() || paths.count() != trial.tree.count {
             return Err("eng2 wallet private path frontier differs".into());
@@ -524,6 +611,7 @@ impl Eng2LightState {
             issuances: Vec::new(),
             settlement_proof: Vec::new(),
         };
+        self.commit_companions(&mut trial, companions, &timestamp);
         self.wallet
             .commit_light_receipts(&trial, staged, &[timestamp], true);
         self.state = trial;

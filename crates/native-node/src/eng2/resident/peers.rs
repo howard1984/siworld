@@ -218,8 +218,10 @@ impl ExitCause {
             "peer_local_retire" => Self::LocalRetire,
             "peer_local_admission"
             | "peer_session_admission_rejected"
-            | "block_only_admission_rejected" => Self::LocalAdmission,
-            "peer_worker_completed" => Self::Completed,
+            | "block_only_admission_rejected"
+            | "peer_lane_local_limit"
+            | "peer_lane_parent_closed" => Self::LocalAdmission,
+            "peer_worker_completed" | "peer_lane_declined" => Self::Completed,
             "peer_worker_panicked" => Self::Panic,
             "peer_round_protocol_rejected"
             | "peer_checkpoint_protocol_rejected"
@@ -415,6 +417,9 @@ struct InboundPeer {
     control_round: Option<Duration>,
 }
 
+/// How often a full listener gives one slot to somebody new.
+const INBOUND_ROTATION: Duration = Duration::from_secs(60);
+
 fn inbound_victim<'a>(status: &'a StatusInner, draw: &Hash) -> Option<&'a InboundPeer> {
     let mut candidates: Vec<_> = status
         .connections
@@ -512,6 +517,7 @@ struct StatusInner {
     /// Last successful caught-up round retained across a transient disconnect.
     last_completed_round: Option<(Instant, (u64, Hash))>,
     next_connection: u64,
+    last_rotation: Option<Instant>,
     invalidations: u64,
     disconnections: u64,
     planned_renewals: u64,
@@ -620,6 +626,7 @@ pub(crate) struct NetworkStatus {
     mesh_policy: Mutex<Option<super::super::mesh_policy::PersistentSchedule>>,
     pinned_routes: Option<BTreeMap<Hash, SocketAddr>>,
     concurrent_seed_sessions: bool,
+    checkpoint_inbox_drops: std::sync::atomic::AtomicU64,
     stalled: AtomicBool,
     optional_features: super::mesh_optional::Options,
     mesh_guard: super::mesh_peer_guard::Guard,
@@ -784,6 +791,7 @@ impl NetworkStatus {
             mesh_policy: Mutex::default(),
             pinned_routes: None,
             concurrent_seed_sessions: false,
+            checkpoint_inbox_drops: std::sync::atomic::AtomicU64::new(0),
             stalled: AtomicBool::new(false),
             optional_features: super::mesh_optional::Options::default(),
             mesh_guard: super::mesh_peer_guard::Guard::default(),
@@ -942,6 +950,48 @@ impl NetworkStatus {
 
     fn admit_outbound_lane(&self, peer: Hash, lane: Lane) -> Result<Option<u64>, String> {
         self.admit_lane_with_role(peer, lane, true)
+    }
+
+    /// Whether this node itself has room for one more outgoing lane. `dialing`
+    /// lists the outgoing connections already on their way.
+    fn outbound_lane_available(
+        &self,
+        peer: Hash,
+        lane: Lane,
+        dialing: impl Iterator<Item = (Hash, u8)>,
+    ) -> Result<bool, String> {
+        let status = self
+            .inner
+            .lock()
+            .map_err(|_| "connection registry lock poisoned")?;
+        let outgoing = |identity: &Hash| {
+            status
+                .connections
+                .get(identity)
+                .is_some_and(|entry| entry.diagnostic.initiator && entry.mesh)
+        };
+        if status
+            .connections
+            .get(&peer)
+            .is_none_or(|entry| entry.lane_features.is_none())
+            || status.lanes.contains(&(peer, lane as u8))
+        {
+            return Ok(false);
+        }
+        if lane != Lane::Bodies {
+            return Ok(true);
+        }
+        let bodies: BTreeSet<Hash> = status
+            .lanes
+            .iter()
+            .copied()
+            .chain(dialing)
+            .filter(|(identity, kind)| {
+                *kind == Lane::Bodies as u8 && *identity != peer && outgoing(identity)
+            })
+            .map(|(identity, _)| identity)
+            .collect();
+        Ok(bodies.len() < config::MeshLimits::BLOCK_OUTBOUND)
     }
 
     fn admit_lane_with_role(
@@ -1157,12 +1207,18 @@ impl NetworkStatus {
             return Err("duplicate or excessive established session".into());
         }
         if full {
+            // Give up at most one working session per interval.
+            let now = Instant::now();
             if inbound.is_some()
+                && status
+                    .last_rotation
+                    .is_none_or(|last| now.saturating_duration_since(last) >= INBOUND_ROTATION)
                 && let Ok(draw) = mesh_discovery::nonce()
                 && let Some(victim) = inbound_victim(&status, &draw)
             {
                 // Its live worker owns the slot until it observes cancellation.
                 victim.cancel.cancel();
+                status.last_rotation = Some(now);
             }
             return Err("duplicate or excessive established session".into());
         }
@@ -1712,6 +1768,7 @@ struct Worker {
 struct WorkerOutcome {
     code: &'static str,
     cause: ExitCause,
+    lived: Duration,
 }
 struct AdmissionWorker {
     handle: Option<JoinHandle<Result<(), String>>>,
@@ -1741,16 +1798,42 @@ struct Backoff {
     failures: u32,
     until: Instant,
 }
-impl Backoff {
-    fn after_exit(previous: Option<&Self>, authenticated: bool, now: Instant, jitter: u32) -> Self {
-        let failures = if authenticated {
-            0
+/// An authenticated connection that ends sooner did not work.
+const SETTLED: Duration = Duration::from_secs(10);
+/// How an outbound connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attempt {
+    Unreachable,
+    /// The peer was reached, but the connection was closed at once.
+    Dropped,
+    Settled,
+    /// A lane that ended together with its main session.
+    Parent,
+}
+impl Attempt {
+    fn of(authenticated: bool, code: &str, lived: Duration) -> Self {
+        if code == "peer_lane_parent_closed" {
+            Self::Parent
+        } else if !authenticated {
+            Self::Unreachable
+        } else if lived < SETTLED {
+            Self::Dropped
         } else {
-            previous.map_or(1, |b| b.failures.saturating_add(1))
+            Self::Settled
+        }
+    }
+}
+impl Backoff {
+    fn after_exit(previous: Option<&Self>, attempt: Attempt, now: Instant, jitter: u32) -> Self {
+        let (failures, ceiling_ms) = match attempt {
+            Attempt::Unreachable | Attempt::Dropped => {
+                (previous.map_or(1, |b| b.failures.saturating_add(1)), 48_000)
+            }
+            Attempt::Settled | Attempt::Parent => (0, 1_000),
         };
         // Keep jitter even at the ceiling so a group of peers does not retry
         // in lockstep after a shared outage.
-        let base_ms = (1_000 << failures.saturating_sub(1).min(6)).min(48_000);
+        let base_ms = (1_000 << failures.saturating_sub(1).min(6)).min(ceiling_ms);
         let delay_ms = base_ms + u64::from(jitter) % (base_ms / 4 + 1);
         Self {
             failures,
@@ -2145,6 +2228,12 @@ fn worker_error_code(error: &str) -> &'static str {
         "transaction peer capacity unavailable" => "peer_transaction_capacity_unavailable",
         "transaction peer transport unavailable" => "peer_transaction_transport_unavailable",
         "mesh renewal control phase failed" => "peer_renewal_control_failed",
+        "lane parent session closed" => "peer_lane_parent_closed",
+        "lane slot unavailable locally" => "peer_lane_local_limit",
+        "lane declined by peer" => "peer_lane_declined",
+        error if error.starts_with("checkpoint") || error.starts_with("mesh checkpoint") => {
+            "peer_checkpoint_local_failure"
+        }
         _ => "peer_worker_other_failure",
     }
 }
@@ -2419,9 +2508,17 @@ fn checkpoint_phase(
         if checkpoint_mailbox_admission(outcome, checkpoint_fork_choice)? {
             #[cfg(unix)]
             if peer.is_mesh_session() {
-                shared
-                    .mailbox
-                    .enqueue_mesh(item.message, item.reservation)?;
+                match shared.mailbox.enqueue_mesh(item.message, item.reservation) {
+                    // Every peer offers its current messages again in the next
+                    // round. A full local inbox is no reason to leave the peer.
+                    Err(error) if mailbox::at_capacity(&error) => {
+                        shared
+                            .network
+                            .checkpoint_inbox_drops
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    outcome => outcome?,
+                }
             } else {
                 shared.mailbox.enqueue(item.message, item.reservation)?;
             }
@@ -2526,6 +2623,7 @@ fn spawn(
         .stack_size(2 * 1024 * 1024)
         .spawn(move || {
             let _charge = reservation;
+            let started = Instant::now();
             let result: Result<(), String> = (|| {
                 let source = match &job {
                     Job::Dial(endpoint, _, _) | Job::DialSeed(endpoint, _, _) => {
@@ -2726,6 +2824,7 @@ fn spawn(
             WorkerOutcome {
                 code,
                 cause: ExitCause::from_error(code, p2p::PeerIoFailure::take()),
+                lived: started.elapsed(),
             }
         })
         .map_err(|_| "peer worker creation failed")?;
@@ -2870,9 +2969,10 @@ pub(super) fn run(
                 if workers[index].handle.is_finished() {
                     let worker = workers.swap_remove(index);
                     let result = worker.handle.join();
-                    let WorkerOutcome { code, cause } = result.unwrap_or(WorkerOutcome {
+                    let WorkerOutcome { code, cause, lived } = result.unwrap_or(WorkerOutcome {
                         code: "peer_worker_panicked",
                         cause: ExitCause::Panic,
+                        lived: Duration::ZERO,
                     });
                     let mut diagnostic = WorkerExitDiagnostic {
                         code,
@@ -2893,7 +2993,7 @@ pub(super) fn run(
                         let now = Instant::now();
                         let mut next = Backoff::after_exit(
                             backoff.get(&peer),
-                            worker.authenticated.load(Ordering::Acquire),
+                            Attempt::of(worker.authenticated.load(Ordering::Acquire), code, lived),
                             now,
                             u32::from_ne_bytes(jitter),
                         );
@@ -3053,6 +3153,11 @@ pub(super) fn run(
                     }
                     if workers.iter().any(|w| w.outbound == Some(key))
                         || backoff.get(&key).is_some_and(|b| !b.ready(Instant::now()))
+                        || !shared.network.outbound_lane_available(
+                            peer,
+                            lane,
+                            workers.iter().filter_map(|w| w.outbound),
+                        )?
                     {
                         continue;
                     }
@@ -3204,6 +3309,12 @@ pub(super) fn run(
                     observation["policy_inbox"] = json!(policy_inbox.status);
                     observation["isolation_events"] = json!(isolation.episodes);
                     observation["chain_recoveries"] = json!(isolation.recoveries);
+                    observation["checkpoint_inbox_drops"] = json!(
+                        shared
+                            .network
+                            .checkpoint_inbox_drops
+                            .load(Ordering::Relaxed)
+                    );
                     observation["neighbor_diversity"] = json!({
                         "warning": diversity.warning.map(diversity::Risk::code),
                         "recent_full_neighbors": neighbors,
@@ -3559,6 +3670,11 @@ pub(super) fn run(
                             let key = (peer, lane as u8);
                             if workers.iter().any(|worker| worker.outbound == Some(key))
                                 || backoff.get(&key).is_some_and(|retry| !retry.ready(now))
+                                || !shared.network.outbound_lane_available(
+                                    peer,
+                                    lane,
+                                    workers.iter().filter_map(|w| w.outbound),
+                                )?
                             {
                                 continue;
                             }
@@ -3958,6 +4074,54 @@ mod tests {
     }
 
     #[test]
+    fn a_full_listener_closes_one_working_session_per_interval() {
+        let network = Arc::new(NetworkStatus::with_pinned_peers([]).with_mesh_limits(Some(
+            config::MeshLimits {
+                inbound: 4,
+                inbound_ceiling: None,
+            },
+        )));
+        let admit = |id: u8| {
+            let cancel = p2p::Cancellation::default();
+            let admitted = network.admit_session_from(
+                [id; 32],
+                false,
+                true,
+                false,
+                Some(InboundPeer {
+                    group: [4, 10, id, 0, 0],
+                    cancel: cancel.clone(),
+                    last_block: None,
+                    control_round: None,
+                }),
+            );
+            (admitted, cancel)
+        };
+        let mut sessions: Vec<_> = (1_u8..=4).map(admit).collect();
+        assert!(sessions.iter().all(|(session, _)| session.is_ok()));
+        assert!(admit(5).0.is_err());
+        let closed = sessions
+            .iter()
+            .position(|(_, cancel)| cancel.is_cancelled())
+            .unwrap();
+        drop(sessions.remove(closed));
+        sessions.push(admit(6));
+        for id in 7..40 {
+            assert!(admit(id).0.is_err());
+        }
+        assert!(sessions.iter().all(|(_, cancel)| !cancel.is_cancelled()));
+        network.inner.lock().unwrap().last_rotation = Instant::now().checked_sub(INBOUND_ROTATION);
+        assert!(admit(40).0.is_err());
+        assert_eq!(
+            sessions
+                .iter()
+                .filter(|(_, cancel)| cancel.is_cancelled())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn inbound_rotation_retains_a_candidate_when_classes_cover_the_listener() {
         let network = Arc::new(NetworkStatus::with_pinned_peers([]).with_mesh_limits(Some(
             config::MeshLimits {
@@ -4160,25 +4324,124 @@ mod tests {
     }
 
     #[test]
-    fn outbound_reconnection_backoff_is_bounded_and_authentication_resets_it() {
+    fn only_a_connection_that_worked_is_redialed_at_once() {
         let mut at = Instant::now();
-        let mut previous = None;
-        for attempt in 1..=100u32 {
-            let next = Backoff::after_exit(previous.as_ref(), false, at, 0);
-            let expected = Duration::from_secs((1u64 << (attempt - 1).min(6)).min(48));
-            assert_eq!(next.until.duration_since(at), expected);
-            assert!(!next.ready(next.until - Duration::from_nanos(1)));
-            assert!(next.ready(next.until));
-            at = next.until;
-            previous = Some(next);
+        for (attempt, ceiling) in [(Attempt::Unreachable, 48), (Attempt::Dropped, 48)] {
+            let mut previous = None;
+            for count in 1..=100u32 {
+                let next = Backoff::after_exit(previous.as_ref(), attempt, at, 0);
+                let expected = Duration::from_secs((1u64 << (count - 1).min(6)).min(ceiling));
+                assert_eq!(next.until.duration_since(at), expected);
+                assert!(!next.ready(next.until - Duration::from_nanos(1)));
+                assert!(next.ready(next.until));
+                at = next.until;
+                previous = Some(next);
+            }
+            let jittered =
+                Backoff::after_exit(previous.as_ref(), attempt, at, ceiling as u32 * 250);
+            assert_eq!(
+                jittered.until.duration_since(at),
+                Duration::from_millis(ceiling * 1250)
+            );
+            for good in [Attempt::Settled, Attempt::Parent] {
+                let next = Backoff::after_exit(previous.as_ref(), good, at, 250);
+                assert_eq!(next.failures, 0);
+                assert_eq!(next.until.duration_since(at), Duration::from_millis(1250));
+            }
         }
-        let ceiling = Backoff::after_exit(previous.as_ref(), false, at, 12_000);
-        assert_eq!(ceiling.until.duration_since(at), Duration::from_secs(60));
-        let authenticated = Backoff::after_exit(previous.as_ref(), true, at, 250);
-        assert_eq!(authenticated.failures, 0);
+        let short = SETTLED - Duration::from_millis(1);
         assert_eq!(
-            authenticated.until.duration_since(at),
-            Duration::from_millis(1250)
+            Attempt::of(true, "peer_worker_completed", short),
+            Attempt::Dropped
+        );
+        assert_eq!(
+            Attempt::of(true, "peer_worker_completed", SETTLED),
+            Attempt::Settled
+        );
+        assert_eq!(
+            Attempt::of(false, "peer_authentication_unavailable", SETTLED),
+            Attempt::Unreachable
+        );
+        assert_eq!(
+            Attempt::of(true, "peer_lane_parent_closed", short),
+            Attempt::Parent
+        );
+    }
+
+    #[test]
+    fn a_body_lane_is_dialed_only_when_this_node_has_room_for_it() {
+        let status = Arc::new(
+            NetworkStatus::with_pinned_peers([])
+                .with_mesh_limits(Some(config::MeshLimits {
+                    inbound: 16,
+                    inbound_ceiling: None,
+                }))
+                .with_concurrent_seed_sessions(true),
+        );
+        let peers = [[1; 32], [2; 32], [3; 32]];
+        let none = || std::iter::empty();
+        assert!(
+            !status
+                .outbound_lane_available(peers[0], Lane::Bodies, none())
+                .unwrap()
+        );
+        let _sessions: Vec<_> = peers
+            .iter()
+            .map(|peer| status.admit_session(*peer, true, true).unwrap())
+            .collect();
+        assert!(
+            !status
+                .outbound_lane_available(peers[0], Lane::Bodies, none())
+                .unwrap()
+        );
+        for (index, peer) in peers.iter().enumerate() {
+            status
+                .register_lane_features(*peer, index as u64 + 1, 0, true)
+                .unwrap();
+        }
+        assert!(
+            status
+                .outbound_lane_available(peers[0], Lane::Bodies, none())
+                .unwrap()
+        );
+        status
+            .admit_outbound_lane(peers[0], Lane::Bodies)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !status
+                .outbound_lane_available(peers[0], Lane::Bodies, none())
+                .unwrap()
+        );
+        let dialing = |peer: Hash, lane: Lane| std::iter::once((peer, lane as u8));
+        assert!(
+            status
+                .outbound_lane_available(peers[2], Lane::Bodies, dialing(peers[1], Lane::Headers))
+                .unwrap()
+        );
+        assert!(
+            !status
+                .outbound_lane_available(peers[2], Lane::Bodies, dialing(peers[1], Lane::Bodies))
+                .unwrap()
+        );
+        assert!(
+            status
+                .outbound_lane_available(peers[1], Lane::Bodies, dialing(peers[1], Lane::Bodies))
+                .unwrap()
+        );
+        status
+            .admit_outbound_lane(peers[1], Lane::Bodies)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !status
+                .outbound_lane_available(peers[2], Lane::Bodies, none())
+                .unwrap()
+        );
+        assert!(
+            status
+                .outbound_lane_available(peers[2], Lane::Headers, none())
+                .unwrap()
         );
     }
 

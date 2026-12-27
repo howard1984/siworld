@@ -43,12 +43,21 @@ pub(super) fn lane_session(
         if let Some(request) = inbound_open {
             peer.send_unavailable(request, lane.reserved_height())
                 .map_err(|_| "optional lane decline failed")?;
+            return Ok(());
         }
-        return Ok(());
+        return Err("lane parent session closed".into());
     };
     if peer.is_mesh_session() {
         peer.set_mesh_features(features)
             .map_err(|_| "main mesh features differ")?;
+    }
+    // Do not ask the peer for a lane that this node would then give up.
+    if initiator
+        && !shared
+            .network
+            .outbound_lane_available(fingerprint, lane, std::iter::empty())?
+    {
+        return Err("lane slot unavailable locally".into());
     }
     if initiator
         && !peer
@@ -57,7 +66,7 @@ pub(super) fn lane_session(
     {
         // The ordinary session remains usable; the lane's existing backoff
         // applies if a pinned peer temporarily cannot admit another socket.
-        return Ok(());
+        return Err("lane declined by peer".into());
     }
     let Some(ordinal) = if initiator {
         shared.network.admit_outbound_lane(fingerprint, lane)
@@ -68,8 +77,9 @@ pub(super) fn lane_session(
         if let Some(request) = inbound_open {
             peer.send_unavailable(request, lane.reserved_height())
                 .map_err(|_| "optional lane decline failed")?;
+            return Ok(());
         }
-        return Ok(());
+        return Err("lane slot unavailable locally".into());
     };
     let _connected = ConnectedLane {
         ordinal,
@@ -115,11 +125,18 @@ fn headers(
     let mut sequence = 1u64;
     let mut header_rate = HeaderRate::new(Instant::now());
     while !shared.cancel.is_cancelled() {
+        if !shared
+            .network
+            .lane_parent(peer.peer())?
+            .is_some_and(|(current, _)| current == generation)
+        {
+            return if initiator {
+                Err("lane parent session closed".into())
+            } else {
+                Ok(())
+            };
+        }
         if !peer.ready_for_cycle()
-            || !shared
-                .network
-                .lane_parent(peer.peer())?
-                .is_some_and(|(current, _)| current == generation)
             || (peer.is_mesh_session()
                 && !shared
                     .network
@@ -287,11 +304,18 @@ fn bodies(
     let mut incoming = 1u64;
     let mut source_announced = false;
     while !shared.cancel.is_cancelled() {
+        if !shared
+            .network
+            .lane_parent(peer.peer())?
+            .is_some_and(|(current, _)| current == generation)
+        {
+            return if initiator {
+                Err("lane parent session closed".into())
+            } else {
+                Ok(())
+            };
+        }
         if !peer.ready_for_cycle()
-            || !shared
-                .network
-                .lane_parent(peer.peer())?
-                .is_some_and(|(current, _)| current == generation)
             || (peer.is_mesh_session()
                 && !shared
                     .network

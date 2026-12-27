@@ -994,6 +994,31 @@ impl PublicExport {
     pub(super) fn forget_publication(&mut self) {
         self.latest = None;
     }
+    #[cfg(all(test, feature = "eng2-runtime"))]
+    pub(super) fn context_for_test(&self) -> [Hash; 3] {
+        [self.network, self.genesis, self.rules]
+    }
+    /// Height of the saved cursor when it was written for this network.
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn publication_cursor_height(&self) -> Result<Option<u64>, String> {
+        let Some(bytes) = self.read_optional("checkpoint-eng2.json", 8192)? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .filter(|cursor| {
+                cursor["version"] == 2
+                    && cursor["network"] == crate::local::hex(&self.network)
+                    && cursor["genesis"] == crate::local::hex(&self.genesis)
+                    && cursor["rules_commitment"] == crate::local::hex(&self.rules)
+            })
+            .and_then(|cursor| cursor["height"].as_u64()))
+    }
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn drop_publication_cursor(&mut self) -> Result<(), String> {
+        self.latest = None;
+        self.remove_cursor("checkpoint-eng2.json")
+    }
     #[cfg(feature = "eng2-runtime")]
     pub(super) fn retire_checked_cursor(
         &mut self,

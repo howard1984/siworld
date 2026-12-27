@@ -7,6 +7,15 @@ use crate::eng2::{
 };
 use std::collections::VecDeque;
 
+const INBOX_FULL: &str = "checkpoint inbox full";
+const REPLAY_BUDGET: &str = "checkpoint replay cache budget exhausted";
+const RETENTION_BUDGET: &str = "checkpoint retention budget exhausted";
+
+/// The message is valid, but this node has no room for it at the moment.
+pub(super) fn at_capacity(error: &str) -> bool {
+    [INBOX_FULL, REPLAY_BUDGET, RETENTION_BUDGET].contains(&error)
+}
+
 const MAX_QUEUED: usize = 24;
 const MAX_RECENT: usize = 128;
 const RECENT_LIFETIME: Duration = Duration::from_secs(60);
@@ -145,13 +154,13 @@ impl CheckpointMailbox {
             inbox.queue.remove(index);
         }
         if inbox.queue.len() >= MAX_QUEUED {
-            return Err("checkpoint inbox full".into());
+            return Err(INBOX_FULL.into());
         }
         if inbox._recent_charge.is_none() {
             let charge = self
                 .budget
                 .reserve(MAX_RECENT * std::mem::size_of::<Recent>() + 4096)
-                .map_err(|_| "checkpoint replay cache budget exhausted")?;
+                .map_err(|_| REPLAY_BUDGET)?;
             inbox
                 .recent
                 .try_reserve_exact(MAX_RECENT)
@@ -167,7 +176,7 @@ impl CheckpointMailbox {
                     .and_then(|n| n.checked_add(4096))
                     .ok_or("checkpoint retention size overflow")?,
             )
-            .map_err(|_| "checkpoint retention budget exhausted")?;
+            .map_err(|_| RETENTION_BUDGET)?;
         inbox.queue.push_back(Queued {
             value,
             digest,

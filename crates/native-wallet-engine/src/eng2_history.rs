@@ -142,7 +142,7 @@ impl Context {
     pub fn fee_mode(&self) -> u8 {
         self.fee_mode
     }
-    fn binding(&self) -> Vec<u8> {
+    pub(crate) fn binding(&self) -> Vec<u8> {
         let mut value = Vec::with_capacity(BINDING_BYTES);
         for field in [
             &self.config.network,
