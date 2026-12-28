@@ -31,6 +31,8 @@ pub use config::MAX_PINNED_MESH_PEERS;
 mod fixed_relay;
 mod hashrate;
 pub(crate) mod header_lane;
+#[cfg_attr(not(feature = "linux-miner"), allow(dead_code))]
+pub mod history_files;
 mod mesh_address_book;
 mod mesh_checkpoints;
 mod mesh_discovery;

@@ -2,7 +2,7 @@
 //! created here; reopening checks every retained chunk before resuming.
 use super::{Chunk, Descriptor, HEADER_BATCH_SIZE, MAX_CHUNK_BYTES, Manifest, Object};
 use crate::{
-    eng2::{header::Header, import::Source},
+    eng2::{header::Header, import::Source, wallet_history::codec::MAX_RECEIPT_BYTES},
     p2p,
     wire::Hash,
 };
@@ -41,6 +41,12 @@ impl Policy {
         bytes[8..12].copy_from_slice(&self.max_chunks_per_object.to_le_bytes());
         bytes[12..].copy_from_slice(&(self.max_body_bytes as u64).to_le_bytes());
         bytes
+    }
+    /// The byte limit is this start's share for one of the known peers. It
+    /// changes with their number and is checked against the retained rows, so
+    /// it must not make an unfinished download unreadable.
+    fn reopens(self, stored: &[u8]) -> bool {
+        stored.len() == 20 && stored[8..] == self.encode()[8..]
     }
     fn check_manifest(self, manifest: &Manifest) -> Result<(), String> {
         self.check()?;
@@ -259,12 +265,12 @@ impl Quarantine {
                 .ok_or("bootstrap manifest missing")?
                 .value()
                 != encoded_manifest
-                || meta
-                    .get("policy")
-                    .map_err(|_| "bootstrap policy unreadable")?
-                    .ok_or("bootstrap policy missing")?
-                    .value()
-                    != policy.encode()
+                || !policy.reopens(
+                    meta.get("policy")
+                        .map_err(|_| "bootstrap policy unreadable")?
+                        .ok_or("bootstrap policy missing")?
+                        .value(),
+                )
             {
                 return Err("bootstrap resume requires identical manifest and policy".into());
             }
@@ -854,7 +860,7 @@ impl Quarantine {
         let maximum = if target == 0 {
             self.manifest.snapshot.length
         } else {
-            crate::eng2::wallet_history::codec::MAX_RECEIPT_BYTES as u64
+            MAX_RECEIPT_BYTES as u64
         };
         self.push_target(target, offset, chunk, maximum)
     }
@@ -969,6 +975,255 @@ impl Quarantine {
         transaction
             .commit()
             .map_err(|_| "bootstrap durable chunk commit failed".into())
+    }
+    /// Heights in this range without any stored receipt bytes.
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn missing_receipts(&self, first: u64, last: u64) -> Result<Vec<u64>, String> {
+        let last = last.min(self.manifest.checkpoint_height());
+        let read = self
+            .database
+            .begin_read()
+            .map_err(|_| "bootstrap receipt progress unavailable")?;
+        let objects = read
+            .open_table(OBJECTS)
+            .map_err(|_| "bootstrap receipt progress unavailable")?;
+        let mut missing = Vec::new();
+        for height in first.max(1)..=last {
+            if objects
+                .get(height)
+                .map_err(|_| "bootstrap receipt progress unreadable")?
+                .is_none()
+            {
+                missing.push(height);
+            }
+        }
+        Ok(missing)
+    }
+    /// Commit complete receipts that the caller verified against the selected
+    /// headers. Existing rows are kept. All rows share one durable commit.
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn insert_receipts(&mut self, receipts: &[(u64, Vec<u8>)]) -> Result<u64, String> {
+        let mut reserved = self.reserved_payload()?;
+        let mut write = self
+            .database
+            .begin_write()
+            .map_err(|_| "bootstrap receipt write unavailable")?;
+        write
+            .set_durability(Durability::Immediate)
+            .map_err(|_| "bootstrap receipt durability unavailable")?;
+        write.set_quick_repair(true);
+        let mut inserted = 0;
+        {
+            let mut objects = write
+                .open_table(OBJECTS)
+                .map_err(|_| "bootstrap receipt progress unavailable")?;
+            let mut parts = write
+                .open_table(PARTS)
+                .map_err(|_| "bootstrap receipt chunks unavailable")?;
+            for (height, bytes) in receipts {
+                let length = bytes.len() as u64;
+                let chunks = u32::try_from(bytes.len().div_ceil(MAX_CHUNK_BYTES))
+                    .map_err(|_| "bootstrap receipt chunk count overflow")?;
+                if *height == 0
+                    || *height > self.manifest.checkpoint_height()
+                    || bytes.is_empty()
+                    || bytes.len() > MAX_RECEIPT_BYTES
+                    || chunks > self.policy.max_chunks_per_object
+                {
+                    return Err("bootstrap receipt height or size rejected".into());
+                }
+                if objects
+                    .get(*height)
+                    .map_err(|_| "bootstrap receipt progress unreadable")?
+                    .is_some()
+                {
+                    continue;
+                }
+                reserved = reserved
+                    .checked_add(length)
+                    .filter(|total| *total <= self.policy.max_bytes)
+                    .ok_or("bootstrap operation byte budget exceeded")?;
+                let mut offset = 0u64;
+                for part in bytes.chunks(MAX_CHUNK_BYTES) {
+                    let mut row = Vec::with_capacity(32 + part.len());
+                    row.extend_from_slice(blake3::hash(part).as_bytes());
+                    row.extend_from_slice(part);
+                    parts
+                        .insert(key(*height, offset).as_slice(), row.as_slice())
+                        .map_err(|_| "bootstrap receipt chunk write failed")?;
+                    offset += part.len() as u64;
+                }
+                let progress = Progress {
+                    descriptor: Descriptor {
+                        length,
+                        digest: *blake3::hash(bytes).as_bytes(),
+                    },
+                    received: length,
+                    chunks,
+                };
+                objects
+                    .insert(*height, progress.encode().as_slice())
+                    .map_err(|_| "bootstrap receipt progress write failed")?;
+                inserted += 1;
+            }
+        }
+        if inserted == 0 {
+            write
+                .abort()
+                .map_err(|_| "bootstrap receipt write abort failed")?;
+        } else {
+            write
+                .commit()
+                .map_err(|_| "bootstrap durable receipt commit failed")?;
+        }
+        Ok(inserted)
+    }
+    /// Copy finished receipts and tail bodies of an earlier offer for the same
+    /// selected blocks. Every copied object is hash-checked and passed to
+    /// `valid`, so an object that a source damaged once is not carried from
+    /// offer to offer. `through` is the earlier offer's checkpoint height; its
+    /// later rows are bodies and match only heights that need a body here too.
+    /// The earlier offer may have reused its headers from elsewhere, so `valid`
+    /// alone decides whether an object belongs to the selected block.
+    #[cfg(feature = "eng2-runtime")]
+    pub(super) fn adopt_objects(
+        &mut self,
+        directory: &Path,
+        through: u64,
+        available: &impl Fn() -> bool,
+        valid: &impl Fn(u64, &[u8]) -> bool,
+    ) -> Result<u64, String> {
+        const BATCH_BYTES: u64 = 8 * 1024 * 1024;
+        let Some(ids) = &self.selected_headers else {
+            return Ok(0);
+        };
+        let checkpoint = self.manifest.checkpoint_height();
+        let last = self.manifest.tip_height.min(ids.len() as u64);
+        check_deadline(available)?;
+        let _reservation = self
+            .budget
+            .reserve(16 * 1024 * 1024 + BATCH_BYTES as usize)
+            .map_err(|_| "bootstrap object reuse memory unavailable")?;
+        let database = open_database(directory, false)?;
+        let read = database
+            .begin_read()
+            .map_err(|_| "bootstrap object reuse read unavailable")?;
+        let source = read
+            .open_table(OBJECTS)
+            .map_err(|_| "bootstrap object reuse objects unavailable")?;
+        let source_parts = read
+            .open_table(PARTS)
+            .map_err(|_| "bootstrap object reuse chunks unavailable")?;
+        let mut reserved = self.reserved_payload()?;
+        let mut copied = 0;
+        let mut height = 1;
+        let mut object = Vec::new();
+        while height <= last {
+            let mut write = self
+                .database
+                .begin_write()
+                .map_err(|_| "bootstrap object reuse write unavailable")?;
+            write
+                .set_durability(Durability::Immediate)
+                .map_err(|_| "bootstrap object reuse durability unavailable")?;
+            write.set_quick_repair(true);
+            let mut batch = 0u64;
+            let mut inserted = 0u64;
+            {
+                let mut objects = write
+                    .open_table(OBJECTS)
+                    .map_err(|_| "bootstrap object reuse objects unavailable")?;
+                let mut parts = write
+                    .open_table(PARTS)
+                    .map_err(|_| "bootstrap object reuse chunks unavailable")?;
+                while height <= last && batch < BATCH_BYTES {
+                    check_deadline(available)?;
+                    let target = height;
+                    height += 1;
+                    let maximum = if target > checkpoint {
+                        self.policy.max_body_bytes as u64
+                    } else {
+                        MAX_RECEIPT_BYTES as u64
+                    };
+                    if (target > checkpoint) != (target > through) {
+                        continue;
+                    }
+                    if objects
+                        .get(target)
+                        .map_err(|_| "bootstrap object reuse progress unreadable")?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let Some(progress) = source
+                        .get(target)
+                        .map_err(|_| "bootstrap object reuse progress unreadable")?
+                        .and_then(|row| Progress::decode(row.value()).ok())
+                    else {
+                        continue;
+                    };
+                    let length = progress.descriptor.length;
+                    if length == 0
+                        || progress.received != length
+                        || length > maximum
+                        || progress.chunks > self.policy.max_chunks_per_object
+                    {
+                        continue;
+                    }
+                    let Ok(_memory) = self.budget.reserve(length as usize) else {
+                        continue;
+                    };
+                    object.clear();
+                    if scan(
+                        &read,
+                        target,
+                        progress,
+                        self.policy,
+                        Some(&mut object),
+                        available,
+                    )
+                    .is_err()
+                        || !valid(target, &object)
+                    {
+                        continue;
+                    }
+                    let Some(total) = reserved
+                        .checked_add(length)
+                        .filter(|total| *total <= self.policy.max_bytes)
+                    else {
+                        height = last + 1;
+                        break;
+                    };
+                    for row in source_parts
+                        .range(key(target, 0).as_slice()..=key(target, u64::MAX).as_slice())
+                        .map_err(|_| "bootstrap object reuse chunk unreadable")?
+                    {
+                        let (name, bytes) =
+                            row.map_err(|_| "bootstrap object reuse chunk unreadable")?;
+                        parts
+                            .insert(name.value(), bytes.value())
+                            .map_err(|_| "bootstrap object reuse chunk write failed")?;
+                    }
+                    objects
+                        .insert(target, progress.encode().as_slice())
+                        .map_err(|_| "bootstrap object reuse progress write failed")?;
+                    reserved = total;
+                    batch += length;
+                    inserted += 1;
+                }
+            }
+            if inserted == 0 {
+                write
+                    .abort()
+                    .map_err(|_| "bootstrap object reuse abort failed")?;
+            } else {
+                write
+                    .commit()
+                    .map_err(|_| "bootstrap object reuse commit failed")?;
+                copied += inserted;
+            }
+        }
+        Ok(copied)
     }
     /// Full bodies have already been reconstructed by the ordinary transport;
     /// their native validity is still checked only by the signed importer.
@@ -1096,11 +1351,8 @@ impl Quarantine {
         let objects = transaction
             .open_table(OBJECTS)
             .map_err(|_| "bootstrap resume objects missing")?;
-        let mut reserved = self
-            .manifest
-            .tip_height
-            .checked_mul(crate::eng2::header::HEADER_BYTES as u64)
-            .ok_or("bootstrap complete header byte bound overflow")?;
+        // Headers and the snapshot are always charged, as in every later write.
+        let mut reserved = minimum_payload(&self.manifest)?;
         for row in objects
             .iter()
             .map_err(|_| "bootstrap resume iteration failed")?
@@ -1117,9 +1369,11 @@ impl Quarantine {
             {
                 return Err("bootstrap resume descriptor rejected".into());
             }
-            reserved = reserved
-                .checked_add(progress.descriptor.length)
-                .ok_or("bootstrap resume byte overflow")?;
+            if target != 0 {
+                reserved = reserved
+                    .checked_add(progress.descriptor.length)
+                    .ok_or("bootstrap resume byte overflow")?;
+            }
             if reserved > self.policy.max_bytes {
                 return Err("bootstrap resume exceeds operation budget".into());
             }
@@ -1146,7 +1400,7 @@ impl Quarantine {
                     .ok_or("bootstrap source history is incomplete")?;
                 let progress = Progress::decode(row.value())?;
                 let maximum = if height <= self.manifest.checkpoint_height() {
-                    crate::eng2::wallet_history::codec::MAX_RECEIPT_BYTES
+                    MAX_RECEIPT_BYTES
                 } else {
                     self.policy.max_body_bytes
                 };
@@ -1372,6 +1626,41 @@ mod tests {
             Quarantine::retained_manifest(&second.0).unwrap()
         );
     }
+    /// The share of one peer depends on how many are known at each start.
+    #[test]
+    fn another_number_of_known_peers_does_not_lock_out_a_retained_download() {
+        let (_, _, manifest) = crate::eng2::bootstrap::tests::framing_fixture();
+        let directory = Directory::new();
+        let budget = p2p::Budget::new(64 * 1024 * 1024);
+        drop(Quarantine::create(&directory.0, manifest.clone(), policy(), budget.clone()).unwrap());
+        for max_bytes in [
+            policy().max_bytes / 2,
+            policy().max_bytes * 3,
+            policy().max_bytes,
+        ] {
+            let share = Policy {
+                max_bytes,
+                ..policy()
+            };
+            let cache =
+                Quarantine::reopen(&directory.0, manifest.clone(), share, budget.clone()).unwrap();
+            assert_eq!(cache.policy.max_bytes, max_bytes);
+        }
+        for other in [
+            Policy {
+                max_chunks_per_object: 9,
+                ..policy()
+            },
+            Policy {
+                max_body_bytes: 1025,
+                ..policy()
+            },
+        ] {
+            assert!(
+                Quarantine::reopen(&directory.0, manifest.clone(), other, budget.clone()).is_err()
+            );
+        }
+    }
     #[test]
     fn minimum_payload_and_malformed_bounds_reject_before_filesystem_mutation() {
         let (_, _, manifest) = crate::eng2::bootstrap::tests::framing_fixture();
@@ -1511,7 +1800,7 @@ mod tests {
         assert_eq!(cache.local_reread_bytes(), 7);
         drop(cache);
         let mut changed_policy = policy();
-        changed_policy.max_bytes -= 1;
+        changed_policy.max_body_bytes += 1;
         assert!(
             Quarantine::reopen(
                 &directory.0,

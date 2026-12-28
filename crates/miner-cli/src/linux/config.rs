@@ -15,7 +15,7 @@ use siworld_native_wallet_core::hex_array;
 
 use super::{
     mode::{MinerRandomxMode, MiningMode},
-    profile, receiving,
+    profile, receiving, supervisor,
 };
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -558,6 +558,10 @@ impl<'a> RunOverrides<'a> {
         Ok(())
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.address.is_none() && self.contact.is_none() && self.threads.is_none()
+    }
+
     pub(super) fn apply(&self, settings: &mut Settings) -> Result<(), String> {
         if let Some(address) = self.address {
             if self.contact.is_some() || address != settings.address {
@@ -574,7 +578,7 @@ impl<'a> RunOverrides<'a> {
     }
 }
 
-fn verify_file(file: &File, private: bool) -> Result<(), String> {
+pub(super) fn verify_file(file: &File, private: bool) -> Result<(), String> {
     let metadata = file.metadata().map_err(|_| "Cannot inspect input file")?;
     if !metadata.is_file()
         || private
@@ -779,7 +783,7 @@ pub(super) fn prepare_start(
     sealed: &profile::Sealed,
     overrides: &RunOverrides,
     interactive: bool,
-) -> Result<bool, String> {
+) -> Result<(bool, Option<supervisor::Supervisor>), String> {
     if super::configured_root(path)? {
         let settings = read(path)?;
         settings.validate_chain(path, sealed)?;
@@ -791,13 +795,13 @@ pub(super) fn prepare_start(
             let settings =
                 prompt_setup(settings, &mut io::stdin().lock(), &mut io::stderr().lock())?;
             save(path, &settings, sealed)?;
-            return Ok(true);
+            return Ok((true, None));
         }
         let mut settings = settings;
         overrides.apply(&mut settings)?;
         settings.validate_options()?;
         settings.mining_settings()?;
-        return Ok(false);
+        return Ok((false, None));
     }
     let mut settings = Settings::new(sealed);
     overrides.apply(&mut settings)?;
@@ -805,8 +809,7 @@ pub(super) fn prepare_start(
         settings = prompt_setup(settings, &mut io::stdin().lock(), &mut io::stderr().lock())?;
     }
     settings.mining_settings()?;
-    initialize(path, &settings, sealed, None)?;
-    Ok(true)
+    Ok((true, Some(initialize(path, &settings, sealed, None)?)))
 }
 
 fn select_configured_reward(text: &str, confirmed: bool) -> Result<String, String> {
@@ -928,7 +931,7 @@ fn initialize(
     settings: &Settings,
     sealed: &profile::Sealed,
     chain_source: Option<&str>,
-) -> Result<(), String> {
+) -> Result<supervisor::Supervisor, String> {
     match fs::symlink_metadata(path) {
         Ok(_) => return Err("Miner data directory already exists".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -942,9 +945,21 @@ fn initialize(
     }
     let parent = path.parent().ok_or("Miner parent directory unavailable")?;
     fs::create_dir_all(parent).map_err(|_| "Cannot create miner parent directory")?;
-    let staging = parent.join(format!(".siworld-miner-init-{}", std::process::id()));
+    // An interrupted setup leaves its directory, also where every start has the
+    // same process ID.
+    let staging = (0..1000)
+        .map(|count| {
+            parent.join(format!(
+                ".siworld-miner-init-{}-{count}",
+                std::process::id()
+            ))
+        })
+        .find(|staging| staging.symlink_metadata().is_err())
+        .ok_or("Remove the unfinished .siworld-miner-init directories")?;
     private_directory(&staging)?;
     let result = (|| {
+        // The lock moves with the directory, so no other start comes between.
+        let lock = supervisor::Supervisor::acquire(&staging)?;
         let node = staging.join(NODE_DIR);
         private_directory(&node)?;
         private_file(&node.join("genesis.bin"), &sealed.genesis)?;
@@ -989,7 +1004,7 @@ fn initialize(
         }
         renameat_with(CWD, &staging, CWD, path, RenameFlags::NOREPLACE)
             .map_err(|_| "Cannot install miner configuration. The destination must be new.")?;
-        Ok(())
+        Ok(lock)
     })();
     if result.is_err() {
         fs::remove_dir_all(&staging)
@@ -1094,7 +1109,7 @@ pub(super) fn run(path: &Path, args: &[&str]) -> Result<(), String> {
             fast_memory_bytes: fast_memory_bytes.flatten(),
             randomx_mode: randomx_mode.unwrap_or_default(),
         };
-        initialize(path, &settings, sealed, chain_source)?;
+        drop(initialize(path, &settings, sealed, chain_source)?);
         println!("Miner configuration saved.");
         println!("{INBOUND_HELP}");
         return Ok(());
@@ -1107,7 +1122,7 @@ pub(super) fn run(path: &Path, args: &[&str]) -> Result<(), String> {
         let mut settings = Settings::new(sealed);
         settings.address = (*text).into();
         settings.resolved_full = read_contact(rest.get(1).copied(), settings.genesis_id()?)?;
-        initialize(path, &settings, sealed, None)?;
+        drop(initialize(path, &settings, sealed, None)?);
         println!("Miner configuration saved.");
         return Ok(());
     }

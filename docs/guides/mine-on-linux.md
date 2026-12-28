@@ -53,6 +53,12 @@ node increases the total memory needed.
 5. Wait for the embedded node to synchronize over its authenticated bootstrap
    connections. Use `siworld-miner status` once the command is on your path.
 
+The miner first reads finalized block receipts over HTTPS from fixed files at
+`history.siworld.io` and asks its peers for the rest. The files are not trusted.
+Each receipt must match a block header that the miner has already verified. A
+miner that uses `--pinned-peers` does not contact this service. If the sync is
+interrupted, it continues with the data it has already downloaded.
+
 To select a RandomX mode manually, stop the miner and use
 `siworld-miner config randomx-mode fast` or
 `siworld-miner config randomx-mode light`. A saved change applies to the

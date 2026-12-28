@@ -27,6 +27,7 @@ mod diagnostic;
 use diagnostic::{Cursor, Failure, Offer};
 #[path = "bootstrap_progress.rs"]
 mod progress;
+use super::history_files::{self, Files};
 use progress::{Reporter, Target};
 
 #[cfg(all(unix, feature = "linux-miner"))]
@@ -41,6 +42,7 @@ struct Policy {
     seconds: u64,
     resume: bool,
     stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    files: Option<Files>,
 }
 fn decimal(value: &Value) -> Result<u64, String> {
     let text = value
@@ -97,10 +99,15 @@ impl Policy {
             seconds,
             resume: false,
             stop: None,
+            files: None,
         })
     }
     #[cfg(all(unix, feature = "linux-miner"))]
-    fn first_start(genesis: &Genesis, stop: Arc<std::sync::atomic::AtomicBool>) -> Self {
+    fn first_start(
+        genesis: &Genesis,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        files: Option<Files>,
+    ) -> Self {
         Self {
             floor: siworld_core::pow::block_work(&genesis.config().genesis_target),
             headers: 1_000_000,
@@ -109,6 +116,7 @@ impl Policy {
             seconds: 10_800,
             resume: true,
             stop: Some(stop),
+            files,
         }
     }
     fn load(path: &Path) -> Result<Self, String> {
@@ -1749,6 +1757,42 @@ impl StagedOffers {
     }
 }
 
+/// Keep a quarantine that cannot be reopened under another offer name. Its
+/// verified objects are then copied like those of any earlier offer, and the
+/// offer itself starts with a new quarantine instead of failing every time.
+fn set_aside(path: &Path) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| is_offer_hash(name))
+        .ok_or("bootstrap quarantine name unavailable")?;
+    // The first copies may hold the most data, so only the last is replaced.
+    const COPIES: u8 = 3;
+    let targets: Vec<_> = (0..COPIES)
+        .map(|copy| {
+            let mut hash =
+                blake3::Hasher::new_derive_key("siworld bootstrap quarantine set aside v1");
+            hash.update(name.as_bytes());
+            hash.update(&[copy]);
+            path.with_file_name(crate::local::hex(hash.finalize().as_bytes()))
+        })
+        .collect();
+    let free = targets
+        .iter()
+        .find(|target| target.symlink_metadata().is_err());
+    let target = free.unwrap_or(&targets[targets.len() - 1]);
+    if free.is_none() {
+        std::fs::remove_dir_all(target)
+            .map_err(|_| "older bootstrap quarantine could not be replaced")?;
+    }
+    std::fs::rename(path, target).map_err(|_| "bootstrap quarantine could not be set aside")?;
+    crate::store::sync_parent(target)?;
+    eprintln!(
+        "An unfinished checkpoint download could not be reopened. Its verified data is copied to a new one."
+    );
+    Ok(())
+}
+
 fn offer_quarantine_path(directory: &Path, manifest: &Manifest) -> PathBuf {
     directory
         .join(format!(
@@ -1780,6 +1824,215 @@ fn retained_offer_paths(path: &Path, resume: bool, opened: &BTreeSet<Hash>) -> V
         }
     }
     paths.into_iter().collect()
+}
+
+/// The form `offer_quarantine_path` gives to a checkpoint block and a bundle.
+fn is_offer_hash(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Quarantines left by offers of other checkpoints, newest first.
+fn earlier_offer_paths(directory: &Path, current: &Path) -> Vec<PathBuf> {
+    const EARLIER_OFFERS: usize = 4;
+    let named = |entry: &std::fs::DirEntry, prefix: &str| {
+        entry.file_name().to_str().is_some_and(|name| {
+            name.strip_prefix(prefix)
+                .is_some_and(|hash| is_offer_hash(hash))
+        })
+    };
+    let entries = |path: &Path| {
+        std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .take(1024)
+            .filter_map(Result::ok)
+    };
+    let mut paths: Vec<_> = entries(directory)
+        .filter(|entry| named(entry, "signed-bootstrap-offers-"))
+        .flat_map(|scope| entries(&scope.path()).collect::<Vec<_>>())
+        .filter(|entry| named(entry, "") && entry.path() != current)
+        .filter_map(|entry| {
+            let modified = entry
+                .path()
+                .join(cache::FILE)
+                .metadata()
+                .ok()?
+                .modified()
+                .ok()?;
+            Some((modified, entry.path()))
+        })
+        .collect();
+    paths.sort_by(|left, right| right.cmp(left));
+    paths.truncate(EARLIER_OFFERS);
+    paths.into_iter().map(|(_, path)| path).collect()
+}
+
+/// A replaced offer must not repeat finished downloads. Failure here only
+/// means that the remaining objects are downloaded as usual.
+fn continue_with_earlier_offers(
+    client: &mut client::Client,
+    directory: &Path,
+    genesis: &Genesis,
+    available: impl Fn() -> bool,
+) {
+    let current = offer_quarantine_path(directory, client.manifest());
+    for path in earlier_offer_paths(directory, &current) {
+        if matches!(client.progress(), Err(_) | Ok(Progress::Downloaded)) {
+            break;
+        }
+        let Ok(Some(bytes)) = cache::Quarantine::retained_manifest(&path) else {
+            continue;
+        };
+        let Ok(manifest) = Manifest::decode(&bytes, genesis, limits()) else {
+            continue;
+        };
+        match client.adopt_objects(genesis, &path, manifest.checkpoint_height(), &available) {
+            Ok(0) => (),
+            Ok(count) => eprintln!(
+                "Continuing with the data of {count} blocks downloaded for checkpoint height {}",
+                manifest.checkpoint_height()
+            ),
+            Err(reason) => eprintln!("Earlier checkpoint data not reused: {reason}"),
+        }
+    }
+}
+
+/// The installed store replaces every unfinished offer. Only directories with
+/// the exact names given by `offer_quarantine_path` are removed.
+#[cfg(all(unix, feature = "linux-miner"))]
+fn remove_finished_offers(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let named = entry.file_name().to_str().is_some_and(|name| {
+            name.strip_prefix("signed-bootstrap-offers-")
+                .is_some_and(|hash| is_offer_hash(hash))
+        });
+        if named
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && std::fs::remove_dir_all(entry.path()).is_err()
+        {
+            eprintln!("An unused checkpoint download could not be removed");
+        }
+    }
+}
+
+/// A store that fell behind already holds most of the receipts. They are read
+/// as plain bytes and authenticate against the newly selected headers, so an
+/// abandoned branch or a damaged row is simply downloaded again.
+fn continue_with_local_receipts(
+    client: &mut client::Client,
+    directory: &Path,
+    genesis: &Genesis,
+    available: impl Fn() -> bool,
+) {
+    const FILES: usize = 3;
+    const BATCH_BYTES: usize = 8 * 1024 * 1024;
+    let mut files: Vec<_> = chain_files_for_migration(directory)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| name == "chain.redb" || name.starts_with("chain-generation-"))
+        .filter_map(|name| {
+            let path = directory.join(name);
+            Some((path.metadata().ok()?.modified().ok()?, path))
+        })
+        .collect();
+    files.sort_by(|left, right| right.cmp(left));
+    files.truncate(FILES);
+    let result = (|| -> Result<u64, String> {
+        use redb::ReadableDatabase;
+        let mut copied = 0;
+        for (_, path) in files {
+            let missing = client.missing_receipts(1, u64::MAX)?;
+            if missing.is_empty()
+                || !matches!(
+                    client.progress()?,
+                    Progress::Snapshot { .. } | Progress::Receipts { .. }
+                )
+            {
+                break;
+            }
+            // Another process or an unfinished write leaves this file unused.
+            let Ok(database) = redb::ReadOnlyDatabase::open(&path) else {
+                continue;
+            };
+            let Ok(read) = database.begin_read() else {
+                continue;
+            };
+            let Ok(table) = read.open_table(crate::eng2::store::PERMANENT_RECEIPTS) else {
+                continue;
+            };
+            let mut batch = Vec::new();
+            let mut bytes = 0;
+            for (position, height) in missing.iter().copied().enumerate() {
+                if !available() {
+                    return Ok(copied);
+                }
+                if let Ok(Some(receipt)) = table.get(height)
+                    && receipt.value().len()
+                        <= crate::eng2::wallet_history::codec::MAX_RECEIPT_BYTES
+                {
+                    bytes += receipt.value().len();
+                    batch.push((height, receipt.value().to_vec()));
+                }
+                if bytes >= BATCH_BYTES || (position + 1 == missing.len() && !batch.is_empty()) {
+                    copied += client
+                        .insert_receipts(genesis, std::mem::take(&mut batch))?
+                        .0;
+                    bytes = 0;
+                }
+            }
+        }
+        Ok(copied)
+    })();
+    match result {
+        Ok(0) => (),
+        Ok(count) => eprintln!("Continuing with {count} receipts of the existing chain data"),
+        Err(reason) => eprintln!("Receipts of the existing chain data not reused: {reason}"),
+    }
+}
+
+/// Take finished receipts from the published files. Peers supply whatever is
+/// missing afterward, so no failure here ends the start.
+fn receipts_from_files(
+    files: &Files,
+    client: &mut client::Client,
+    genesis: &Genesis,
+    operation: &Operation,
+    budget: &p2p::Budget,
+    mut report: impl FnMut(Progress) -> Result<(), String>,
+) -> Result<history_files::Outcome, String> {
+    use history_files::{FILE_BLOCKS, MEMORY_BYTES, Outcome};
+    let Ok(_reservation) = budget.reserve(MEMORY_BYTES) else {
+        return Ok(Outcome::Retry);
+    };
+    let checkpoint = client.manifest().checkpoint_height();
+    let starts: BTreeSet<_> = client
+        .missing_receipts(1, checkpoint)?
+        .into_iter()
+        .map(|height| (height - 1) / FILE_BLOCKS * FILE_BLOCKS + 1)
+        .filter(|first| first + FILE_BLOCKS - 1 <= checkpoint)
+        .collect();
+    let mut copied = 0;
+    let outcome = files.collect(
+        starts,
+        operation.remaining(),
+        || operation.time_available(),
+        |receipts| {
+            let (inserted, complete) = client.insert_receipts(genesis, receipts)?;
+            copied += inserted;
+            report(client.progress()?)?;
+            Ok(complete)
+        },
+    )?;
+    if copied > 0 {
+        eprintln!("Received {copied} checkpoint receipts from the published history files");
+    }
+    Ok(outcome)
 }
 
 struct RetainedCandidate<'a> {
@@ -2027,7 +2280,18 @@ impl Download<'_> {
                     Err(_) => Err("bootstrap checkpoint quarantine unavailable".into()),
                 }
                 .map_err(|_| Failure::new("candidate_open", "local_write", false))?;
-                let saved = retained_manifest(&path)?;
+                let recover = |path: &Path| {
+                    // A candidate prepared in this start still refers to its rows.
+                    if revisit.is_none() && attempt.time_available() {
+                        set_aside(path).is_ok()
+                    } else {
+                        false
+                    }
+                };
+                let saved = match retained_manifest(&path) {
+                    Err(_) if recover(&path) => None,
+                    saved => saved?,
+                };
                 if saved.as_deref().is_some_and(|bytes| bytes != received)
                     || (revisit.is_some() && saved.is_none())
                 {
@@ -2043,21 +2307,29 @@ impl Download<'_> {
                     max_chunks_per_object: 1_048_576,
                     max_body_bytes: body_policy.max_body_bytes,
                 };
-                let mut cache = if saved.is_some() {
-                    cache::Quarantine::reopen_bounded(
+                let mut reopened = None;
+                if saved.is_some() {
+                    match cache::Quarantine::reopen_bounded(
                         &path,
-                        manifest,
+                        manifest.clone(),
                         cache_policy,
                         budget.clone(),
                         || attempt.time_available(),
-                    )
-                    .map_err(|_| {
-                        if attempt.time_available() {
-                            Failure::new("candidate_open", "local_read_or_validation", false)
-                        } else {
-                            attempt.limit_failure("candidate_open")
+                    ) {
+                        Ok(cache) => reopened = Some(cache),
+                        Err(reason) if !reason.contains("memory") && recover(&path) => (),
+                        Err(_) if attempt.time_available() => {
+                            return Err(Failure::new(
+                                "candidate_open",
+                                "local_read_or_validation",
+                                false,
+                            ));
                         }
-                    })?
+                        Err(_) => return Err(attempt.limit_failure("candidate_open")),
+                    }
+                }
+                let mut cache = if let Some(cache) = reopened {
+                    cache
                 } else {
                     cache::Quarantine::create(&path, manifest, cache_policy, budget.clone())
                         .map_err(|reason| {
@@ -2112,7 +2384,10 @@ impl Download<'_> {
                             return Ok(());
                         }
                     }
-                    let retained = retained_offer_paths(&path, policy.resume, &staged.opened);
+                    let mut retained = retained_offer_paths(&path, policy.resume, &staged.opened);
+                    if retained.is_empty() && (policy.resume || staged.unavailable.is_some()) {
+                        retained.extend(earlier_offer_paths(directory, &path).into_iter().take(1));
+                    }
                     candidate.retain_header_prefixes(&retained, || attempt.time_available())?;
                     candidate.begin_header_reuse(verified_headers, &candidates, || {
                         attempt.time_available()
@@ -2284,6 +2559,16 @@ impl Download<'_> {
             }
         }
         let target = Target::from(client.manifest());
+        if policy.resume || staged.unavailable.is_some() {
+            continue_with_earlier_offers(&mut client, directory, genesis, || {
+                operation.time_available()
+            });
+        }
+        if migration.is_some() {
+            continue_with_local_receipts(&mut client, directory, genesis, || {
+                operation.time_available()
+            });
+        }
         progress.acquisition(target, client.progress()?);
         if client.progress()? != Progress::Downloaded {
             let mut attempt = operation
@@ -2293,7 +2578,32 @@ impl Download<'_> {
                 let cursor = Cell::new(Cursor::client(&client)?);
                 let mut single_source_retry = None;
                 let mut backoff = 0;
+                let mut ask_files = policy.files.as_ref().map(|files| (files, Instant::now()));
                 while client.progress()? != Progress::Downloaded {
+                    if let Some((files, at)) = ask_files
+                        && Instant::now() >= at
+                        && matches!(client.progress()?, Progress::Receipts { .. })
+                    {
+                        // Hold no idle session while the files are read.
+                        session.retire();
+                        session.alternate_needs_lease = true;
+                        companions.iter_mut().for_each(Acquisition::retire);
+                        let outcome = receipts_from_files(
+                            files,
+                            &mut client,
+                            genesis,
+                            &attempt,
+                            budget,
+                            |stage| {
+                                progress.acquisition(target, stage);
+                                observe(stage)
+                            },
+                        )?;
+                        ask_files = (outcome == history_files::Outcome::Retry)
+                            .then(|| (files, Instant::now() + history_files::RETRY_AFTER));
+                        cursor.set(Cursor::client(&client)?);
+                        continue;
+                    }
                     let requested = cursor.get();
                     let object = (requested.object, requested.height);
                     let mut misses = ObjectMisses::default();
@@ -2462,12 +2772,14 @@ fn bootstrap_signed_observed(
 
 /// Install a signed checkpoint for an empty public miner or a verified H0 store.
 /// A positive-height canonical store stays on the normal resident restart path.
+/// `files` may supply finished receipts; the peers remain a complete source.
 #[cfg(all(unix, feature = "linux-miner"))]
 pub fn bootstrap_linux_first_start(
     directory: &Path,
     configuration: &Path,
     expected: &str,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    files: Option<Files>,
 ) -> Result<Option<Value>, String> {
     let _lease = service::Lease::acquire(directory)?;
     recover_pending_migration(directory)?;
@@ -2492,8 +2804,8 @@ pub fn bootstrap_linux_first_start(
             baseline.height
         );
     }
-    let files = inspected.unwrap_or_default();
-    if !files.is_empty() {
+    let old_files = inspected.unwrap_or_default();
+    if !old_files.is_empty() {
         eprintln!(
             "Existing same-genesis height-zero store detected. Verifying a signed checkpoint before archiving the old store."
         );
@@ -2502,20 +2814,23 @@ pub fn bootstrap_linux_first_start(
         directory,
         configuration,
         expected,
-        Policy::first_start(&genesis, stop),
+        Policy::first_start(&genesis, stop, files),
         Arc::new(Mutex::new(Accounting::default())),
         &mut |_| Ok(()),
         migration,
         || {
-            if !files.is_empty() {
-                legacy::archive(directory, &genesis, &files)?;
+            if !old_files.is_empty() {
+                legacy::archive(directory, &genesis, &old_files)?;
             }
             require_empty_target(directory)
         },
     );
     match result {
         Err(error) if error == "lag_below_checkpoint_threshold" => Ok(None),
-        Ok(value) => Ok(Some(value)),
+        Ok(value) => {
+            remove_finished_offers(directory);
+            Ok(Some(value))
+        }
         Err(error) => Err(error),
     }
 }
@@ -2858,6 +3173,9 @@ fn bootstrap_with_policy(
             .map_err(|_| "signed bootstrap requires a separately prepared existing identity")?,
     );
     let config = config::Configuration::load(directory, configuration, &genesis, &identity)?;
+    // A miner limited to its pinned peers uses no other service.
+    let mut policy = policy;
+    policy.files.take_if(|_| config.mesh_pinned_only);
     if config.role != p2p::Role::Miner || config.listen.is_some() || config.checkpoint_key.is_some()
     {
         return Err(
@@ -3506,6 +3824,7 @@ mod ordinary_operation_tests {
             seconds: 120,
             resume: false,
             stop: None,
+            files: None,
         };
         let mut parent = Operation::new(&config).unwrap();
         for sources_left in (1..=3).rev() {
@@ -3537,6 +3856,7 @@ mod ordinary_operation_tests {
             seconds: 120,
             resume: false,
             stop: None,
+            files: None,
         };
         let mut parent = Operation::new(&policy).unwrap();
         let mut first = parent.candidate_operation(2).unwrap();
@@ -3584,6 +3904,7 @@ mod ordinary_operation_tests {
             seconds: 60,
             resume: false,
             stop: None,
+            files: None,
         };
         let mut parent = Operation::new(&policy).unwrap();
         let mut ordinary = parent.ordinary_operation().unwrap();
@@ -3601,5 +3922,183 @@ mod ordinary_operation_tests {
             parent.round().unwrap();
         }
         assert!(parent.round().is_err());
+    }
+}
+
+#[cfg(all(test, unix, feature = "linux-miner"))]
+mod continued_download_tests {
+    use super::*;
+
+    #[test]
+    fn only_finished_offer_directories_are_removed() {
+        let directory = std::env::temp_dir().join(format!("siworld-offers-{}", std::process::id()));
+        let offer = |name: String| directory.join(name);
+        let keep = [
+            offer("signed-bootstrap-offers-short".into()),
+            offer(format!("signed-bootstrap-offers-{}x", "a".repeat(63))),
+            offer(format!("checkpoint-migration-{}", "a".repeat(64))),
+        ];
+        let done = offer(format!("signed-bootstrap-offers-{}", "ab".repeat(32)));
+        for path in keep.iter().chain([&done]) {
+            fs::create_dir_all(path.join("inside")).unwrap();
+        }
+        let link = offer(format!("signed-bootstrap-offers-{}", "cd".repeat(32)));
+        std::os::unix::fs::symlink(&keep[0], &link).unwrap();
+        fs::write(directory.join("chain.redb"), b"chain").unwrap();
+        remove_finished_offers(&directory);
+        assert!(!done.exists());
+        assert!(keep.iter().all(|path| path.join("inside").exists()));
+        assert!(link.symlink_metadata().is_ok());
+        assert_eq!(fs::read(directory.join("chain.redb")).unwrap(), b"chain");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn existing_chain_data_and_published_files_supply_the_receipts() {
+        use crate::eng2::{bootstrap::client::tests::Receipts, store::PERMANENT_RECEIPTS};
+        use history_files::{
+            FILE_BLOCKS, Failure, Outcome,
+            tests::{publish, supply},
+        };
+        let directory = std::env::temp_dir().join(format!("siworld-local-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let mut download = Receipts::new(8);
+        download.snapshot();
+        let genesis = Genesis::decode(&download.genesis.encode().unwrap()).unwrap();
+
+        // Nothing to use yet, and a file that is not a database.
+        continue_with_local_receipts(&mut download.client, &directory, &genesis, || true);
+        fs::write(directory.join("chain-generation-1.redb"), b"unreadable").unwrap();
+        // The old store left the chain at height 21 and holds one damaged row.
+        let fork = Receipts::new(9);
+        let database = redb::Database::create(directory.join("chain.redb")).unwrap();
+        let write = database.begin_write().unwrap();
+        {
+            let mut table = write.open_table(PERMANENT_RECEIPTS).unwrap();
+            for height in 1..=24 {
+                let mut receipt = if height > 20 {
+                    fork.receipt(height)
+                } else {
+                    download.receipt(height)
+                };
+                if height == 11 {
+                    *receipt.last_mut().unwrap() ^= 1;
+                }
+                table.insert(height, receipt.as_slice()).unwrap();
+            }
+        }
+        write.commit().unwrap();
+        drop(database);
+        let before = fs::read(directory.join("chain.redb")).unwrap();
+        continue_with_local_receipts(&mut download.client, &directory, &genesis, || true);
+        assert_eq!(download.next(), 11);
+        assert_eq!(
+            download.client.missing_receipts(1, 25).unwrap(),
+            [11, 21, 22, 23, 24, 25]
+        );
+        assert_eq!(fs::read(directory.join("chain.redb")).unwrap(), before);
+        fs::remove_dir_all(directory).unwrap();
+
+        // The files fill the gaps up to the last complete file.
+        let published: BTreeMap<_, _> = [1, 33]
+            .map(|first| {
+                let receipts: Vec<_> = (first..first + FILE_BLOCKS)
+                    .map(|height| download.receipt(height))
+                    .collect();
+                (first, publish(first, &receipts))
+            })
+            .into();
+        assert!(
+            published
+                .values()
+                .all(|file| file.len() <= history_files::MAX_FILE_BYTES)
+        );
+        let files = supply(move |first| published.get(&first).cloned().ok_or(Failure::Missing));
+        let policy = Policy::first_start(&genesis, Arc::default(), None);
+        let operation = Operation::new(&policy).unwrap();
+        let budget = p2p::Budget::new(64 * 1024 * 1024);
+        let mut reports = 0;
+        let mut fill = |files: &Files, client: &mut client::Client| {
+            receipts_from_files(files, client, &genesis, &operation, &budget, |_| {
+                reports += 1;
+                Ok(())
+            })
+            .unwrap()
+        };
+        let foreign: Vec<_> = (1..=FILE_BLOCKS)
+            .map(|height| fork.receipt(height))
+            .collect();
+        let foreign = publish(1, &foreign);
+        let other = supply(move |_| Ok(foreign.clone()));
+        assert_eq!(fill(&other, &mut download.client), Outcome::Finished);
+        assert_eq!(download.next(), 11);
+        assert_eq!(fill(&files, &mut download.client), Outcome::Finished);
+        assert_eq!(download.next(), 65);
+        assert_eq!(fill(&files, &mut download.client), Outcome::Finished);
+        assert_eq!(reports, 3);
+    }
+
+    #[test]
+    fn a_quarantine_that_cannot_be_reopened_becomes_an_earlier_offer() {
+        let directory = std::env::temp_dir().join(format!("siworld-aside-{}", std::process::id()));
+        let scope = directory.join(format!("signed-bootstrap-offers-{}", "a".repeat(64)));
+        let path = scope.join("b".repeat(64));
+        for (kept, content) in [(1, "first"), (2, "second"), (3, "third"), (3, "fourth")] {
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join(cache::FILE), content).unwrap();
+            set_aside(&path).unwrap();
+            assert!(!path.exists());
+            let earlier = earlier_offer_paths(&directory, &path);
+            let held: BTreeSet<_> = earlier
+                .iter()
+                .map(|path| fs::read_to_string(path.join(cache::FILE)).unwrap())
+                .collect();
+            assert_eq!(held.len(), kept);
+            assert!(held.contains("first") && held.contains(content));
+        }
+        assert!(set_aside(&scope).is_err());
+        assert!(scope.exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn earlier_offers_are_listed_newest_first_without_the_current_one() {
+        let directory =
+            std::env::temp_dir().join(format!("siworld-earlier-{}", std::process::id()));
+        let path = |checkpoint: &str, bundle: &str| {
+            directory
+                .join(format!("signed-bootstrap-offers-{}", checkpoint.repeat(32)))
+                .join(bundle.repeat(32))
+        };
+        let all = [
+            path("aa", "01"),
+            path("aa", "02"),
+            path("bb", "03"),
+            path("cc", "04"),
+            path("dd", "05"),
+            path("ee", "06"),
+        ];
+        for (age, path) in all.iter().enumerate() {
+            fs::create_dir_all(path).unwrap();
+            let file = fs::File::create(path.join(cache::FILE)).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000 + age as u64))
+                .unwrap();
+        }
+        fs::create_dir_all(
+            directory
+                .join("signed-bootstrap-offers-x")
+                .join("07".repeat(32)),
+        )
+        .unwrap();
+        assert_eq!(
+            earlier_offer_paths(&directory, &all[5]),
+            vec![
+                all[4].clone(),
+                all[3].clone(),
+                all[2].clone(),
+                all[1].clone()
+            ]
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 }

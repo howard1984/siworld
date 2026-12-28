@@ -27,8 +27,7 @@ fn digest(value: u32) -> DigestBytes {
 }
 /// Structurally valid public framing only; no native proof is generated or
 /// accepted, and no synthetic block is inserted into an accepted Store.
-fn fixture() -> (Genesis, Context, Header, Body) {
-    let genesis = genesis();
+pub(crate) fn receipt_body(genesis: &Genesis, height: u64, proof_bytes: usize) -> Body {
     let context = Context::from_genesis(&genesis.encode().unwrap(), genesis.id()).unwrap();
     let transactions = (0..MIN_SLOTS)
         .map(|i| {
@@ -46,13 +45,13 @@ fn fixture() -> (Genesis, Context, Header, Body) {
                     digest((100000 + i) as u32),
                 )
                 .unwrap(),
-                proof: vec![7; 8192],
+                proof: vec![7; proof_bytes],
             }
         })
         .collect::<Vec<_>>();
     let mut body = Body {
         network: context.config().network,
-        height: 1,
+        height,
         profile: context.profile(),
         transactions,
         reward_mode: RewardMode::Holder,
@@ -66,10 +65,16 @@ fn fixture() -> (Genesis, Context, Header, Body) {
         fund_claims: Vec::new(),
         governance: Vec::new(),
         issuances: Vec::new(),
-        settlement_proof: vec![9; 8192],
+        settlement_proof: vec![9; proof_bytes],
     };
     body.transactions
         .sort_by_key(|tx| tx.record.statement_id(&body.network));
+    body
+}
+fn fixture() -> (Genesis, Context, Header, Body) {
+    let genesis = genesis();
+    let context = Context::from_genesis(&genesis.encode().unwrap(), genesis.id()).unwrap();
+    let body = receipt_body(&genesis, 1, 8192);
     let header = Header {
         network: body.network,
         height: body.height,

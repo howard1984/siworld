@@ -24,9 +24,10 @@ pub(super) fn start(path: &Path, mut command: Command) -> Result<(), String> {
         .process_group(0)
         .spawn()
         .map_err(|_| "Unable to start miner")?;
-    let pid = child.id();
+    // Only the supervisor holds the lock of this miner now.
+    drop(command);
     let result = monitor(Some(&mut child), &stop, || {
-        refresh(&mut screen, path, true, Some(pid))
+        refresh(&mut screen, path, true, true)
     });
     drop(screen);
     match result? {
@@ -45,7 +46,7 @@ pub(super) fn watch(path: &Path) -> Result<(), String> {
     let stop = stop_flag()?;
     let mut screen = Screen::open(None).map_err(|_| "Cannot open terminal panel")?;
     monitor(None, &stop, || {
-        refresh(&mut screen, path, configured_root(path)?, None)
+        refresh(&mut screen, path, configured_root(path)?, false)
     })?;
     drop(screen);
     println!("Use siworld-miner status to check the miner or siworld-miner stop to stop it.");
@@ -78,16 +79,25 @@ fn refresh(
     screen: &mut Screen<'_>,
     path: &Path,
     configured: bool,
-    pid: Option<u32>,
+    supervised: bool,
 ) -> Result<(), String> {
     let mut candidate = None;
-    let (status, now) = observe_status(path, configured, pid, |exported| {
+    let (status, now) = observe_status(path, configured, None, |exported| {
         candidate = candidate_gap(exported);
     })?;
-    let headline = headline(&status, candidate);
+    let headline = if supervised && between_runs(&status) {
+        "Starting. See miner.log if this does not end.".into()
+    } else {
+        headline(&status, candidate)
+    };
     screen
         .update(&status, Instant::now(), now, Some(&headline))
         .map_err(|_| "Cannot write terminal panel".into())
+}
+
+/// The supervisor is alive while its miner has not started or starts again.
+fn between_runs(status: &Value) -> bool {
+    status["running"] != true && status["phase"] != "manual_recovery_required"
 }
 
 fn candidate_gap(exported: &Value) -> Option<(u64, u64)> {

@@ -5,6 +5,8 @@ use super::cache::{RetainedPrefix, ReverseCursor};
 use super::{HEADER_BATCH_SIZE, MAX_CHUNK_BYTES, Manifest, Object, cache::Quarantine};
 #[cfg(feature = "eng2-runtime")]
 use crate::eng2::selection::header_cache::HeaderCache;
+#[cfg(feature = "eng2-runtime")]
+use crate::eng2::wallet_history::codec;
 use crate::{
     eng2::{
         admission::AdmissionPlan,
@@ -570,6 +572,24 @@ impl AdmissionError {
     }
 }
 
+#[cfg(feature = "eng2-runtime")]
+fn receipt_context(genesis: &Genesis) -> Result<codec::Context, String> {
+    codec::Context::from_genesis(&genesis.encode()?, genesis.id())
+}
+
+#[cfg(feature = "eng2-runtime")]
+fn receipt_matches(
+    context: &codec::Context,
+    headers: &VerifiedHeaders,
+    height: u64,
+    bytes: &[u8],
+) -> bool {
+    headers
+        .header(height)
+        .and_then(|header| header.encode().ok())
+        .is_some_and(|header| codec::ReceiptBlock::decode(context, &header, bytes).is_ok())
+}
+
 pub struct Admission {
     pub installation: Installation,
     /// Logical importer inputs, excluding headers and installation rereads.
@@ -623,6 +643,56 @@ impl Client {
         self.body_scope
             .clone()
             .ok_or("bootstrap body operation not bound".into())
+    }
+    /// Continue with receipts and recent blocks already downloaded for an
+    /// earlier offer whose checkpoint height is `through`.
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn adopt_objects(
+        &mut self,
+        genesis: &Genesis,
+        directory: &std::path::Path,
+        through: u64,
+        available: impl Fn() -> bool,
+    ) -> Result<u64, String> {
+        let context = receipt_context(genesis)?;
+        let headers = self.plan.headers();
+        let checkpoint = self.manifest().checkpoint_height();
+        let maximum = self.candidate.body_policy.max_body_bytes;
+        let copied =
+            self.candidate
+                .cache
+                .adopt_objects(directory, through, &available, &|height, bytes| {
+                    if height <= checkpoint {
+                        return receipt_matches(&context, headers, height, bytes);
+                    }
+                    headers
+                        .header(height)
+                        .is_some_and(|header| header.verify_body(bytes, maximum).is_ok())
+                });
+        self.advance()?;
+        copied
+    }
+    /// Receipt heights of this checkpoint that still have to be acquired.
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn missing_receipts(&self, first: u64, last: u64) -> Result<Vec<u64>, String> {
+        self.candidate.cache.missing_receipts(first, last)
+    }
+    /// Keep receipts from a source outside the signed offer. Each one must
+    /// authenticate completely against its selected header; others are left
+    /// out. Returns how many were new and whether every receipt belonged here.
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn insert_receipts(
+        &mut self,
+        genesis: &Genesis,
+        mut receipts: Vec<(u64, Vec<u8>)>,
+    ) -> Result<(u64, bool), String> {
+        let context = receipt_context(genesis)?;
+        let headers = self.plan.headers();
+        let count = receipts.len();
+        receipts.retain(|(height, bytes)| receipt_matches(&context, headers, *height, bytes));
+        let inserted = self.candidate.cache.insert_receipts(&receipts)?;
+        self.advance()?;
+        Ok((inserted, receipts.len() == count))
     }
     pub(crate) fn reserved_payload(&self) -> Result<u64, String> {
         self.candidate.cache.reserved_payload()
@@ -1054,7 +1124,7 @@ impl<'a> AdmittedHeaders<'a> {
 mod header_reuse_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         eng2::{
@@ -1101,7 +1171,7 @@ mod tests {
         tag: u8,
         claimed: Work,
     ) -> (Genesis, Candidate) {
-        fixture_content(directory, count, tag, claimed, 1024 * 1024, false)
+        fixture_content(directory, count, tag, claimed, 1024 * 1024, None)
     }
 
     #[test]
@@ -1127,13 +1197,22 @@ mod tests {
         );
     }
 
+    /// Include the complete synthetic tail in the quarantine byte budget
+    /// without changing production limits.
+    fn body_cache_bytes(genesis: &Genesis, count: u64) -> u64 {
+        (count - 72) * tail_body(genesis, 73).encoded_len(tail_policy()).unwrap() as u64
+            + count * crate::eng2::header::HEADER_BYTES as u64
+            + 16 * 1024 * 1024
+    }
+
     fn fixture_content(
         directory: &Directory,
         count: u64,
         tag: u8,
         claimed: Work,
         cache_body_limit: usize,
-        framed_tail: bool,
+        // Complete synthetic bodies that these headers commit to.
+        bodies: Option<fn(&Genesis, u64) -> Option<body::Body>>,
     ) -> (Genesis, Candidate) {
         let (genesis, limits, mut manifest) = super::super::tests::framing_fixture();
         let config = genesis.config();
@@ -1147,13 +1226,9 @@ mod tests {
                     timestamp: config.genesis_timestamp + 300 * height,
                     target: [255; 32],
                     execution_commitment: [tag; 32],
-                    body_commitment: if framed_tail && height > 72 {
-                        tail_body(&genesis, height)
-                            .commitment(tail_policy())
-                            .unwrap()
-                    } else {
-                        [tag; 32]
-                    },
+                    body_commitment: bodies
+                        .and_then(|body| body(&genesis, height))
+                        .map_or([tag; 32], |body| body.commitment(tail_policy()).unwrap()),
                     nonce: 0,
                 };
                 parent = header.id().unwrap();
@@ -1170,13 +1245,8 @@ mod tests {
             &directory.0,
             manifest,
             cache::Policy {
-                max_bytes: if framed_tail {
-                    // Include the complete synthetic tail in this fixture's
-                    // quarantine byte budget without changing production limits.
-                    (count - 72)
-                        * tail_body(&genesis, 73).encoded_len(tail_policy()).unwrap() as u64
-                        + count * crate::eng2::header::HEADER_BYTES as u64
-                        + 1024 * 1024
+                max_bytes: if bodies.is_some() {
+                    body_cache_bytes(&genesis, count)
                 } else {
                     4 * 1024 * 1024
                 },
@@ -1318,7 +1388,7 @@ mod tests {
     fn receipt_prefix_commits_and_resume_use_durable_cursor() {
         let directory = Directory::new();
         let (genesis, candidate) =
-            fixture_content(&directory, 96, 8, Work::from(96), 1024 * 1024, false);
+            fixture_content(&directory, 96, 8, Work::from(96), 1024 * 1024, None);
         let prepared = candidate.prepare(&genesis, Work::one()).unwrap();
         let mut client = select(vec![prepared], Work::one()).unwrap();
         client
@@ -1365,6 +1435,284 @@ mod tests {
             client.progress().unwrap(),
             Progress::Receipts { next: 4, .. }
         ));
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    fn receipt_body(genesis: &Genesis, height: u64) -> body::Body {
+        crate::eng2::wallet_history::tests::receipt_body(genesis, height, 64)
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) struct Receipts {
+        directory: Directory,
+        pub(crate) genesis: Genesis,
+        pub(crate) client: Client,
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    impl Receipts {
+        /// A selected offer whose headers commit to complete synthetic blocks.
+        pub(crate) fn new(tag: u8) -> Self {
+            let directory = Directory::new();
+            let (genesis, candidate) = fixture_content(
+                &directory,
+                96,
+                tag,
+                Work::from(96),
+                1024 * 1024,
+                Some(|genesis, height| Some(receipt_body(genesis, height))),
+            );
+            let prepared = candidate.prepare(&genesis, Work::one()).unwrap();
+            let client = select(vec![prepared], Work::one()).unwrap();
+            Self {
+                directory,
+                genesis,
+                client,
+            }
+        }
+        pub(crate) fn snapshot(&mut self) {
+            let descriptor = self.client.manifest().snapshot;
+            self.client
+                .candidate
+                .cache
+                .push(
+                    Object::Snapshot,
+                    0,
+                    &Chunk {
+                        descriptor,
+                        bytes: b"fixture".to_vec(),
+                    },
+                )
+                .unwrap();
+            self.client.advance().unwrap();
+        }
+        pub(crate) fn receipt(&self, height: u64) -> Vec<u8> {
+            let header = self
+                .client
+                .plan
+                .headers()
+                .header(height)
+                .unwrap()
+                .encode()
+                .unwrap();
+            let body = receipt_body(&self.genesis, height)
+                .encode(tail_policy())
+                .unwrap();
+            codec::ReceiptBlock::export(&receipt_context(&self.genesis).unwrap(), &header, &body)
+                .unwrap()
+        }
+        /// Store the first `length` bytes as a source would deliver them.
+        fn push(&mut self, height: u64, bytes: &[u8], length: usize) {
+            let id = self.client.plan.headers().id(height).unwrap();
+            let descriptor = Descriptor {
+                length: bytes.len() as u64,
+                digest: *blake3::hash(bytes).as_bytes(),
+            };
+            let mut offset = 0;
+            for part in bytes[..length].chunks(MAX_CHUNK_BYTES) {
+                self.client
+                    .candidate
+                    .cache
+                    .push(
+                        Object::Receipt { height, id },
+                        offset,
+                        &Chunk {
+                            descriptor,
+                            bytes: part.to_vec(),
+                        },
+                    )
+                    .unwrap();
+                offset += part.len() as u64;
+            }
+        }
+        pub(crate) fn next(&self) -> u64 {
+            match self.client.progress().unwrap() {
+                Progress::Receipts { next, .. } => next,
+                other => panic!("{other:?}"),
+            }
+        }
+        fn close(self) -> Directory {
+            self.directory
+        }
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    #[test]
+    fn a_new_offer_continues_with_receipts_of_the_same_blocks_only() {
+        let mut earlier = Receipts::new(8);
+        for height in [1, 2, 3, 4, 5, 7] {
+            let receipt = earlier.receipt(height);
+            earlier.push(height, &receipt, receipt.len());
+        }
+        let partial = earlier.receipt(6);
+        earlier.push(6, &partial, 100);
+        // A source once supplied bytes that do not belong to this block.
+        let foreign = earlier.receipt(7);
+        earlier.push(8, &foreign, foreign.len());
+        // Two recent blocks, one of them with another body.
+        for (height, source) in [(73, 73), (74, 75)] {
+            let header = earlier
+                .client
+                .plan
+                .headers()
+                .header(height)
+                .unwrap()
+                .clone();
+            let body = receipt_body(&earlier.genesis, source)
+                .encode(tail_policy())
+                .unwrap();
+            earlier
+                .client
+                .candidate
+                .cache
+                .put_body(&header, &body)
+                .unwrap();
+        }
+        let genesis = Genesis::decode(&earlier.genesis.encode().unwrap()).unwrap();
+        let old = earlier.close();
+
+        // Another branch shares no header, so no receipt may be copied. Its
+        // block 73 commits to the same body.
+        let mut fork = Receipts::new(9);
+        fork.snapshot();
+        assert_eq!(
+            fork.client
+                .adopt_objects(&genesis, &old.0, 72, || true)
+                .unwrap(),
+            1
+        );
+        assert_eq!(fork.next(), 1);
+        assert_eq!(fork.client.missing_receipts(1, 72).unwrap().len(), 72);
+
+        let mut new = Receipts::new(8);
+        new.snapshot();
+        assert!(
+            new.client
+                .adopt_objects(&genesis, &old.0, 72, || false)
+                .is_err()
+        );
+        assert_eq!(
+            new.client
+                .adopt_objects(&genesis, &old.0, 3, || true)
+                .unwrap(),
+            4
+        );
+        assert_eq!(new.next(), 4);
+        // The unfinished receipt is requested again, the later one is kept and
+        // the foreign one is not carried on.
+        assert_eq!(
+            new.client
+                .adopt_objects(&genesis, &old.0, 72, || true)
+                .unwrap(),
+            3
+        );
+        assert_eq!(new.next(), 6);
+        assert!(
+            new.client
+                .candidate
+                .cache
+                .progress_at(73)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(new.client.candidate.cache.progress_at(74).unwrap(), None);
+        assert_eq!(new.client.candidate.cache.progress_at(6).unwrap(), None);
+        assert_eq!(new.client.candidate.cache.progress_at(8).unwrap(), None);
+        assert_eq!(
+            new.client
+                .adopt_objects(&genesis, &old.0, 72, || true)
+                .unwrap(),
+            0
+        );
+        new.push(6, &partial, partial.len());
+        new.client.advance().unwrap();
+        assert_eq!(new.next(), 8);
+
+        // The copied receipts carry over again.
+        let mut third = Receipts::new(8);
+        third.snapshot();
+        let new = new.close();
+        assert_eq!(
+            third
+                .client
+                .adopt_objects(&genesis, &new.0, 72, || true)
+                .unwrap(),
+            8
+        );
+        assert_eq!(third.next(), 8);
+    }
+
+    #[cfg(feature = "eng2-runtime")]
+    #[test]
+    fn receipts_from_another_source_must_belong_to_the_selected_headers() {
+        let mut new = Receipts::new(8);
+        new.snapshot();
+        let genesis = Genesis::decode(&new.genesis.encode().unwrap()).unwrap();
+        let receipts = |range: std::ops::RangeInclusive<u64>, source: &Receipts| -> Vec<_> {
+            range
+                .map(|height| (height, source.receipt(height)))
+                .collect()
+        };
+        let first = receipts(1..=4, &new);
+        assert_eq!(
+            new.client.insert_receipts(&genesis, first.clone()).unwrap(),
+            (4, true)
+        );
+        assert_eq!(new.next(), 5);
+        assert_eq!(new.client.missing_receipts(1, 8).unwrap(), vec![5, 6, 7, 8]);
+        // Existing receipts stay as they are.
+        assert_eq!(
+            new.client.insert_receipts(&genesis, first).unwrap(),
+            (0, true)
+        );
+
+        let mut damaged = receipts(5..=7, &new);
+        let last = damaged[1].1.len() - 1;
+        damaged[1].1[last] ^= 1;
+        assert_eq!(
+            new.client.insert_receipts(&genesis, damaged).unwrap(),
+            (2, false)
+        );
+        assert_eq!(new.next(), 6);
+        assert_eq!(new.client.missing_receipts(1, 8).unwrap(), vec![6, 8]);
+
+        // A receipt of the same height on another branch.
+        let fork = Receipts::new(9);
+        assert_eq!(
+            new.client
+                .insert_receipts(&genesis, receipts(6..=6, &fork))
+                .unwrap(),
+            (0, false)
+        );
+        // Peers continue with exactly the missing heights.
+        for height in [6, 8] {
+            let receipt = new.receipt(height);
+            new.push(height, &receipt, receipt.len());
+        }
+        new.client.advance().unwrap();
+        assert_eq!(new.next(), 9);
+        // Everything is still readable after a restart.
+        let manifest = Manifest::decode(
+            &new.client.manifest().encode().unwrap(),
+            &genesis,
+            new.client.candidate.import_policy.state,
+        )
+        .unwrap();
+        let expected = new.receipt(7);
+        let directory = new.close();
+        let cache = Quarantine::reopen(
+            &directory.0,
+            manifest,
+            cache::Policy {
+                max_bytes: body_cache_bytes(&genesis, 96),
+                max_chunks_per_object: 16,
+                max_body_bytes: 1024 * 1024,
+            },
+            p2p::Budget::new(64 * 1024 * 1024),
+        )
+        .unwrap();
+        let length = expected.len() as u64;
+        assert_eq!(cache.progress_at(7).unwrap(), Some((length, length)));
     }
 
     #[test]

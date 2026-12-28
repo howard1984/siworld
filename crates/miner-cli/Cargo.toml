@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "siworld-miner-cli"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 publish = false
 license = "GPL-3.0-only"
@@ -18,8 +18,8 @@ required-features = ["linux-resident"]
 [features]
 default = ["network"]
 network = ["siworld-native-node/native-p2p"]
-linux-resident = ["siworld-native-node/linux-miner", "siworld-native-node/mesh-optional", "dep:bech32", "dep:blake3", "dep:rustix", "dep:serde", "dep:signal-hook", "dep:siworld-recipient-directory"]
-linux-updater = ["linux-resident", "dep:siworld-update-policy", "dep:ureq", "dep:tempfile", "rustix/rand", "dep:base64", "dep:ed25519-dalek", "dep:flate2", "dep:tar"]
+linux-resident = ["siworld-native-node/linux-miner", "siworld-native-node/mesh-optional", "dep:bech32", "dep:blake3", "dep:rustix", "dep:serde", "dep:signal-hook", "dep:siworld-recipient-directory", "dep:ureq"]
+linux-updater = ["linux-resident", "dep:siworld-update-policy", "dep:tempfile", "rustix/rand", "dep:base64", "dep:ed25519-dalek", "dep:flate2", "dep:tar"]
 linux-update-production = ["linux-updater"]
 linux-update-fixture = ["linux-updater"]
 # Diagnostic build only: mining is rejected when the network feature is absent.
