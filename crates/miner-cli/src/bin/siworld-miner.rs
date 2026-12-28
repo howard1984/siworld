@@ -20,6 +20,11 @@ fn main() {
     let result: Result<(), String> = Err("This executable requires Linux x86-64 or ARM64".into());
     if let Err(error) = result {
         eprintln!("{error}");
-        std::process::exit(1);
+        // The supervisor must not repeat a start that asks for a person.
+        std::process::exit(if error.contains("do not retry") {
+            78
+        } else {
+            1
+        });
     }
 }

@@ -2,6 +2,8 @@
 
 #[path = "linux/config.rs"]
 mod config;
+#[path = "linux/history.rs"]
+mod history;
 #[cfg(any(feature = "linux-update-production", test))]
 #[path = "linux/live_status.rs"]
 mod live_status;
@@ -15,6 +17,8 @@ mod panel;
 mod profile;
 #[path = "linux/receiving.rs"]
 mod receiving;
+#[path = "linux/supervisor.rs"]
+mod supervisor;
 #[cfg(feature = "linux-updater")]
 #[path = "linux/update.rs"]
 mod update;
@@ -26,10 +30,8 @@ mod update_archive;
 mod update_install;
 
 use rustix::{
-    event::{PollFd, PollFlags, poll},
-    fd::OwnedFd,
     io::Errno,
-    process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal},
+    process::{Pid, Signal, kill_process},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -394,8 +396,25 @@ fn start(path: &Path, options: StartOptions) -> Result<(), String> {
     if !interactive && !configured_root(path)? {
         return Err(config::FIRST_START_REQUIRED.into());
     }
+    // From here to the end of the miner one lock is held without a gap, so a
+    // stop finds every start that was already requested.
+    let mut lock = None;
+    if configured_root(path)? {
+        // A supervisor between two starts already does what this command asks.
+        if options.background && options.overrides.is_empty() && supervisor::active(path)? {
+            println!("{}", supervisor::ALREADY_RUNNING);
+            return Ok(());
+        }
+        lock = Some(supervisor::Supervisor::acquire(path)?);
+    }
     let sealed = profile::sealed()?;
-    let saved = config::prepare_start(path, sealed, &options.overrides, interactive)?;
+    let (saved, first) = config::prepare_start(path, sealed, &options.overrides, interactive)?;
+    let lock = match lock.or(first) {
+        Some(lock) => lock,
+        None => supervisor::Supervisor::acquire(path)?,
+    };
+    supervisor::replace_earlier(path)?;
+    supervisor::check_idle(path)?;
     let resident_args = if saved {
         &[][..]
     } else {
@@ -407,20 +426,37 @@ fn start(path: &Path, options: StartOptions) -> Result<(), String> {
     options.p2p.show_start(inbound_enabled);
     if !options.background && !options.verbose && !live_terminal() {
         let mut command = log_command(path, resident_args, &options.p2p_args)?;
+        // The resident replaces this process and keeps its identity.
+        lock.hand_over(&mut command);
         return Err(format!("Unable to start resident: {}", command.exec()));
     }
     #[cfg(feature = "linux-update-production")]
     if interactive && !options.verbose && live_terminal() {
-        let command = log_command(path, resident_args, &options.p2p_args)?;
+        // The supervisor tries again when the first synchronization fails.
+        let mut command = supervisor_command(resident_args, &options.p2p_args)?;
+        command
+            .stdout(Stdio::null())
+            .stderr(config::open_log(path)?);
+        lock.hand_over(&mut command);
         return live_status::start(path, command);
     }
     if !options.background {
-        return start_foreground(path, resident_args, &options.p2p_args, options.verbose);
+        return start_foreground(
+            path,
+            lock,
+            resident_args,
+            &options.p2p_args,
+            options.verbose,
+        );
     }
-    let mut child = supervisor_command(resident_args, &options.p2p_args)?
+    let mut command = supervisor_command(resident_args, &options.p2p_args)?;
+    lock.hand_over(&mut command);
+    let mut child = command
         .process_group(0)
         .spawn()
         .map_err(|_| "Unable to start background miner")?;
+    // Only the supervisor holds the lock now.
+    drop(command);
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(exit) = child
@@ -446,6 +482,7 @@ fn start(path: &Path, options: StartOptions) -> Result<(), String> {
 
 fn start_foreground(
     path: &Path,
+    _lock: supervisor::Supervisor,
     resident_args: &[&str],
     p2p_args: &[&str],
     verbose: bool,
@@ -493,14 +530,17 @@ fn start_foreground(
             }
             Ok(())
         })?;
-        let clean = service::exported_status(&path.join(config::NODE_DIR))
-            .ok()
-            .is_some_and(|value| value["phase"] == "stopped");
-        if stop.load(Ordering::Relaxed) || clean {
-            break Ok(result);
-        }
         restarts = restarts.saturating_add(1);
-        thread::sleep(restart_delay(restarts));
+        match supervisor::finished(result) {
+            Ok(true) => break Ok(result),
+            Ok(false) if stop.load(Ordering::Relaxed) => break Ok(result),
+            Ok(false) => (),
+            Err(reason) => break Err(reason),
+        }
+        if !supervisor::wait_to_restart(&stop, supervisor::restart_delay(restarts)) {
+            // Stopped while no miner was running.
+            return Ok(());
+        }
     };
     drop(screen);
     let exit = result?;
@@ -521,26 +561,9 @@ fn supervisor_command(resident_args: &[&str], p2p_args: &[&str]) -> Result<Comma
     Ok(command)
 }
 
-const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(16);
-
-fn restart_delay(restarts: u64) -> Duration {
-    Duration::from_secs((1_u64 << restarts.min(4) as u32).min(MAX_RESTART_BACKOFF.as_secs()))
-}
-
 #[cfg(test)]
 mod supervisor_tests {
-    use super::{restart_delay, supervisor_command};
-    use std::time::Duration;
-
-    #[test]
-    fn restart_backoff_is_bounded_and_doubles() {
-        assert_eq!(restart_delay(0), Duration::from_secs(1));
-        assert_eq!(restart_delay(1), Duration::from_secs(2));
-        assert_eq!(restart_delay(2), Duration::from_secs(4));
-        assert_eq!(restart_delay(3), Duration::from_secs(8));
-        assert_eq!(restart_delay(4), Duration::from_secs(16));
-        assert_eq!(restart_delay(20), Duration::from_secs(16));
-    }
+    use super::supervisor_command;
 
     #[test]
     fn supervisor_command_preserves_resident_and_p2p_arguments() {
@@ -569,24 +592,9 @@ mod supervisor_tests {
 
 fn run_supervisor(path: &Path, resident_args: &[&str], p2p_args: &[&str]) -> Result<(), String> {
     let stop = stop_flag()?;
-    let mut restarts = 0u64;
-    loop {
-        let mut child = log_command(path, resident_args, p2p_args)?
-            .env("SIWORLD_MINER_LAUNCHER_RESTARTS", restarts.to_string())
-            .process_group(0)
-            .spawn()
-            .map_err(|_| "Unable to start miner")?;
-        let exit = monitor_child(&mut child, &stop, |_| Ok(()))?;
-        let clean = service::exported_status(&path.join(config::NODE_DIR))
-            .ok()
-            .is_some_and(|value| value["phase"] == "stopped");
-        if stop.load(Ordering::Relaxed) || clean {
-            return Ok(());
-        }
-        restarts = restarts.saturating_add(1);
-        thread::sleep(restart_delay(restarts));
-        let _ = exit;
-    }
+    supervisor::run(path, &stop, supervisor::restart_delay, || {
+        log_command(path, resident_args, p2p_args)
+    })
 }
 
 fn monitor_child(
@@ -667,6 +675,7 @@ fn run_resident(
             &p2p.bootstrap_configuration(&node, &configuration),
             &settings.genesis,
             stop.clone(),
+            history::files(&settings.genesis),
         );
         if stop.load(Ordering::Relaxed) {
             fs::remove_file(path.join(SESSION_FILE))
@@ -710,68 +719,41 @@ fn read_session(path: &Path) -> Result<Option<Session>, String> {
     config::read_json(&session, 4096, true).map(Some)
 }
 
-fn wait_for_exit(fd: &OwnedFd) -> Result<(), String> {
-    loop {
-        match poll(&mut [PollFd::new(fd, PollFlags::IN)], None) {
-            Ok(_) => return Ok(()),
-            Err(Errno::INTR) => continue,
-            Err(error) => return Err(format!("Miner stop observation failed: {error}")),
-        }
-    }
-}
-
-fn stop_by_run_id(session: &Session, directory: &Path) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while session.running()? {
-        if let Ok(status) = service::exported_status(directory)
-            && session.matches_status(&status)
-            && let Some(run) = status["run_id"].as_str()
-        {
-            // The request names this run even if another process starts afterward.
-            service::write_stop_request(directory, run)?;
-            while session.running()? {
-                thread::sleep(Duration::from_millis(100));
-            }
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err("Miner did not export its run identity for a cooperative stop".into());
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    Ok(())
-}
-
 fn stop(path: &Path) -> Result<(), String> {
-    let Some(session) = read_session(path)? else {
+    // An unreadable session is a leftover and must not prevent a stop.
+    let before = if configured_root(path)? {
+        read_session(path).unwrap_or_default()
+    } else {
+        None
+    };
+    let running = match &before {
+        Some(session) => session.running()?,
+        None => false,
+    };
+    if running {
+        println!("Stopping miner. Waiting for the current proof and store to close.");
+    }
+    supervisor::stop(
+        path,
+        before.as_ref().map(|session| supervisor::Process {
+            pid: session.pid,
+            start_ticks: session.start_ticks,
+        }),
+    )?;
+    let Some(before) = before.filter(|_| running) else {
         println!("Miner is stopped.");
         return Ok(());
     };
-    if !session.running()? {
-        println!("Miner is stopped.");
-        return Ok(());
-    }
-    let pid = Pid::from_raw(i32::try_from(session.pid).map_err(|_| "Invalid miner process ID")?)
-        .ok_or("Invalid miner process ID")?;
-    let directory = path.join(config::NODE_DIR);
-    println!("Stopping miner. Waiting for the current proof and store to close.");
-    match pidfd_open(pid, PidfdFlags::empty()) {
-        Ok(fd) if session.running()? => match pidfd_send_signal(&fd, Signal::TERM) {
-            Ok(()) => wait_for_exit(&fd)?,
-            Err(Errno::NOSYS) => stop_by_run_id(&session, &directory)?,
-            Err(Errno::SRCH) => {}
-            Err(error) => return Err(format!("Unable to request miner stop: {error}")),
-        },
-        Err(Errno::NOSYS) => stop_by_run_id(&session, &directory)?,
-        Ok(_) | Err(Errno::SRCH) => {}
-        Err(error) => return Err(format!("Unable to open miner process: {error}")),
-    }
-    if read_session(path)?.is_none() {
+    // The supervisor may have started another miner before it was asked.
+    let Some(session) = read_session(path)? else {
         println!("Checkpoint bootstrap stopped cleanly. The next start will resume acquisition.");
         return Ok(());
-    }
-    let value = service::exported_status(&directory)?;
-    if !session.matches_status(&value) || value["phase"] != "stopped" {
+    };
+    let value = service::exported_status(&path.join(config::NODE_DIR))?;
+    let last = [before.pid, session.pid]
+        .iter()
+        .any(|pid| value["process_id"].as_u64() == Some(u64::from(*pid)));
+    if !last || value["phase"] != "stopped" {
         return Err("Miner process exited without a clean-stop report".into());
     }
     println!("Miner stopped cleanly.");
@@ -808,8 +790,10 @@ fn observe_status(
     expected_pid: Option<u32>,
     #[cfg(any(feature = "linux-update-production", test))] observe: impl FnOnce(&Value),
 ) -> Result<(Value, u64), String> {
-    let session =
-        read_session(path)?.filter(|session| expected_pid.is_none_or(|pid| pid == session.pid));
+    // An unreadable session is a leftover; the next start replaces it.
+    let session = read_session(path)
+        .unwrap_or_default()
+        .filter(|session| expected_pid.is_none_or(|pid| pid == session.pid));
     let live = session
         .as_ref()
         .map(Session::running)
@@ -1180,11 +1164,7 @@ pub(super) fn run() -> Result<(), String> {
         }
         ["stop"] => {
             let path = root()?;
-            if configured_root(&path)? {
-                stop(&path)?;
-            } else {
-                println!("Miner is stopped.");
-            }
+            stop(&path)?;
         }
         ["status"] | ["status", "--json"] => status(&root()?, args.len() == 2)?,
         ["status", "--watch"] => watch(&root()?)?,

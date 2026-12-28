@@ -90,11 +90,16 @@ fn attempts(
 ) -> Result<(), String> {
     let mut failures = 0;
     loop {
+        #[cfg(target_os = "macos")]
+        let files = history_files::Files::public(expected, history_files::system_download);
+        #[cfg(not(target_os = "macos"))]
+        let files = None;
         let error = match super::bootstrap::bootstrap_linux_first_start(
             directory,
             configuration,
             expected,
             stop.clone(),
+            files,
         ) {
             Ok(receipt) => {
                 if let Some(receipt) = receipt {

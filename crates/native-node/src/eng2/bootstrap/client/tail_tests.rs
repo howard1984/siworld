@@ -35,7 +35,7 @@ fn client(directory: &Directory, cache_body_limit: usize) -> (Genesis, Client) {
         1,
         Work::from(112u64),
         cache_body_limit,
-        true,
+        Some(|genesis, height| (height > 72).then(|| tail_body(genesis, height))),
     );
     let prepared = candidate.prepare(&genesis, Work::one()).unwrap();
     let mut client = select(vec![prepared], Work::one()).unwrap();

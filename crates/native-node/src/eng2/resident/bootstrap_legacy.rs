@@ -366,8 +366,8 @@ mod tests {
         let expected = crate::local::hex(&genesis().id());
         let _lease = service::Lease::acquire(dir).unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let error =
-            bootstrap_linux_first_start(dir, &dir.join("unused"), &expected, stop).unwrap_err();
+        let error = bootstrap_linux_first_start(dir, &dir.join("unused"), &expected, stop, None)
+            .unwrap_err();
         assert!(error.contains("another service"));
     }
 }

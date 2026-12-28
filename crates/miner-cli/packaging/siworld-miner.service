@@ -12,6 +12,8 @@ KillSignal=SIGTERM
 KillMode=mixed
 TimeoutStopSec=300
 Restart=on-failure
+# The miner asks for attention. Another start would not help.
+RestartPreventExitStatus=78
 RestartSec=10s
 UMask=0077
 NoNewPrivileges=yes
