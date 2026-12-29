@@ -578,6 +578,40 @@ impl CommitmentTree {
         self.root = node;
         Ok(())
     }
+    /// The same tree as appending every leaf in order. A finished subtree is
+    /// hashed once instead of once per later leaf. After an error the tree is
+    /// incomplete and must be dropped.
+    pub fn append_all(
+        &mut self,
+        leaves: impl IntoIterator<Item = Result<Digest, String>>,
+    ) -> Result<(), String> {
+        let mut leaves = leaves.into_iter();
+        let Some(mut leaf) = leaves.next().transpose()? else {
+            return Ok(());
+        };
+        let h = Hasher::new();
+        for next in leaves {
+            let next = next?;
+            if self.count >= (1u64 << TREE_DEPTH) {
+                return Err("commitment tree capacity".into());
+            }
+            let mut node = leaf;
+            let mut index = self.count;
+            for level in 0..TREE_DEPTH {
+                if index & 1 == 0 {
+                    // The right sibling is still open, so no parent is final.
+                    self.frontier[level] = node;
+                    break;
+                }
+                node = h.compress(&self.frontier[level], &node);
+                index >>= 1;
+            }
+            self.count += 1;
+            leaf = next;
+        }
+        // The last leaf also writes every open level and the root.
+        self.append(leaf)
+    }
     /// Local cache serialization only; never authenticate a peer-supplied snapshot.
     pub fn cache_frontier(&self) -> Vec<DigestBytes> {
         self.frontier.iter().map(encode_digest).collect()

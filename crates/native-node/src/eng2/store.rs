@@ -1935,6 +1935,23 @@ impl Store {
             encoded_body_bytes: length,
         })
     }
+    /// The exact accepted encoding of one body, when it is still kept.
+    pub(crate) fn body_bytes(&self, height: u64) -> Result<Option<Vec<u8>>, String> {
+        if self.body_availability(height)? == BodyAvailability::Unavailable {
+            return Ok(None);
+        }
+        let transaction = self
+            .database
+            .begin_read()
+            .map_err(|_| "versioned body read unavailable")?;
+        let table = transaction
+            .open_table(BLOCKS)
+            .map_err(|_| "versioned body table unavailable")?;
+        let row = table
+            .get(height)
+            .map_err(|_| "versioned body read failed")?;
+        Ok(row.and_then(|row| row.value().get(HEADER_BYTES..).map(<[u8]>::to_vec)))
+    }
     fn check_readable(&self) -> Result<(), String> {
         if self.usable {
             Ok(())
@@ -2450,7 +2467,8 @@ mod tests {
             .map(|height| (height, read.compact(height).unwrap().1))
             .collect::<Vec<_>>();
         let suffix_bytes = lengths.iter().map(|(_, bytes)| *bytes).sum::<usize>();
-        let requested = archive_bytes * 16 + 8 * 1024 * 1024 + suffix_bytes * 4;
+        let scale = if suffix_bytes == 0 { 2 } else { 16 };
+        let requested = archive_bytes * scale + 8 * 1024 * 1024 + suffix_bytes * 4;
         const MAXIMUM: usize = 1024 * 1024 * 1024;
         let budget = crate::p2p::Budget::new(MAXIMUM);
         let free = requested.saturating_sub(1).min(MAXIMUM);
@@ -2596,7 +2614,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         };
         independently_validated.check_current(&store).unwrap();
-        assert_eq!(independently_validated.state().height(), 24);
+        assert_eq!(independently_validated.anchor().height, 24);
         // Independent preparation does not add an archive or alter canonical
         // history, even when it fully verifies a missing cadence boundary.
         {

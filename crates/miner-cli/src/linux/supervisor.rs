@@ -316,7 +316,7 @@ pub(super) fn wait_to_restart(stop: &AtomicBool, delay: Duration) -> bool {
 pub(super) fn finished(exit: ExitStatus) -> Result<bool, String> {
     if exit.code() == Some(NEEDS_ATTENTION) {
         return Err(
-            "The miner needs attention and was not started again. See the private miner.log."
+            "The miner needs attention and was not started again; do not retry before reading the private miner.log."
                 .into(),
         );
     }

@@ -21,7 +21,7 @@ and uses [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Updated the node, wallet core, and wallet engine source to the version used by
-  SIWORLD Miner 0.1.7 and SIVault 0.1.9.
+  SIWORLD Miner 0.1.8 and SIVault 0.1.10.
 - Replaced the whitepaper with the current SIWORLD protocol design.
 - Reorganized the README around the public protocol and its source layout.
 - Streamlined hosted checks to compilation, linting, and bounded offline tests.
@@ -30,6 +30,26 @@ and uses [Semantic Versioning](https://semver.org/).
 
 - Superseded specifications, duplicate documentation, and historical deployment notes.
 - Obsolete deployment, resource qualification, and reporting tools.
+
+## Client packages — 2026-12-29
+
+### SIVault 0.1.10 for macOS and Windows
+
+- Explains on the Mining page why mining waits, and offers details that can be
+  copied for support.
+- On Windows, installs the miner's Linux environment again when it has gone
+  missing, and says why a setup did not finish.
+- On macOS, keeps mining across later automatic updates.
+- Uses the same synchronization and mining engine as Linux miner 0.1.8.
+- Requires mining to be stopped and SIVault to be closed before a manual upgrade.
+
+### SIWORLD Miner 0.1.8 for Linux
+
+- Gets recent blocks from public files during the first sync, and when it falls
+  behind, from public files as well as from peers. Every block is verified
+  locally.
+- Starts again by itself when it has not followed the network for a long time.
+- Needs less memory to verify signed checkpoints.
 
 ## Client packages — 2026-12-28
 

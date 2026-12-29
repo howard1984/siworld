@@ -83,12 +83,97 @@ impl NullifierSet {
         Ok(())
     }
     pub fn execution_encoding(&self) -> [u8; EXECUTION_BYTES] {
+        self.summary().execution_encoding()
+    }
+    pub(crate) fn summary(&self) -> Summary {
+        Summary {
+            root: self.root,
+            count: self.count,
+        }
+    }
+}
+
+/// Size and root of a set. Like the cached hashes above, it only comes from
+/// actual members: an existing set or a complete ordered list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Summary {
+    root: Hash,
+    count: u64,
+}
+impl Summary {
+    pub(crate) fn len(&self) -> u64 {
+        self.count
+    }
+    /// The root of a strictly increasing list, without keeping its members.
+    /// Only the open left subtrees of the current path are held.
+    pub(crate) fn of_sorted(
+        keys: impl IntoIterator<Item = Result<DigestBytes, String>>,
+    ) -> Result<Self, String> {
+        struct Part {
+            depth: u16,
+            key: DigestBytes,
+            hash: Hash,
+        }
+        let leaf = |key: DigestBytes| Part {
+            depth: KEY_BITS,
+            key,
+            hash: leaf_hash(&key),
+        };
+        let join = |depth: u16, left: Part, right: Part| Part {
+            depth,
+            key: left.key,
+            hash: branch_hash(
+                depth,
+                lift(left.hash, &left.key, left.depth, depth + 1),
+                lift(right.hash, &right.key, right.depth, depth + 1),
+            ),
+        };
+        let mut open: Vec<(u16, Part)> = Vec::new();
+        let mut current: Option<Part> = None;
+        let mut previous: Option<DigestBytes> = None;
+        let mut count = 0u64;
+        for key in keys {
+            let key = key?;
+            let _ =
+                native::codec::decode_digest(&key).map_err(|_| "noncanonical nullifier field")?;
+            count = count.checked_add(1).ok_or("nullifier count overflow")?;
+            if let (Some(last), Some(mut part)) = (previous, current.take()) {
+                if last >= key {
+                    return Err("noncanonical imported nullifier order".into());
+                }
+                let split = common_prefix(&last, &key);
+                while let Some((depth, left)) = open.pop_if(|(depth, _)| *depth > split) {
+                    part = join(depth, left, part);
+                }
+                open.push((split, part));
+            }
+            previous = Some(key);
+            current = Some(leaf(key));
+        }
+        let Some(mut part) = current else {
+            return Ok(Self {
+                root: empty()[0],
+                count,
+            });
+        };
+        while let Some((depth, left)) = open.pop() {
+            part = join(depth, left, part);
+        }
+        Ok(Self {
+            root: lift(part.hash, &part.key, part.depth, 0),
+            count,
+        })
+    }
+    pub(crate) fn execution_encoding(&self) -> [u8; EXECUTION_BYTES] {
         let mut bytes = [0; EXECUTION_BYTES];
         bytes[..2].copy_from_slice(&2u16.to_le_bytes());
         bytes[2..10].copy_from_slice(&self.count.to_le_bytes());
         bytes[10..].copy_from_slice(&self.root);
         bytes
     }
+}
+fn leaf_hash(key: &DigestBytes) -> Hash {
+    blake3::derive_key("siworld eng2 nullifier occupied leaf v2", key)
 }
 
 enum Kind {
@@ -111,7 +196,7 @@ impl Node {
         Arc::new(Self {
             depth: KEY_BITS,
             key,
-            hash: blake3::derive_key("siworld eng2 nullifier occupied leaf v2", &key),
+            hash: leaf_hash(&key),
             kind: Kind::Leaf,
         })
     }
@@ -343,6 +428,42 @@ mod tests {
         assert_eq!(right.root(), reference(&[a, c]));
         assert_ne!(left.root(), right.root());
         assert!(!left.contains(&c));
+    }
+    #[test]
+    fn an_ordered_list_has_the_same_summary_as_the_set_of_its_members() {
+        let mut keys = std::collections::BTreeSet::new();
+        assert_eq!(
+            Summary::of_sorted([]).unwrap(),
+            NullifierSet::new().summary()
+        );
+        let mut seed = 1u32;
+        for step in 0..160 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Small ranges give long shared prefixes, equal ends and neighbours.
+            let (first, last) = match step % 4 {
+                0 => (seed >> 8, seed >> 3 & 0xffff),
+                1 => (step % 5, seed >> 20),
+                2 => (seed >> 30, step),
+                _ => (0, seed >> 29),
+            };
+            keys.insert(key(first, last));
+            assert_eq!(
+                Summary::of_sorted(keys.iter().map(|value| Ok(*value))).unwrap(),
+                NullifierSet::rebuild(&keys).unwrap().summary(),
+            );
+        }
+        assert!(keys.len() > 100);
+        let ordered: Vec<_> = keys.into_iter().collect();
+        for at in 1..ordered.len() {
+            let mut changed = ordered.clone();
+            changed.swap(at - 1, at);
+            assert!(Summary::of_sorted(changed.into_iter().map(Ok)).is_err());
+            let mut changed = ordered.clone();
+            changed[at] = changed[at - 1];
+            assert!(Summary::of_sorted(changed.into_iter().map(Ok)).is_err());
+        }
+        assert!(Summary::of_sorted([Ok([0xff; 48])]).is_err());
+        assert!(Summary::of_sorted([Err("read".into())]).is_err());
     }
     #[test]
     fn duplicate_or_noncanonical_value_cannot_change_the_root_or_membership() {

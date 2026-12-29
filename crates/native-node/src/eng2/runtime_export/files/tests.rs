@@ -239,10 +239,10 @@ fn synthetic_candidate_codec_and_vote_journal_are_exact_but_cannot_admit_a_check
     let mut export = PublicExport::open(&root, &store, limits()).unwrap();
     let candidate = synthetic_candidate();
     let bytes = encode_candidate(&candidate, limits()).unwrap();
-    assert!(decode_candidate(&store, &bytes, limits()).is_err());
+    assert!(decode_candidate(&store, bytes.clone(), limits()).is_err());
     let mut trailing = bytes.clone();
     trailing.push(0);
-    assert!(decode_candidate(&store, &trailing, limits()).is_err());
+    assert!(decode_candidate(&store, trailing, limits()).is_err());
     let mut tiny = limits();
     tiny.max_snapshot_bytes = 1;
     assert!(encode_candidate(&candidate, tiny).is_err());
@@ -494,18 +494,18 @@ fn retained_reader_reserves_before_large_read_and_releases_every_guard() {
     export
         .write_once("bounded.snapshot-eng2.bin", &[4; 8192])
         .unwrap();
-    let budget = crate::p2p::Budget::new(64 * 1024 + 8192);
+    let budget = crate::p2p::Budget::new(64 * 1024 + 4096);
     let reader = export.retained_reader(&budget).unwrap();
-    assert_eq!(budget.available().unwrap(), 8192);
+    assert_eq!(budget.available().unwrap(), 4096);
     assert!(
         reader
             .read_optional("bounded.snapshot-eng2.bin", 8192)
             .is_err()
     );
-    assert_eq!(budget.available().unwrap(), 8192);
+    assert_eq!(budget.available().unwrap(), 4096);
     drop(reader);
-    assert_eq!(budget.available().unwrap(), 64 * 1024 + 8192);
-    let budget = crate::p2p::Budget::new(64 * 1024 + 16384);
+    assert_eq!(budget.available().unwrap(), 64 * 1024 + 4096);
+    let budget = crate::p2p::Budget::new(64 * 1024 + 8192);
     let reader = export.retained_reader(&budget).unwrap();
     let bytes = reader
         .read_optional("bounded.snapshot-eng2.bin", 8192)
@@ -514,7 +514,7 @@ fn retained_reader_reserves_before_large_read_and_releases_every_guard() {
     assert_eq!(budget.available().unwrap(), 0);
     drop(bytes);
     drop(reader);
-    assert_eq!(budget.available().unwrap(), 64 * 1024 + 16384);
+    assert_eq!(budget.available().unwrap(), 64 * 1024 + 8192);
 }
 
 #[test]

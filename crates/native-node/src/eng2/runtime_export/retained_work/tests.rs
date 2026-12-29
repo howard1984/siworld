@@ -171,7 +171,7 @@ fn retained_budget_diagnostic_existing_live_identity_requires_duplicate_workspac
     let (snapshot, live_guard) = validated
         .into_snapshot(std::mem::size_of::<CertifiedCheckpoint>())
         .unwrap();
-    let charge = archive_bytes * 16 + 8 * 1024 * 1024;
+    let charge = archive_bytes * 2 + 8 * 1024 * 1024;
     let available = budget.available().unwrap();
     assert!(available > charge);
     let pressure = budget.reserve(available - charge + 1).unwrap();

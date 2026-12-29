@@ -694,6 +694,40 @@ impl Client {
         self.advance()?;
         Ok((inserted, receipts.len() == count))
     }
+    /// Blocks after the checkpoint of which nothing has been acquired.
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn missing_blocks(&self) -> Result<Vec<(u64, Hash)>, String> {
+        let headers = self.plan.headers();
+        let mut missing = Vec::new();
+        for height in self.manifest().checkpoint_height() + 1..=self.plan.pin().tip_height {
+            if self.candidate.cache.progress_at(height)?.is_none() {
+                let id = headers
+                    .id(height)
+                    .map_err(|_| "bootstrap tail header unavailable")?;
+                missing.push((height, id));
+            }
+        }
+        Ok(missing)
+    }
+    /// Keep one block from a source outside the signed offer. It must be the
+    /// exact body of its selected header; the importer still validates it.
+    #[cfg(feature = "eng2-runtime")]
+    pub(crate) fn insert_block(&mut self, height: u64, bytes: &[u8]) -> Result<bool, String> {
+        let maximum = self.candidate.body_policy.max_body_bytes;
+        let Some(header) = self
+            .plan
+            .headers()
+            .header(height)
+            .filter(|header| header.verify_body(bytes, maximum).is_ok())
+        else {
+            return Ok(false);
+        };
+        self.candidate.cache.put_body(header, bytes)?;
+        // A request to the peers may have been left open for this block.
+        self.current_body = None;
+        self.advance()?;
+        Ok(true)
+    }
     pub(crate) fn reserved_payload(&self) -> Result<u64, String> {
         self.candidate.cache.reserved_payload()
     }
@@ -1500,6 +1534,14 @@ pub(crate) mod tests {
                 .unwrap();
             codec::ReceiptBlock::export(&receipt_context(&self.genesis).unwrap(), &header, &body)
                 .unwrap()
+        }
+        pub(crate) fn block(&self, height: u64) -> (Hash, Vec<u8>) {
+            (
+                self.client.plan.headers().id(height).unwrap(),
+                receipt_body(&self.genesis, height)
+                    .encode(tail_policy())
+                    .unwrap(),
+            )
         }
         /// Store the first `length` bytes as a source would deliver them.
         fn push(&mut self, height: u64, bytes: &[u8], length: usize) {

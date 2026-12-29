@@ -24,6 +24,37 @@ pub struct ImportLimits {
     pub max_snapshot_bytes: usize,
 }
 
+fn archived_binding(genesis: &super::genesis::Genesis, header: &super::header::Header) -> Binding {
+    Binding {
+        genesis: genesis.id(),
+        rules_commitment: genesis.rules_commitment(),
+        parent: header.parent,
+    }
+}
+fn archived_ledgers(
+    genesis: &super::genesis::Genesis,
+    header: &super::header::Header,
+    raw: &[&[u8]; 11],
+) -> Result<(EconomicState, FundLedger, GovernanceState), String> {
+    let economics =
+        EconomicState::from_components(header.network, header.height, [raw[4], raw[8], raw[9]])?;
+    let fund = FundLedger::decode_component(
+        raw[5],
+        header.network,
+        genesis
+            .config()
+            .fund_allocation
+            .as_ref()
+            .ok_or("missing archived fund allocation")?,
+    )?;
+    let governance = GovernanceState::decode_component(raw[7], header.network)?;
+    governance.check_fixed_issuance_genesis(genesis.initial_governance())?;
+    if governance.canonical_fee_destination_bytes()? != raw[6] {
+        return Err("archived fee destination differs from actual governance".into());
+    }
+    Ok((economics, fund, governance))
+}
+
 /// Actual reconstructed components. V1 economics inside the chain carrier is
 /// unused; the versioned economic and fund ledgers are the authoritative state.
 #[cfg_attr(test, derive(Clone))]
@@ -48,11 +79,7 @@ impl SnapshotState {
             return Err("archived state header context differs".into());
         }
         let raw = decode_components(bytes, limits)?;
-        let binding = Binding {
-            genesis: genesis.id(),
-            rules_commitment: genesis.rules_commitment(),
-            parent: header.parent,
-        };
+        let binding = archived_binding(genesis, header);
         let chain = ChainComponents::reconstruct_for_fee_mode(
             genesis.config().clone(),
             binding,
@@ -61,25 +88,7 @@ impl SnapshotState {
             limits.chain,
             genesis.fee_mode(),
         )?;
-        let economics = EconomicState::from_components(
-            header.network,
-            header.height,
-            [raw[4], raw[8], raw[9]],
-        )?;
-        let fund = FundLedger::decode_component(
-            raw[5],
-            header.network,
-            genesis
-                .config()
-                .fund_allocation
-                .as_ref()
-                .ok_or("missing archived fund allocation")?,
-        )?;
-        let governance = GovernanceState::decode_component(raw[7], header.network)?;
-        governance.check_fixed_issuance_genesis(genesis.initial_governance())?;
-        if governance.canonical_fee_destination_bytes()? != raw[6] {
-            return Err("archived fee destination differs from actual governance".into());
-        }
+        let (economics, fund, governance) = archived_ledgers(genesis, header, &raw)?;
         let result = Self {
             fee_mode: genesis.fee_mode(),
             nullifiers: super::nullifiers::NullifierSet::rebuild(&chain.spent)?,
@@ -100,6 +109,66 @@ impl SnapshotState {
             return Err("archived state differs from actual complete execution commitment".into());
         }
         Ok(result)
+    }
+    /// Make the same decision as `from_committed_components` for a caller that
+    /// does not need the state itself. Nothing is kept, and the archived leaves
+    /// and nullifiers are checked in place instead of being rebuilt in memory.
+    pub(super) fn verify_committed_components(
+        genesis: &super::genesis::Genesis,
+        header: &super::header::Header,
+        bytes: &[u8],
+        limits: ImportLimits,
+    ) -> Result<(), String> {
+        if header.network != genesis.config().network || header.height == 0 {
+            return Err("archived state header context differs".into());
+        }
+        let raw = decode_components(bytes, limits)?;
+        let config = genesis.config();
+        let chain = ChainComponents::verify_for_fee_mode(
+            config.clone(),
+            archived_binding(genesis, header),
+            header.id().map_err(|_| "invalid archived header")?,
+            [raw[0], raw[1], raw[2], raw[3], raw[10]],
+            limits.chain,
+            genesis.fee_mode(),
+        )?;
+        if chain.height() != header.height {
+            return Err("archived state height differs from its header".into());
+        }
+        let (economics, fund, governance) = archived_ledgers(genesis, header, &raw)?;
+        governance.check_fixed_issuance_config(config)?;
+        let members = config
+            .fund_allocation
+            .as_ref()
+            .ok_or("missing fund allocation")?
+            .basis_points()
+            .len();
+        let [pool, counters, locked] = economics.component_bytes()?;
+        if [
+            pool,
+            fund.canonical_component_bytes()?,
+            governance.canonical_fee_destination_bytes()?,
+            governance.canonical_component_bytes()?,
+            counters,
+            locked,
+        ]
+        .each_ref()
+        .map(Vec::as_slice)
+            != raw[4..10]
+        {
+            return Err("archived ledgers are not canonical".into());
+        }
+        // This also runs the ledgers' own context checks.
+        let external = VersionedLedgers {
+            economics: &economics,
+            fund: &fund,
+            governance: &governance,
+        }
+        .components(header.network, header.height, members, limits.chain)?;
+        if chain.assemble(external)? != header.execution_commitment {
+            return Err("archived state differs from actual complete execution commitment".into());
+        }
+        Ok(())
     }
     /// Initialize only from local immutable bootstrap configuration.
     pub fn genesis(

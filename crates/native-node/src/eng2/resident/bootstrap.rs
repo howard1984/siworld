@@ -2035,6 +2035,37 @@ fn receipts_from_files(
     Ok(outcome)
 }
 
+/// Take the blocks after the checkpoint from the published files. Peers supply
+/// whatever is missing afterward, so no failure here ends the start.
+fn blocks_from_files(
+    files: &Files,
+    client: &mut client::Client,
+    operation: &Operation,
+    budget: &p2p::Budget,
+    mut report: impl FnMut(Progress) -> Result<(), String>,
+) -> Result<history_files::Outcome, String> {
+    let Ok(_reservation) = budget.reserve(history_files::BLOCK_MEMORY_BYTES) else {
+        return Ok(history_files::Outcome::Retry);
+    };
+    let wanted = client.missing_blocks()?;
+    let mut copied = 0;
+    let outcome = files.collect_blocks(
+        wanted,
+        operation.remaining(),
+        || operation.time_available(),
+        |height, bytes| {
+            let kept = client.insert_block(height, &bytes)?;
+            copied += u32::from(kept);
+            report(client.progress()?)?;
+            Ok(kept)
+        },
+    )?;
+    if copied > 0 {
+        eprintln!("Received {copied} recent blocks from the published files");
+    }
+    Ok(outcome)
+}
+
 struct RetainedCandidate<'a> {
     index: usize,
     destination: &'a config::Destination,
@@ -2579,6 +2610,7 @@ impl Download<'_> {
                 let mut single_source_retry = None;
                 let mut backoff = 0;
                 let mut ask_files = policy.files.as_ref().map(|files| (files, Instant::now()));
+                let mut ask_blocks = ask_files;
                 while client.progress()? != Progress::Downloaded {
                     if let Some((files, at)) = ask_files
                         && Instant::now() >= at
@@ -2600,6 +2632,23 @@ impl Download<'_> {
                             },
                         )?;
                         ask_files = (outcome == history_files::Outcome::Retry)
+                            .then(|| (files, Instant::now() + history_files::RETRY_AFTER));
+                        cursor.set(Cursor::client(&client)?);
+                        continue;
+                    }
+                    if let Some((files, at)) = ask_blocks
+                        && Instant::now() >= at
+                        && matches!(client.progress()?, Progress::NativeTail { .. })
+                    {
+                        session.retire();
+                        session.alternate_needs_lease = true;
+                        companions.iter_mut().for_each(Acquisition::retire);
+                        let outcome =
+                            blocks_from_files(files, &mut client, &attempt, budget, |stage| {
+                                progress.acquisition(target, stage);
+                                observe(stage)
+                            })?;
+                        ask_blocks = (outcome == history_files::Outcome::Retry)
                             .then(|| (files, Instant::now() + history_files::RETRY_AFTER));
                         cursor.set(Cursor::client(&client)?);
                         continue;
@@ -4036,6 +4085,84 @@ mod continued_download_tests {
         assert_eq!(download.next(), 65);
         assert_eq!(fill(&files, &mut download.client), Outcome::Finished);
         assert_eq!(reports, 3);
+    }
+
+    #[test]
+    fn published_blocks_supply_the_end_of_the_chain_and_foreign_ones_are_refused() {
+        use crate::eng2::bootstrap::client::tests::Receipts;
+        use history_files::{Failure, Outcome, tests::supply_blocks};
+        let mut download = Receipts::new(8);
+        download.snapshot();
+        let genesis = Genesis::decode(&download.genesis.encode().unwrap()).unwrap();
+        let receipts = (1..=72)
+            .map(|height| (height, download.receipt(height)))
+            .collect();
+        assert!(
+            download
+                .client
+                .insert_receipts(&genesis, receipts)
+                .unwrap()
+                .1
+        );
+        let next = |client: &client::Client| match client.progress().unwrap() {
+            Progress::NativeTail { next, .. } => Some(next),
+            Progress::Downloaded => None,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(next(&download.client), Some(73));
+        let blocks: BTreeMap<_, _> = (73..=96).map(|height| download.block(height)).collect();
+        let (absent, _) = download.block(80);
+        let policy = Policy::first_start(&genesis, Arc::default(), None);
+        let operation = Operation::new(&policy).unwrap();
+        let budget = p2p::Budget::new(256 * 1024 * 1024);
+        let mut reports = 0;
+        let mut fill = |files: &Files, client: &mut client::Client, budget: &p2p::Budget| {
+            blocks_from_files(files, client, &operation, budget, |_| {
+                reports += 1;
+                Ok(())
+            })
+            .unwrap()
+        };
+        // Bytes of another block, a changed byte, and an empty file.
+        let (_, wrong) = download.block(90);
+        let mut damaged = download.block(73).1;
+        *damaged.last_mut().unwrap() ^= 1;
+        for bytes in [wrong, damaged, Vec::new()] {
+            let files = supply_blocks(move |_| Ok(bytes.clone()));
+            assert_eq!(
+                fill(&files, &mut download.client, &budget),
+                Outcome::Finished
+            );
+            assert_eq!(next(&download.client), Some(73));
+        }
+        // One file is not there; the later ones are used all the same.
+        let published = blocks.clone();
+        let files = supply_blocks(move |id| {
+            published
+                .get(&id)
+                .filter(|_| id != absent)
+                .cloned()
+                .ok_or(Failure::Missing)
+        });
+        let small = p2p::Budget::new(1024 * 1024);
+        assert_eq!(fill(&files, &mut download.client, &small), Outcome::Retry);
+        assert_eq!(next(&download.client), Some(73));
+        assert_eq!(
+            fill(&files, &mut download.client, &budget),
+            Outcome::Finished
+        );
+        assert_eq!(next(&download.client), Some(80));
+        assert_eq!(download.client.missing_blocks().unwrap(), [(80, absent)]);
+        let files = supply_blocks(move |id| Ok(blocks[&id].clone()));
+        assert_eq!(
+            fill(&files, &mut download.client, &budget),
+            Outcome::Finished
+        );
+        assert_eq!(next(&download.client), None);
+        assert_eq!(reports, 3 + 23 + 1);
+        assert!(download.client.missing_blocks().unwrap().is_empty());
+        assert!(!download.client.insert_block(97, b"later").unwrap());
+        assert!(!download.client.insert_block(72, b"earlier").unwrap());
     }
 
     #[test]

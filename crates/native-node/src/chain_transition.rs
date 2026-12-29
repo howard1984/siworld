@@ -165,7 +165,8 @@ impl ChainPreview<'_> {
         } else {
             SnapshotTip::Materialized(view.tip)
         };
-        let components = ExecutionComponents::from_view(view, &nullifiers, binding, tip, limits)?;
+        let components =
+            ExecutionComponents::from_view(view, nullifiers.summary(), binding, tip, limits)?;
         let clock = components.clock(&external);
         let commitment = components.assemble(external)?;
         Ok(ExecutionPreview::new(commitment, nullifiers, clock))

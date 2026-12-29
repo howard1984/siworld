@@ -189,6 +189,11 @@ fn run(args: &[String]) -> Result<(), String> {
 fn main() {
     if let Err(error) = run(&std::env::args().skip(1).collect::<Vec<_>>()) {
         eprintln!("{error}");
+        // Whoever runs the miner starts it again after this status.
+        #[cfg(all(unix, feature = "linux-miner"))]
+        if error == resident::recovery::RESTART {
+            std::process::exit(resident::recovery::RESTART_STATUS);
+        }
         std::process::exit(1);
     }
 }
