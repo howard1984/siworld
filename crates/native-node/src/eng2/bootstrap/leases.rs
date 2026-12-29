@@ -30,9 +30,11 @@ impl Default for Bounds {
             records: 64,
             per_peer: 2,
             offers: 3,
-            snapshot: 64 * MIB,
-            published_snapshots: 192 * MIB,
-            preparing_snapshots: 256 * MIB,
+            // A snapshot grows with the chain, by about 7 KB a block. A node
+            // that may not offer it leaves new nodes without any checkpoint.
+            snapshot: 256 * MIB,
+            published_snapshots: 768 * MIB,
+            preparing_snapshots: 1024 * MIB,
             operations: 1_048_576,
             artifact_bytes: 256 * 1024 * 1024 * 1024,
         }
@@ -279,7 +281,7 @@ mod tests {
         assert!(registry.publish(a.clone(), now));
         assert!(registry.manifest([1; 32], None, now).is_some());
         assert!(registry.current().is_some());
-        assert!(!registry.preparation_allowed(65 * MIB, now));
+        assert!(!registry.preparation_allowed(257 * MIB, now));
         assert_eq!(
             registry.current().unwrap().manifest().bundle(),
             a.manifest().bundle()
@@ -383,6 +385,21 @@ mod tests {
         assert!(registry.offers.is_empty());
         assert!(registry.leases.is_empty());
         assert!(!registry.body_pins(now).protects(73));
+    }
+    #[test]
+    fn a_grown_snapshot_is_still_offered() {
+        let now = Instant::now();
+        let mut registry = Registry::default();
+        for size in [47 * MIB, 64 * MIB + 1, 200 * MIB, 256 * MIB] {
+            assert!(registry.preparation_allowed(size, now));
+        }
+        assert!(!registry.preparation_allowed(256 * MIB + 1, now));
+        // Two offers in use do not keep the next one from being published.
+        for (peer, tag) in [(1, 7), (2, 8)] {
+            assert!(registry.publish(provider(tag), now));
+            assert!(registry.manifest([peer; 32], None, now).is_some());
+        }
+        assert!(registry.preparation_allowed(200 * MIB, now));
     }
     #[test]
     fn leased_offer_and_snapshot_caps_defer_publication_without_losing_current() {

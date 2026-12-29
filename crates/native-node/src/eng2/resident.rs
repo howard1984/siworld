@@ -20,8 +20,12 @@ use std::{
 use std::fs;
 
 mod block_events;
+#[cfg(unix)]
+mod block_files;
 mod body_admission;
 mod bootstrap;
+#[cfg(all(unix, feature = "linux-miner"))]
+mod catch_up;
 mod config;
 #[cfg(unix)]
 mod directory;
@@ -57,6 +61,8 @@ pub(crate) mod historical;
 mod mailbox;
 #[cfg(unix)]
 mod operations;
+#[cfg(all(unix, feature = "linux-miner"))]
+pub mod recovery;
 #[cfg(unix)]
 pub use historical::{
     exchange_file as exchange_historical_file, result as historical_result,
@@ -107,9 +113,11 @@ pub fn limits() -> ImportLimits {
         chain: Limits {
             max_leaves: 100_000_000,
             max_nullifiers: 100_000_000,
-            max_component_bytes: 256 * 1024 * 1024,
+            // The public chain adds about 5 KB of leaves per block, so this
+            // local bound is reached after about 210,000 blocks.
+            max_component_bytes: 1024 * 1024 * 1024,
         },
-        max_snapshot_bytes: 1024 * 1024 * 1024,
+        max_snapshot_bytes: 2 * 1024 * 1024 * 1024,
     }
 }
 pub fn load_genesis(directory: &Path, expected: &str) -> Result<Genesis, String> {
@@ -1014,6 +1022,8 @@ pub struct LinuxMinerOptions {
     pub threads: usize,
     pub stop: Arc<std::sync::atomic::AtomicBool>,
     pub mining_policy: Option<MiningPolicy>,
+    /// Published blocks for a miner that no longer advances.
+    pub files: Option<history_files::Files>,
 }
 
 #[cfg(all(target_os = "linux", feature = "linux-miner"))]
@@ -1466,6 +1476,41 @@ fn run_configured(
             submission::Socket::bind(Path::new(&path), budget.clone(), shared.owner.clone())
         })
         .transpose()?;
+    // A miner that uses only the peers its owner chose asks no other service.
+    #[cfg(all(unix, feature = "linux-miner"))]
+    let catch_up = {
+        #[cfg(target_os = "linux")]
+        let files = linux.as_mut().and_then(|options| options.files.take());
+        #[cfg(target_os = "macos")]
+        let files = history_files::Files::public(expected, history_files::system_download);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let files: Option<history_files::Files> = None;
+        files.filter(|_| config.role == p2p::Role::Miner && !config.mesh_pinned_only)
+    };
+    #[cfg(all(unix, feature = "linux-miner"))]
+    let restart = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(all(unix, feature = "linux-miner"))]
+    let recovery = catch_up
+        .as_ref()
+        .map(|files| {
+            let (shared, files) = (shared.clone(), files.renewed());
+            let (directory, restart) = (directory.to_owned(), restart.clone());
+            std::thread::Builder::new()
+                .name("eng2-recovery".into())
+                .spawn(move || recovery::run(shared, files, &directory, &restart))
+                .map_err(|_| "resident recovery worker creation failed")
+        })
+        .transpose()?;
+    #[cfg(all(unix, feature = "linux-miner"))]
+    let catch_up = catch_up
+        .map(|files| {
+            let shared = shared.clone();
+            std::thread::Builder::new()
+                .name("eng2-catch-up".into())
+                .spawn(move || catch_up::run(shared, files))
+                .map_err(|_| "resident catch-up worker creation failed")
+        })
+        .transpose()?;
     let network_shared = shared.clone();
     let network_directory = directory.to_owned();
     let network_builder = std::thread::Builder::new().name("eng2-network-owner".into());
@@ -1515,6 +1560,14 @@ fn run_configured(
     #[cfg(unix)]
     let mut last_proof_maintenance = Instant::now() - Duration::from_secs(60);
     #[cfg(unix)]
+    let mut last_block_file = Instant::now() - block_files::INTERVAL;
+    #[cfg(unix)]
+    let mut block_files = std::env::var_os(block_files::VARIABLE).and_then(|directory| {
+        block_files::Writer::open(Path::new(&directory))
+            .inspect_err(|error| eprintln!("{error}"))
+            .ok()
+    });
+    #[cfg(unix)]
     let mut checkpoint_error = None;
     #[cfg(not(unix))]
     let checkpoint_error = None;
@@ -1535,6 +1588,10 @@ fn run_configured(
             }
             if service::stop_requested(directory, &run.run_id)? {
                 break;
+            }
+            #[cfg(all(unix, feature = "linux-miner"))]
+            if restart.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(recovery::RESTART.into());
             }
             if network.is_finished() {
                 return Err("resident network owner exited unexpectedly".into());
@@ -1784,6 +1841,28 @@ fn run_configured(
                 }
                 last_proof_maintenance = Instant::now();
             }
+            #[cfg(unix)]
+            if last_block_file.elapsed() >= block_files::INTERVAL
+                && let Some(files) = block_files.as_mut()
+            {
+                let next = files.next(
+                    shared
+                        .owner
+                        .lock()
+                        .map_err(|_| "resident owner lock poisoned")?
+                        .store(),
+                    unix_ms()? / 1000,
+                );
+                last_block_file = Instant::now();
+                // Publishing is optional. The node goes on and tries again.
+                if let Err(error) = next.and_then(|next| match next {
+                    Some((id, height, bytes)) => files.write(id, height, &bytes),
+                    None => files.write_list(),
+                }) {
+                    eprintln!("{error}");
+                    last_block_file += block_files::RETRY;
+                }
+            }
             if last_export.elapsed() >= Duration::from_secs(5) {
                 sequence = sequence
                     .checked_add(1)
@@ -1851,6 +1930,17 @@ fn run_configured(
         .join()
         .map_err(|_| "resident network worker panicked".to_owned())
         .and_then(|result| result);
+    #[cfg(all(unix, feature = "linux-miner"))]
+    if let Some(worker) = catch_up {
+        let _ = worker.join();
+    }
+    // After a request this worker stays to make sure that the process ends.
+    #[cfg(all(unix, feature = "linux-miner"))]
+    if let Some(worker) = recovery
+        && !restart.load(std::sync::atomic::Ordering::Acquire)
+    {
+        let _ = worker.join();
+    }
     let producer_result = producer.take().map_or(Ok(()), |worker| {
         worker
             .join()

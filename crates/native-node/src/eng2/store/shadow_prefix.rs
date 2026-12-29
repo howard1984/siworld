@@ -381,7 +381,7 @@ impl ShadowPrefix {
         }
         // Preserve the canonical owner's ordinary memory headroom. The inherited
         // archive calculation includes decoded state and reconstruction scratch.
-        let memory = crate::eng2::runtime_export::archive_work::ArchiveWork::reserve(
+        let memory = crate::eng2::runtime_export::archive_work::ArchiveWork::reserve_replay(
             bytes.len(),
             self.provenance_bytes()?,
             budget,

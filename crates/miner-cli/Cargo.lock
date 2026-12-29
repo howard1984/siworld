@@ -3030,7 +3030,7 @@ dependencies = [
 
 [[package]]
 name = "siworld-miner-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "bech32",

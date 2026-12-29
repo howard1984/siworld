@@ -222,7 +222,7 @@ impl ExecutionComponents {
         tip: SnapshotTip,
         limits: Limits,
     ) -> Result<Self, String> {
-        Self::from_view(state.into(), nullifiers, binding, tip, limits)
+        Self::from_view(state.into(), nullifiers.summary(), binding, tip, limits)
     }
     pub(crate) fn from_local_state_for_fee_mode(
         state: &State,
@@ -234,11 +234,11 @@ impl ExecutionComponents {
     ) -> Result<Self, String> {
         let mut view: ChainView<'_> = state.into();
         view.fee_mode = fee_mode;
-        Self::from_view(view, nullifiers, binding, tip, limits)
+        Self::from_view(view, nullifiers.summary(), binding, tip, limits)
     }
     pub(crate) fn from_view(
         state: ChainView<'_>,
-        nullifiers: &super::nullifiers::NullifierSet,
+        nullifiers: super::nullifiers::Summary,
         binding: Binding,
         tip: SnapshotTip,
         limits: Limits,
@@ -361,6 +361,9 @@ impl ExecutionComponents {
             components: [a, b, c, d, e, f, g, h, i, j, &self.assets].map(Component::descriptor),
         }
     }
+    pub(crate) fn height(&self) -> u64 {
+        self.height
+    }
     pub(crate) fn assemble(self, external: [Component; 6]) -> Result<Hash, String> {
         let components: Vec<_> = self
             .first
@@ -457,7 +460,9 @@ impl ChainComponents {
             super::genesis::FeeMode::ConfidentialDestination,
         )
     }
-    pub(crate) fn reconstruct_for_fee_mode(
+    /// Decode everything except the tree, its leaves and the nullifiers. The
+    /// result is not a chain state until the caller has added those.
+    fn decode_outline(
         config: crate::state::Config,
         binding: Binding,
         tip: Hash,
@@ -492,61 +497,6 @@ impl ChainComponents {
         state.timestamps.clear();
         for _ in 0..times {
             state.timestamps.push_back(context.u64()?);
-        }
-
-        let mut tree_bytes = Reader::new(bytes[1]);
-        let count = tree_bytes.count(limits.max_leaves)?;
-        let root = tree_bytes.digest()?;
-        let frontier_count = tree_bytes.count(native::multi_asset::TREE_DEPTH)?;
-        if frontier_count != native::multi_asset::TREE_DEPTH {
-            return Err("imported tree frontier length differs".into());
-        }
-        let mut frontier = Vec::new();
-        frontier
-            .try_reserve_exact(frontier_count)
-            .map_err(|_| "import frontier allocation limit")?;
-        for _ in 0..frontier_count {
-            frontier.push(encode_digest(&tree_bytes.digest()?));
-        }
-        if tree_bytes.count(limits.max_leaves)? != count {
-            return Err("imported tree and leaf counts differ".into());
-        }
-        tree_bytes.exact_remaining(count, 96)?;
-        state
-            .leaves
-            .try_reserve_exact(count)
-            .map_err(|_| "import leaf allocation limit")?;
-        for _ in 0..count {
-            let leaf = tree_bytes.digest()?;
-            if !state.commitments.insert(encode_digest(&leaf)) {
-                return Err("duplicate imported commitment leaf".into());
-            }
-            state.tree.append(leaf)?;
-            state.leaves.push(leaf);
-        }
-        let mut previous = None;
-        for _ in 0..count {
-            let member = encode_digest(&tree_bytes.digest()?);
-            if previous.is_some_and(|old| old >= member) || !state.commitments.contains(&member) {
-                return Err("noncanonical imported commitment membership".into());
-            }
-            previous = Some(member);
-        }
-        if state.tree.root() != root || state.tree.cache_frontier() != frontier {
-            return Err("reconstructed tree differs from imported root or frontier".into());
-        }
-
-        let mut nullifiers = Reader::new(bytes[2]);
-        let count = nullifiers.count(limits.max_nullifiers)?;
-        nullifiers.exact_remaining(count, 48)?;
-        let mut previous = None;
-        for _ in 0..count {
-            let nullifier = encode_digest(&nullifiers.digest()?);
-            if previous.is_some_and(|old| old >= nullifier) {
-                return Err("noncanonical imported nullifier order".into());
-            }
-            state.spent.insert(nullifier);
-            previous = Some(nullifier);
         }
 
         let mut snapshots = Reader::new(bytes[3]);
@@ -584,6 +534,47 @@ impl ChainComponents {
         snapshots.exact_remaining(0, 1)?;
         state.assets =
             crate::issuance::AssetRegistry::decode_canonical_state(bytes[4], state.height)?;
+        Ok(state)
+    }
+    pub(crate) fn reconstruct_for_fee_mode(
+        config: crate::state::Config,
+        binding: Binding,
+        tip: Hash,
+        bytes: [&[u8]; 5],
+        limits: Limits,
+        fee_mode: super::genesis::FeeMode,
+    ) -> Result<State, String> {
+        let mut state = Self::decode_outline(config, binding, tip, bytes, limits, fee_mode)?;
+        let tree = TreeEncoding::read(bytes[1], limits)?;
+        state
+            .leaves
+            .try_reserve_exact(tree.count())
+            .map_err(|_| "import leaf allocation limit")?;
+        for leaf in tree.leaves() {
+            let leaf = leaf?;
+            if !state.commitments.insert(encode_digest(&leaf)) {
+                return Err("duplicate imported commitment leaf".into());
+            }
+            state.leaves.push(leaf);
+        }
+        let mut previous = None;
+        for member in tree.members {
+            if previous.is_some_and(|old| old >= member) || !state.commitments.contains(member) {
+                return Err("noncanonical imported commitment membership".into());
+            }
+            previous = Some(member);
+        }
+        state.tree = tree.rebuild()?;
+
+        let mut previous = None;
+        for nullifier in read_nullifiers(bytes[2], limits)? {
+            let _ = decode_digest(nullifier).map_err(|_| "noncanonical imported field")?;
+            if previous.is_some_and(|old| old >= nullifier) {
+                return Err("noncanonical imported nullifier order".into());
+            }
+            state.spent.insert(*nullifier);
+            previous = Some(nullifier);
+        }
         let canonical = Self::recompute_for_fee_mode(
             &state,
             binding,
@@ -595,6 +586,62 @@ impl ChainComponents {
             return Err("reconstructed chain encoding differs".into());
         }
         Ok(state)
+    }
+    /// Accept exactly the encodings that `reconstruct_for_fee_mode` accepts,
+    /// without holding the decoded chain. The only allocation that grows with
+    /// the chain is one sorted copy of the leaves. The caller must still
+    /// compare the assembled commitment with the selected header.
+    pub(crate) fn verify_for_fee_mode(
+        config: crate::state::Config,
+        binding: Binding,
+        tip: Hash,
+        bytes: [&[u8]; 5],
+        limits: Limits,
+        fee_mode: super::genesis::FeeMode,
+    ) -> Result<ExecutionComponents, String> {
+        let outline = Self::decode_outline(config, binding, tip, bytes, limits, fee_mode)?;
+        let encoded = TreeEncoding::read(bytes[1], limits)?;
+        encoded.check_members()?;
+        let tree = encoded.rebuild()?;
+        let members = read_nullifiers(bytes[2], limits)?;
+        let nullifiers = super::nullifiers::Summary::of_sorted(members.iter().map(|key| Ok(*key)))?;
+        let selector = SnapshotTip::Materialized(tip);
+        let components = ExecutionComponents::from_view(
+            ChainView {
+                fee_mode,
+                config: &outline.config,
+                height: outline.height,
+                tip: outline.tip,
+                cumulative_work: outline.cumulative_work,
+                timestamps: &outline.timestamps,
+                tree: &tree,
+                leaves: encoded.count(),
+                commitments: encoded.members.len(),
+                spent: members.len(),
+                assets: &outline.assets,
+                snapshots: &outline.snapshots,
+            },
+            nullifiers,
+            binding,
+            selector,
+            limits,
+        )?;
+        // The two lists above were checked in place. Every other part must be
+        // the exact canonical encoding of what was decoded from it.
+        let snapshots = commitment::snapshot_encoding(outline.height, selector, &outline.snapshots)
+            .map_err(|_| "invalid recent-root snapshot component")?;
+        let mut assets = bytes[4];
+        let mut same = true;
+        outline
+            .assets
+            .visit_encoding(&mut |part| match assets.strip_prefix(part) {
+                Some(rest) if same => assets = rest,
+                _ => same = false,
+            });
+        if components.context != bytes[0] || snapshots != bytes[3] || !same || !assets.is_empty() {
+            return Err("verified chain encoding differs".into());
+        }
+        Ok(components)
     }
     /// Rebuild the imported tree and membership from canonical leaves. This is
     /// an import-time adapter, not a per-block history rescan. The binding must
@@ -699,8 +746,8 @@ impl ChainComponents {
             {
                 return Err("duplicate or noncanonical commitment leaf".into());
             }
-            tree.append(*leaf)?;
         }
+        tree.append_all(state.leaves.iter().map(|leaf| Ok(*leaf)))?;
         if tree.root() != state.tree.root()
             || tree.cache_frontier() != frontier
             || membership != state.commitments
@@ -761,7 +808,8 @@ impl ChainComponents {
         };
         let tree_execution = tree_execution_encoding(&tree);
         let nullifier_execution =
-            super::nullifiers::NullifierSet::rebuild(&state.spent)?.execution_encoding();
+            super::nullifiers::Summary::of_sorted(state.spent.iter().map(|key| Ok(*key)))?
+                .execution_encoding();
         Ok(Self {
             network: state.config.network,
             height: state.height,
@@ -809,6 +857,79 @@ pub fn tree_execution_encoding(tree: &CommitmentTree) -> [u8; 58] {
     bytes
 }
 
+/// The commitment-tree component split into its bounded, unchecked parts.
+struct TreeEncoding<'a> {
+    root: native::multi_asset::Digest,
+    frontier: Vec<crate::wire::DigestBytes>,
+    leaves: &'a [crate::wire::DigestBytes],
+    members: &'a [crate::wire::DigestBytes],
+}
+impl<'a> TreeEncoding<'a> {
+    fn read(bytes: &'a [u8], limits: Limits) -> Result<Self, String> {
+        let mut reader = Reader::new(bytes);
+        let count = reader.count(limits.max_leaves)?;
+        let root = reader.digest()?;
+        if reader.count(native::multi_asset::TREE_DEPTH)? != native::multi_asset::TREE_DEPTH {
+            return Err("imported tree frontier length differs".into());
+        }
+        let frontier = (0..native::multi_asset::TREE_DEPTH)
+            .map(|_| Ok(encode_digest(&reader.digest()?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        if reader.count(limits.max_leaves)? != count {
+            return Err("imported tree and leaf counts differ".into());
+        }
+        reader.exact_remaining(count, 96)?;
+        let (leaves, members) = reader.digests()?.split_at(count);
+        Ok(Self {
+            root,
+            frontier,
+            leaves,
+            members,
+        })
+    }
+    fn count(&self) -> usize {
+        self.leaves.len()
+    }
+    fn leaves(&self) -> impl Iterator<Item = Result<native::multi_asset::Digest, String>> + 'a {
+        self.leaves
+            .iter()
+            .map(|leaf| decode_digest(leaf).map_err(|_| "noncanonical imported field".into()))
+    }
+    /// The members are the leaves in strictly increasing order.
+    fn check_members(&self) -> Result<(), String> {
+        let mut sorted = Vec::new();
+        sorted
+            .try_reserve_exact(self.count())
+            .map_err(|_| "import leaf allocation limit")?;
+        sorted.extend_from_slice(self.leaves);
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("duplicate imported commitment leaf".into());
+        }
+        if sorted != self.members {
+            return Err("noncanonical imported commitment membership".into());
+        }
+        Ok(())
+    }
+    fn rebuild(&self) -> Result<CommitmentTree, String> {
+        let mut tree = CommitmentTree::new();
+        tree.append_all(self.leaves())?;
+        if tree.count != self.count() as u64
+            || tree.root() != self.root
+            || tree.cache_frontier() != self.frontier
+        {
+            return Err("reconstructed tree differs from imported root or frontier".into());
+        }
+        Ok(tree)
+    }
+}
+fn read_nullifiers(bytes: &[u8], limits: Limits) -> Result<&[crate::wire::DigestBytes], String> {
+    let mut reader = Reader::new(bytes);
+    let count = reader.count(limits.max_nullifiers)?;
+    reader.exact_remaining(count, 48)?;
+    reader.digests()
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
@@ -851,6 +972,19 @@ impl<'a> Reader<'a> {
     }
     fn digest(&mut self) -> Result<native::multi_asset::Digest, String> {
         decode_digest(&self.array()?).map_err(|_| "noncanonical imported field".into())
+    }
+    /// All remaining bytes as raw digests. Their fields are not checked here.
+    fn digests(&mut self) -> Result<&'a [crate::wire::DigestBytes], String> {
+        let rest = self
+            .bytes
+            .get(self.position..)
+            .ok_or("truncated chain component")?;
+        self.position = self.bytes.len();
+        let (digests, partial) = rest.as_chunks::<48>();
+        if !partial.is_empty() {
+            return Err("noncanonical chain component length".into());
+        }
+        Ok(digests)
     }
 }
 

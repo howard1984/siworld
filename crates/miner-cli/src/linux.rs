@@ -425,10 +425,11 @@ fn start(path: &Path, options: StartOptions) -> Result<(), String> {
     options.p2p.validate(inbound_enabled)?;
     options.p2p.show_start(inbound_enabled);
     if !options.background && !options.verbose && !live_terminal() {
-        let mut command = log_command(path, resident_args, &options.p2p_args)?;
-        // The resident replaces this process and keeps its identity.
+        // The supervisor replaces this process and keeps its identity. It
+        // starts the resident again, also while no other node can be reached.
+        let mut command = supervisor_command(resident_args, &options.p2p_args)?;
         lock.hand_over(&mut command);
-        return Err(format!("Unable to start resident: {}", command.exec()));
+        return Err(format!("Unable to start miner: {}", command.exec()));
     }
     #[cfg(feature = "linux-update-production")]
     if interactive && !options.verbose && live_terminal() {
@@ -704,6 +705,7 @@ fn run_resident(
             mining_policy: Some(update::mining_policy(path)),
             #[cfg(not(feature = "linux-updater"))]
             mining_policy: None,
+            files: history::files(&settings.genesis),
         },
     )
 }

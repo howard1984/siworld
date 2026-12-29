@@ -1436,8 +1436,8 @@ fn checkpoint_archive_admission_covers_retained_generation_overlap() {
 
     let archive_bytes = 31_881_389;
     let retained_bytes = 287_993_906;
-    let requested_bytes = 16 * archive_bytes + 8 * 1024 * 1024;
-    let previous_maximum = 640 * 1024 * 1024;
+    let requested_bytes = 2 * archive_bytes + 8 * 1024 * 1024;
+    let previous_maximum = retained_bytes + requested_bytes - 1;
     let previous = p2p::Budget::new(previous_maximum);
     let retained = previous.reserve(retained_bytes).unwrap();
     let rejected = ArchiveWork::reserve(archive_bytes, 0, &previous);

@@ -98,11 +98,10 @@ impl NativeArchiveIdentity {
     }
 }
 
-/// A complete native reconstruction, still requiring current owner checks.
+/// A completely checked archive, still requiring current owner checks.
 /// This type cannot be converted directly into a vote or certificate.
 pub struct ValidatedArchive {
     context: Context,
-    state: SnapshotState,
     archive: Vec<u8>,
     _reservation: Reservation,
     #[cfg(feature = "eng2-runtime")]
@@ -261,9 +260,12 @@ impl ArchiveWork {
         }
         Ok(*hash.finalize().as_bytes())
     }
-    fn charge(bytes: usize) -> Result<usize, String> {
+    /// An archive at the checkpoint itself is checked in place: its own bytes
+    /// and one sorted copy of its leaves, at most half of it. Only replaying a
+    /// suffix needs the decoded chain state.
+    fn charge(bytes: usize, replay: bool) -> Result<usize, String> {
         bytes
-            .checked_mul(16)
+            .checked_mul(if replay { 16 } else { 2 })
             .and_then(|n| n.checked_add(8 * 1024 * 1024))
             .ok_or_else(|| "checkpoint archive workspace bound overflow".into())
     }
@@ -272,7 +274,23 @@ impl ArchiveWork {
         suffix_bytes: usize,
         budget: &Budget,
     ) -> Result<Reservation, BudgetError> {
-        let charge = Self::charge(bytes)?
+        Self::reserve_for(bytes, suffix_bytes, suffix_bytes > 0, budget)
+    }
+    /// For a caller that always rebuilds the chain state, also without a suffix.
+    pub(crate) fn reserve_replay(
+        bytes: usize,
+        suffix_bytes: usize,
+        budget: &Budget,
+    ) -> Result<Reservation, BudgetError> {
+        Self::reserve_for(bytes, suffix_bytes, true, budget)
+    }
+    fn reserve_for(
+        bytes: usize,
+        suffix_bytes: usize,
+        replay: bool,
+        budget: &Budget,
+    ) -> Result<Reservation, BudgetError> {
+        let charge = Self::charge(bytes, replay)?
             .checked_add(
                 suffix_bytes
                     .checked_mul(4)
@@ -306,18 +324,28 @@ impl ArchiveWork {
         {
             return Err("checkpoint archive immutable context differs".into());
         }
-        // This is the unchanged complete native reconstruction, including
-        // canonical component bytes, tree membership and execution commitment.
-        // Neither a checksum nor claimed descriptors can replace these checks.
-        let mut state = SnapshotState::from_committed_components(
-            &genesis,
-            &self.base,
-            &self.archive,
-            self.limits,
-        )?;
+        // Every canonical component byte, tree membership and the execution
+        // commitment are checked. Neither a checksum nor claimed descriptors
+        // can replace these checks.
         let archive = if self.suffix.is_empty() {
+            if self.base != self.context.anchor {
+                return Err("checkpoint archive does not reach the captured anchor".into());
+            }
+            SnapshotState::verify_committed_components(
+                &genesis,
+                &self.base,
+                &self.archive,
+                self.limits,
+            )?;
             self.archive
         } else {
+            let state = SnapshotState::from_committed_components(
+                &genesis,
+                &self.base,
+                &self.archive,
+                self.limits,
+            )?;
+            drop(self.archive);
             let mut engine = crate::eng2::execution::Engine::from_authenticated_local_state(
                 genesis,
                 state,
@@ -350,7 +378,8 @@ impl ArchiveWork {
                 self.limits.chain,
             )?;
             let bytes = crate::eng2::snapshot::encode_components(&components, self.limits)?;
-            state = SnapshotState::from_committed_components(
+            drop(components);
+            SnapshotState::verify_committed_components(
                 engine.genesis(),
                 &self.context.anchor,
                 &bytes,
@@ -374,7 +403,6 @@ impl ArchiveWork {
         };
         Ok(ValidatedArchive {
             context: self.context,
-            state,
             archive,
             _reservation: self.reservation,
             #[cfg(feature = "eng2-runtime")]
@@ -393,14 +421,12 @@ impl ValidatedArchive {
     ) -> Result<(Vec<u8>, Reservation), String> {
         let Self {
             archive,
-            state,
             _reservation: mut reservation,
             ..
         } = self;
-        // Native reconstruction has completed. Release its decoded state before
-        // returning workspace, but keep the encoded snapshot and its metadata
-        // charged for their complete retained lifetime, including Host::latest.
-        drop(state);
+        // Checking has completed. Return its workspace, but keep the encoded
+        // snapshot and its metadata charged for their complete retained
+        // lifetime, including Host::latest.
         let Some(retained) = archive.capacity().checked_add(retained_metadata_bytes) else {
             drop(archive);
             drop(reservation);
@@ -434,8 +460,9 @@ impl ValidatedArchive {
         }
         Ok(())
     }
-    pub fn state(&self) -> &SnapshotState {
-        &self.state
+    /// The header that the complete archive was checked against.
+    pub fn anchor(&self) -> &Header {
+        &self.context.anchor
     }
     pub fn snapshot_bytes(&self) -> &[u8] {
         &self.archive

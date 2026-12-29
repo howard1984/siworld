@@ -326,7 +326,7 @@ impl PublicExport {
         };
         let name = candidate_name(state.governance().active_roster().epoch_sequence, height);
         if let Some(bytes) = self.read_optional(&name, candidate_bound(limits)?)? {
-            return decode_candidate(store, &bytes, limits).map(Some);
+            return decode_candidate(store, bytes, limits).map(Some);
         }
         let prepared = PreparedCheckpoint::prepare_from_archive(store, limits)?
             .ok_or("eligible checkpoint disappeared")?;
@@ -414,7 +414,7 @@ impl PublicExport {
         };
         let name = candidate_name(state.governance().active_roster().epoch_sequence, height);
         self.read_optional(&name, candidate_bound(limits)?)?
-            .map(|bytes| decode_candidate(store, &bytes, limits))
+            .map(|bytes| decode_candidate(store, bytes, limits))
             .transpose()
     }
     pub fn accept_proposal(
@@ -771,7 +771,7 @@ impl PublicExport {
             self.read_optional(&candidate_name(epoch, height), candidate_bound(limits)?)?
         {
             let (statement, witness, snapshot) =
-                decode_candidate_parts(&bytes, state.network(), limits)?;
+                decode_candidate_parts(bytes, state.network(), limits)?;
             if statement.checkpoint_height != height || statement.roster_sequence != epoch {
                 return Err("saved checkpoint candidate filename context differs".into());
             }
@@ -1306,9 +1306,15 @@ impl RetainedReader {
         }
         let length =
             usize::try_from(before.len()).map_err(|_| "checkpoint retained length overflow")?;
-        let mut charge = length
-            .checked_mul(2)
-            .ok_or("checkpoint retained workspace overflow")?;
+        // A snapshot is used where it was read and never copied.
+        let snapshot = name.ends_with(".snapshot-eng2.bin");
+        let mut charge = if snapshot || name.starts_with("candidate-") {
+            length
+        } else {
+            length
+                .checked_mul(2)
+                .ok_or("checkpoint retained workspace overflow")?
+        };
         if name.ends_with(".witness-eng2.bin") {
             charge = length
                 .checked_mul(16)
@@ -1327,7 +1333,7 @@ impl RetainedReader {
             charge = charge
                 .checked_add(
                     witness
-                        .checked_mul(14)
+                        .checked_mul(15)
                         .ok_or("checkpoint retained witness workspace overflow")?,
                 )
                 .ok_or("checkpoint retained workspace overflow")?;
@@ -1437,7 +1443,7 @@ impl RetainedReader {
         limits: ImportLimits,
     ) -> Result<Option<(Statement, AuthorizationWitness, Vec<u8>)>, BudgetError> {
         self.read_optional(&candidate_name(epoch, height), candidate_bound(limits)?)?
-            .map(|bytes| decode_candidate_parts(&bytes, self.export.network, limits))
+            .map(|bytes| decode_candidate_parts(bytes, self.export.network, limits))
             .transpose()
             .map_err(Into::into)
     }
@@ -1552,15 +1558,16 @@ fn encode_candidate(
 }
 fn decode_candidate(
     store: &Store,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     limits: ImportLimits,
 ) -> Result<PreparedCheckpoint, String> {
     let (statement, witness, snapshot) =
         decode_candidate_parts(bytes, store.engine().state().network(), limits)?;
     PreparedCheckpoint::restore(store, statement, witness, snapshot, limits)
 }
+/// The returned snapshot is the rest of the same allocation, not a copy.
 fn decode_candidate_parts(
-    bytes: &[u8],
+    mut bytes: Vec<u8>,
     network: Hash,
     limits: ImportLimits,
 ) -> Result<(Statement, AuthorizationWitness, Vec<u8>), String> {
@@ -1597,7 +1604,8 @@ fn decode_candidate_parts(
         limits.chain.max_component_bytes,
     )
     .map_err(|_| "checkpoint candidate witness malformed")?;
-    Ok((statement, witness, bytes[witness_end..].to_vec()))
+    bytes.drain(..witness_end);
+    Ok((statement, witness, bytes))
 }
 fn decode_vote(statement: &[u8], slot: u8, bytes: &[u8]) -> Result<Vote, String> {
     if bytes.len() != statement.len() + 1 + super::super::certificate::SIGNATURE_BYTES

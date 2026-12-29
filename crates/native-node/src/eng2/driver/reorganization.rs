@@ -454,7 +454,7 @@ impl Driver {
             .transpose()
             .map(|entry| entry.flatten().map(|entry| entry.header))
     }
-    pub(super) fn branch_block_size(&self, id: Hash) -> Result<Option<usize>, String> {
+    pub(crate) fn branch_block_size(&self, id: Hash) -> Result<Option<usize>, String> {
         self.reorganization
             .as_ref()
             .map(|state| state.branches.body_size(id))

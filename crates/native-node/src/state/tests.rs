@@ -864,3 +864,31 @@ fn signed_fund_payouts_mature_independently_are_atomic_and_replay_without_orphan
     replay.apply(&without_payout, &TestVerifier).unwrap();
     assert_eq!(replay.fingerprint(), replacement.fingerprint());
 }
+#[test]
+fn appending_all_leaves_at_once_gives_the_same_tree_as_one_by_one() {
+    let leaf = |i: u64| [F::from_u64(i * 7 + 3); 12];
+    let mut single = CommitmentTree::new();
+    let mut trees = vec![single.clone()];
+    for i in 0..70 {
+        single.append(leaf(i)).unwrap();
+        trees.push(single.clone());
+    }
+    let same = |a: &CommitmentTree, b: &CommitmentTree| {
+        a.count == b.count && a.root() == b.root() && a.cache_frontier() == b.cache_frontier()
+    };
+    // Every start and every end, so each side of every subtree boundary.
+    for start in 0..trees.len() {
+        for end in start..trees.len() {
+            let mut tree = trees[start].clone();
+            tree.append_all((start as u64..end as u64).map(|i| Ok(leaf(i))))
+                .unwrap();
+            assert!(same(&tree, &trees[end]), "{start} to {end}");
+        }
+    }
+    let mut tree = trees[5].clone();
+    assert!(tree.append_all([Ok(leaf(5)), Err("read".into())]).is_err());
+    let mut full = CommitmentTree::new();
+    full.count = 1 << TREE_DEPTH;
+    assert!(full.append_all([Ok(leaf(1))]).is_err());
+    assert!(full.append_all([Ok(leaf(1)), Ok(leaf(2))]).is_err());
+}

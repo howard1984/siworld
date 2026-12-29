@@ -67,8 +67,12 @@ impl PreparedCheckpoint {
         archive.check_current(store)?;
         let engine = store.engine();
         let state = engine.state();
-        if archive.state().height() != statement.checkpoint_height
-            || archive.state().tip() != statement.checkpoint_block
+        if archive.anchor().height != statement.checkpoint_height
+            || archive
+                .anchor()
+                .id()
+                .map_err(|_| "invalid validated anchor")?
+                != statement.checkpoint_block
         {
             return Err(
                 "checkpoint preparation differs from independently validated archive".into(),
