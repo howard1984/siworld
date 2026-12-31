@@ -200,6 +200,16 @@ Known payments, sparse activity, fee openings and traffic patterns can help an o
 
 In a browser wallet, the RandomX chain beyond the last authenticated checkpoint is provisional.
 
+### Optional public payments
+
+The ledger hides who, how much and when for every transaction. Some receivers, such as shops, donation funds and exchanges, also need a payment that other people can check. SIWORLD wallets can support this without changing the ledger.
+
+The sender or the receiver can choose one payment and publish a separate record of it outside the chain. The record holds the opening of that payment's encryption. With it, anyone can check the payment's asset, amount, receiving address and block against the ledger. It does not show who paid, the change or any other payment.
+
+Publishing is always a choice, and it cannot be undone. Payments published for the same address can be linked, so a receiver should use a separate address for them. The feature adds no consensus rule and no data to the chain.
+
+The [public payments specification](specs/11-public-payments.md) defines the record and how to verify it.
+
 ## 10. Quantum attacks and resistance
 
 SIWORLD's transaction authorization, recipient encryption, on-chain protocol signatures and proofs are independent of the elliptic-curve and RSA assumptions that Shor's algorithm breaks [4, 5, 6, 8]. Under the hash, lattice and authenticated-encryption assumptions used here, a quantum attacker cannot feasibly use today's public ledger data alone to decrypt shielded payments, forge protocol signatures or authorize spends.

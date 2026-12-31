@@ -86,6 +86,7 @@ public.
 | --- | --- |
 | Integrate deposits and withdrawals | [Exchange integration guide](docs/guides/exchange-integration.md) |
 | Check whether a deposit is final, or read the supply | [Public data API](docs/interfaces/explorer-data.md) |
+| Receive payments that anyone can check | [Public payments](docs/specs/11-public-payments.md) |
 | Run your own node | [Run a node](docs/guides/run-a-node.md) |
 | Validate deposit addresses | [Addresses and wallets](docs/specs/09-addresses-and-wallets.md) |
 | Look up the network ID, genesis, and units | [Parameters](docs/reference/parameters.md) |
