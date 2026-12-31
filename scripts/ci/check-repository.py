@@ -38,6 +38,7 @@ DOCUMENTS = {
     "specs/08-p2p-network.md",
     "specs/09-addresses-and-wallets.md",
     "specs/10-rpc.md",
+    "specs/11-public-payments.md",
     "whitepaper.md",
 }
 PROVENANCE_FIXTURES = {

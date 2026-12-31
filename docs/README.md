@@ -23,6 +23,7 @@ network and genesis identifiers.
 | [08. Peer-to-peer network](specs/08-p2p-network.md) | Hybrid transport, peer authentication, and data exchange |
 | [09. Addresses and wallets](specs/09-addresses-and-wallets.md) | Recipient formats, short-address resolution, and wallet verification |
 | [10. RPC](specs/10-rpc.md) | Private wallet gateway and read-only chain export |
+| [11. Public payments](specs/11-public-payments.md) | Optional records that make one chosen payment public, and their lookup service |
 
 ## Guides
 
@@ -41,6 +42,7 @@ network and genesis identifiers.
 | [Exchange API](interfaces/exchange-api.md) | Pilot wallet interface and reconciliation |
 | [Short-address directory](interfaces/short-address-directory.md) | Recipient mapping, publication, and mirror verification |
 | [Explorer data](interfaces/explorer-data.md) | Finality, transactions by block, supply, and public snapshots |
+| [Public payments](specs/11-public-payments.md#lookup-service) | Look up or publish payments that were made public on purpose |
 
 ## Security and reference
 

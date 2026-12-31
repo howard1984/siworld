@@ -17,6 +17,8 @@ and uses [Semantic Versioning](https://semver.org/).
 - Source for the public data API, with documentation for the status,
   transactions, supply, and header resources.
 - A README integration index.
+- A specification of optional public payments, their public addresses, and the
+  lookup service at public.siworld.io.
 
 ### Changed
 
