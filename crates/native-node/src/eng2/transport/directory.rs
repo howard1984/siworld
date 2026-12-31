@@ -20,7 +20,7 @@ pub const RECORD_BYTES: usize = 2_350;
 pub const EVIDENCE_BYTES: usize = 16 + 2 * RECORD_BYTES;
 pub const PAGE_RECORDS: u16 = 128;
 pub const CHUNK_BYTES: usize = 16_384;
-pub const CAPACITY: u64 = 10_000;
+pub const CAPACITY: u64 = 100_000;
 pub(crate) const EMPTY_PAGE_BYTES: usize = 290;
 const CAPS: [u8; 2] = [0x72, 2];
 

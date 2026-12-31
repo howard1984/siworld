@@ -163,6 +163,22 @@ impl Record {
     pub(crate) fn floor(&self) -> Option<&Certificate> {
         self.floor.as_ref()
     }
+    /// True when this record differs from `earlier` only by a newer accepted
+    /// checkpoint at or below `shared`, the last block both branches contain.
+    /// A replay started under `earlier` then still holds that checkpoint.
+    pub(crate) fn only_advances_floor(&self, earlier: &Self, shared: u64) -> bool {
+        let height = |record: &Self| {
+            record
+                .floor
+                .as_ref()
+                .map(|certificate| certificate.statement.checkpoint_height)
+        };
+        self == earlier
+            || (self.generation == earlier.generation
+                && self.published == earlier.published
+                && height(self) > height(earlier)
+                && height(self).is_some_and(|height| height <= shared))
+    }
     #[cfg(test)]
     pub(crate) fn published_head(&self) -> Head {
         self.published
@@ -478,7 +494,7 @@ impl GenerationControl {
         )
     }
 
-    fn advance_verified_floor(
+    pub(super) fn advance_verified_floor(
         &mut self,
         identity: &NativeIdentity,
         expected: &Record,

@@ -9,6 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 const CHAIN: &str = "chain.redb";
 const CONTROL: &str = "chain-control.redb";
 const IMPORT: &str = "checkpoint-import.redb";
+const BRANCHES: &str = "branches.redb";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct FileStamp {
@@ -49,6 +50,136 @@ fn file_stamp(name: &'static str, meta: &Metadata) -> FileStamp {
         length: meta.len(),
         modified: (meta.mtime(), meta.mtime_nsec()),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Condition {
+    /// Ready for the usual checks, or an error that those checks report.
+    Usable,
+    /// A creation that a power loss cut off before its first commit.
+    Unfinished,
+    Damaged,
+}
+
+/// Close a database that a power loss or a stopped WSL left open. Opening it
+/// for writing returns to the last committed state, as an ordinary restart
+/// does. A full repair is never attempted, and a busy file is left alone.
+fn settle(path: &Path) -> Condition {
+    use redb::{Database, DatabaseError, ReadableDatabase, StorageError};
+    let failed = |error: &DatabaseError| match error {
+        DatabaseError::RepairAborted | DatabaseError::Storage(StorageError::Corrupted(_)) => {
+            Condition::Damaged
+        }
+        DatabaseError::Storage(StorageError::Io(error))
+            if error.kind() == ErrorKind::InvalidData =>
+        {
+            Condition::Unfinished
+        }
+        _ => Condition::Usable,
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => return Condition::Unfinished,
+        Ok(meta) if meta.is_file() => {}
+        _ => return Condition::Usable,
+    }
+    let mut builder = Database::builder();
+    builder.set_cache_size(8 * 1024 * 1024);
+    let database = match builder.open_read_only(path) {
+        Err(error) if failed(&error) == Condition::Damaged => {
+            let Some(backend) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(
+                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+                )
+                .open(path)
+                .ok()
+                .and_then(|file| redb::backends::FileBackend::new(file).ok())
+            else {
+                return Condition::Usable;
+            };
+            builder.set_repair_callback(|session| session.abort());
+            match builder.create_with_backend(backend) {
+                Ok(database) => drop(database),
+                Err(error) => return failed(&error),
+            }
+            builder.open_read_only(path)
+        }
+        opened => opened,
+    };
+    match database {
+        Ok(database) => {
+            let empty = database.begin_read().is_ok_and(|read| {
+                read.list_tables()
+                    .is_ok_and(|mut tables| tables.next().is_none())
+            });
+            if empty {
+                Condition::Unfinished
+            } else {
+                Condition::Usable
+            }
+        }
+        Err(error) => failed(&error),
+    }
+}
+
+/// Prepare the files of a miner that did not stop cleanly for the usual start.
+/// Committed chain data stays in place and keeps its selection and floor. Only
+/// files that were never in use move aside: an unfinished creation, and a chain
+/// whose installation stopped before its selection was recorded. Returns whether
+/// such a chain moved. The caller holds the service lease.
+pub(super) fn recover_unclean(directory: &Path, genesis: &Genesis) -> Result<bool, String> {
+    // An interrupted installation leaves a candidate that was never selected.
+    if fs::symlink_metadata(directory.join(IMPORT)).is_ok_and(|meta| meta.is_file()) {
+        fs::remove_file(directory.join(IMPORT))
+            .map_err(|_| "Cannot remove the unfinished checkpoint import")?;
+    }
+    let aside = |name: &str| {
+        // One earlier copy of each file is enough; the rename replaces it.
+        fs::rename(
+            directory.join(name),
+            directory.join(format!("unfinished-{name}")),
+        )
+        .map_err(|_| format!("Cannot move the unfinished {name}"))?;
+        crate::store::sync_parent(&directory.join(name))?;
+        eprintln!("{name} was not finished before the miner stopped. It is created again.");
+        Ok::<_, String>(())
+    };
+    let chain = settle(&directory.join(CHAIN));
+    // The branch archive only holds alternatives to the chain, never the chain.
+    if settle(&directory.join(BRANCHES)) != Condition::Usable {
+        aside(BRANCHES)?;
+    }
+    if !genesis.checkpoint_fork_choice() {
+        return Ok(false);
+    }
+    if settle(&directory.join(CONTROL)) == Condition::Unfinished {
+        aside(CONTROL)?;
+    }
+    let present = |name: &str| fs::symlink_metadata(directory.join(name)).is_ok();
+    let later = chain_files_for_migration(directory)?
+        .iter()
+        .any(|name| name.starts_with("chain-generation-"));
+    if !present(CHAIN) || present(CONTROL) || later {
+        return Ok(false);
+    }
+    // Without a recorded selection this chain can never be opened again.
+    let installed = chain == Condition::Usable
+        && matches!(
+            Store::inspect_legacy_height_zero(
+                &directory.join(CHAIN),
+                genesis,
+                limits().chain,
+                false,
+                false,
+            ),
+            Ok(false)
+        );
+    if installed || chain == Condition::Unfinished {
+        aside(CHAIN)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// A nonempty canonical chain proceeds to ordinary restart. Any files selected
@@ -301,6 +432,362 @@ mod tests {
             [CHAIN, CONTROL].map(|name| fs::read(saved.join(name)).unwrap()),
             expected
         );
+    }
+
+    fn fork_genesis() -> Genesis {
+        let state = snapshot::tests::bootstrap();
+        let prior = &state.chain.config;
+        let config = crate::state::Config::asert_development(prior.network, 1, [255; 32], 1)
+            .unwrap()
+            .with_fund_wallets(
+                prior.fund_allocation.clone().unwrap(),
+                prior.fund_verifying_keys.clone(),
+            )
+            .unwrap()
+            .with_one_hour_asert()
+            .unwrap();
+        Genesis::seal_with_rule(
+            config,
+            state.governance.clone(),
+            FeeMode::LegacyMiner,
+            crate::wire::SlotRule::PublicGenesis,
+        )
+        .unwrap()
+    }
+
+    fn copy(genesis: &Genesis) -> Genesis {
+        Genesis::decode(&genesis.encode().unwrap()).unwrap()
+    }
+
+    fn selected(dir: &Path, genesis: &Genesis) -> Store {
+        let owner = NativeIdentity::initialize(dir, genesis.peer_binding()).unwrap();
+        Store::initialize_selected(dir, copy(genesis), limits().chain, owner).unwrap()
+    }
+
+    fn put(path: &Path, bytes: &[u8]) {
+        let _ = fs::remove_file(path);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
+            .unwrap();
+    }
+
+    /// The bytes that a creation stopped before its first commit leaves behind.
+    fn uncommitted(scratch: &Path) -> Vec<u8> {
+        let _ = fs::remove_file(scratch);
+        let database = redb::Database::create(scratch).unwrap();
+        let bytes = fs::read(scratch).unwrap();
+        drop(database);
+        fs::remove_file(scratch).unwrap();
+        bytes
+    }
+
+    fn set_positive_height(path: &Path) {
+        use redb::ReadableTable;
+        const META: redb::TableDefinition<&str, &[u8]> =
+            redb::TableDefinition::new("eng2-canonical-meta-v1");
+        let database = redb::Database::open(path).unwrap();
+        let mut write = database.begin_write().unwrap();
+        write.set_quick_repair(true);
+        {
+            let mut meta = write.open_table(META).unwrap();
+            let mut head = meta.get("head").unwrap().unwrap().value().to_vec();
+            head[0] = 1;
+            meta.insert("head", head.as_slice()).unwrap();
+        }
+        write.commit().unwrap();
+    }
+
+    #[test]
+    fn files_left_open_by_a_power_loss_stay_in_place_and_open_again() {
+        let (directory, source) = (TestDirectory::new(), TestDirectory::new());
+        let genesis = fork_genesis();
+        let store = selected(&source.0, &genesis);
+        let archive = redb::Database::create(source.0.join(BRANCHES)).unwrap();
+        let mut write = archive.begin_write().unwrap();
+        write.set_quick_repair(true);
+        write
+            .open_table(redb::TableDefinition::<u64, u64>::new("rows"))
+            .unwrap()
+            .insert(1, 1)
+            .unwrap();
+        write.commit().unwrap();
+        // A copy of an open store is what a power loss leaves behind.
+        for entry in fs::read_dir(&source.0).unwrap() {
+            let entry = entry.unwrap();
+            put(
+                &directory.0.join(entry.file_name()),
+                &fs::read(entry.path()).unwrap(),
+            );
+        }
+        drop((store, archive));
+        assert!(
+            inspect(&directory.0, &genesis)
+                .unwrap_err()
+                .contains("repair")
+        );
+        for _ in 0..2 {
+            assert!(!recover_unclean(&directory.0, &genesis).unwrap());
+            assert_eq!(inspect(&directory.0, &genesis).unwrap().unwrap().len(), 2);
+            assert!(directory.0.join(BRANCHES).is_file());
+        }
+        Store::resume_selected(&directory.0, copy(&genesis), limits().chain).unwrap();
+        assert!(fs::read_dir(&directory.0).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("unfinished")
+        }));
+    }
+
+    #[test]
+    fn an_unusable_branch_archive_never_moves_the_chain() {
+        let directory = TestDirectory::new();
+        let dir = &directory.0;
+        let genesis = fork_genesis();
+        drop(selected(dir, &genesis));
+        let empty = uncommitted(&dir.join("scratch"));
+        // Not closed cleanly, and the last commit cannot be trusted as it is.
+        let mut damaged = empty.clone();
+        damaged[9] = damaged[9] & !4 | 2;
+        for bytes in [Vec::new(), empty, damaged, vec![0; 4096]] {
+            let kept = [CHAIN, CONTROL].map(|name| fs::read(dir.join(name)).unwrap());
+            put(&dir.join(BRANCHES), &bytes);
+            assert!(!recover_unclean(dir, &genesis).unwrap());
+            assert!(!dir.join(BRANCHES).exists());
+            assert_eq!(
+                [CHAIN, CONTROL].map(|name| fs::read(dir.join(name)).unwrap()),
+                kept
+            );
+            Store::resume_selected(dir, copy(&genesis), limits().chain).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_installation_without_its_selection_starts_over() {
+        let directory = TestDirectory::new();
+        let dir = &directory.0;
+        let genesis = fork_genesis();
+        drop(selected(dir, &genesis));
+        let empty = uncommitted(&dir.join("scratch"));
+        set_positive_height(&dir.join(CHAIN));
+        let chain = fs::read(dir.join(CHAIN)).unwrap();
+        for control in [None, Some(Vec::new()), Some(empty)] {
+            put(&dir.join(CHAIN), &chain);
+            let _ = fs::remove_file(dir.join(CONTROL));
+            if let Some(bytes) = control {
+                put(&dir.join(CONTROL), &bytes);
+            }
+            put(&dir.join(IMPORT), b"");
+            assert!(recover_unclean(dir, &genesis).unwrap());
+            assert!(!recover_unclean(dir, &genesis).unwrap());
+            assert!(require_empty_target(dir).is_ok());
+            assert_eq!(fs::read(dir.join("unfinished-chain.redb")).unwrap(), chain);
+        }
+    }
+
+    #[test]
+    fn a_selected_or_later_chain_is_never_moved() {
+        let directory = TestDirectory::new();
+        let dir = &directory.0;
+        let genesis = fork_genesis();
+        drop(selected(dir, &genesis));
+        set_positive_height(&dir.join(CHAIN));
+        assert!(!recover_unclean(dir, &genesis).unwrap());
+        // A lost record cannot say which generation was in use.
+        fs::remove_file(dir.join(CONTROL)).unwrap();
+        put(&dir.join("chain-generation-1.redb"), b"later");
+        assert!(!recover_unclean(dir, &genesis).unwrap());
+        assert!(dir.join(CHAIN).is_file());
+    }
+
+    #[test]
+    fn an_interrupted_archive_or_rollback_is_completed() {
+        let directory = TestDirectory::new();
+        let dir = &directory.0;
+        let names = [BRANCHES, CONTROL, CHAIN];
+        for name in names {
+            put(&dir.join(name), name.as_bytes());
+        }
+        let files = names.map(str::to_owned);
+        let archive = dir.join("checkpoint-migration-000");
+        // Stop after each rename, before and after the marker names it.
+        for moved in 0..=names.len() {
+            for listed in [moved.saturating_sub(1), moved] {
+                DirBuilder::new().mode(0o700).create(&archive).unwrap();
+                for name in &names[..moved] {
+                    fs::rename(dir.join(name), archive.join(name)).unwrap();
+                }
+                write_migration_marker(dir, &archive, &files, &files[..listed], "preparing")
+                    .unwrap();
+                // A rollback that stopped halfway has returned the last name.
+                if moved > 1 {
+                    let name = names[moved - 1];
+                    fs::rename(archive.join(name), dir.join(name)).unwrap();
+                }
+                recover_pending_migration(dir).unwrap();
+                recover_pending_migration(dir).unwrap();
+                for name in names {
+                    assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
+                }
+                assert!(!archive.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn a_rollback_after_a_finished_archive_is_completed() {
+        // `installed` says how far the replacement came: nothing in place yet,
+        // or a new chain and a new control file under the canonical names.
+        for (installed, names) in [
+            (false, &[BRANCHES, CONTROL, CHAIN][..]),
+            (true, &[BRANCHES, CONTROL, CHAIN]),
+            (
+                false,
+                &[BRANCHES, CONTROL, "chain-generation-1.redb", CHAIN],
+            ),
+        ] {
+            for returned in 0..=names.len() {
+                let directory = TestDirectory::new();
+                let dir = &directory.0;
+                for name in names {
+                    put(&dir.join(name), name.as_bytes());
+                }
+                let archive = archive_existing_chain(dir).unwrap();
+                assert_eq!(archive.files.len(), names.len());
+                if installed {
+                    put(&dir.join(CHAIN), b"new chain");
+                    put(&dir.join(CONTROL), b"new control");
+                    // Without a rollback the new installation stays.
+                    recover_pending_migration(dir).unwrap();
+                    assert_eq!(fs::read(dir.join(CHAIN)).unwrap(), b"new chain");
+                }
+                // A blocked name stops the rollback after `returned` files.
+                let blocked = archive.files.get(returned).map(|name| dir.join(name));
+                if let Some(path) = &blocked {
+                    let _ = fs::remove_file(path);
+                    DirBuilder::new().mode(0o700).create(path).unwrap();
+                    put(&path.join("inside"), b"");
+                    restore_existing_chain(&archive).unwrap_err();
+                    fs::remove_dir_all(path).unwrap();
+                }
+                for _ in 0..2 {
+                    recover_pending_migration(dir).unwrap();
+                    if blocked.is_none() {
+                        break;
+                    }
+                    for name in names {
+                        assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
+                    }
+                    assert!(!archive.directory.exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unrecorded_rollback_of_an_earlier_version_is_completed() {
+        // Earlier versions returned the last name first and kept the marker.
+        for reversed in [true, false] {
+            for returned in 0..3 {
+                let directory = TestDirectory::new();
+                let dir = &directory.0;
+                let names = [BRANCHES, CONTROL, CHAIN];
+                for name in names {
+                    put(&dir.join(name), name.as_bytes());
+                }
+                let archive = archive_existing_chain(dir).unwrap();
+                let mut order = names;
+                if reversed {
+                    order.reverse();
+                }
+                for name in &order[..returned] {
+                    fs::rename(archive.directory.join(name), dir.join(name)).unwrap();
+                }
+                recover_pending_migration(dir).unwrap();
+                for name in [CONTROL, CHAIN] {
+                    assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_partly_removed_archive_never_replaces_the_installed_chain() {
+        let directory = TestDirectory::new();
+        let dir = &directory.0;
+        let names = [BRANCHES, CONTROL, CHAIN];
+        for removed in 0..=names.len() {
+            for name in names {
+                put(&dir.join(name), b"old");
+            }
+            let archive = archive_existing_chain(dir).unwrap();
+            for name in names {
+                put(&dir.join(name), b"new");
+            }
+            for name in &names[..removed] {
+                fs::remove_file(archive.directory.join(name)).unwrap();
+            }
+            recover_pending_migration(dir).unwrap();
+            for name in names {
+                assert_eq!(fs::read(dir.join(name)).unwrap(), b"new");
+            }
+            if removed == names.len() {
+                // The directory went before the marker did.
+                fs::remove_dir(&archive.directory).unwrap();
+                recover_pending_migration(dir).unwrap();
+            }
+            assert!(finalize_migration_archive(dir, true).unwrap());
+            assert!(!finalize_migration_archive(dir, true).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_rollback_that_stopped_before_clearing_its_marker_is_finished() {
+        for directory_left in [true, false] {
+            let directory = TestDirectory::new();
+            let dir = &directory.0;
+            let names = [BRANCHES, CONTROL, CHAIN];
+            for name in names {
+                put(&dir.join(name), name.as_bytes());
+            }
+            let archive = archive_existing_chain(dir).unwrap();
+            write_migration_marker(
+                dir,
+                &archive.directory,
+                &archive.files,
+                &archive.moved,
+                "preparing",
+            )
+            .unwrap();
+            for name in names {
+                fs::rename(archive.directory.join(name), dir.join(name)).unwrap();
+            }
+            if !directory_left {
+                fs::remove_dir(&archive.directory).unwrap();
+            }
+            recover_pending_migration(dir).unwrap();
+            for name in names {
+                assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
+            }
+            assert!(!archive.directory.exists());
+            assert!(marker_archive(dir).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_busy_store_is_left_alone() {
+        let directory = TestDirectory::new();
+        let dir = &directory.0;
+        let genesis = fork_genesis();
+        let store = selected(dir, &genesis);
+        assert!(!recover_unclean(dir, &genesis).unwrap());
+        assert!(dir.join(CHAIN).is_file() && dir.join(CONTROL).is_file());
+        drop(store);
     }
 
     #[test]

@@ -1,0 +1,35 @@
+[package]
+name = "siworld-public-payment"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+description = "Records that make one chosen SIWORLD payment public, and their verifier"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "siworld-public-pay"
+path = "src/main.rs"
+
+[dependencies]
+engine = { package = "siworld-native-wallet-engine", path = "../native-wallet-engine" }
+native = { package = "siworld-multi-asset-experiment", path = "../bench-multi-asset", default-features = false }
+wallet_core = { package = "siworld-native-wallet-core", path = "../native-wallet-core" }
+blake3 = "1.8.3"
+serde_json = "1"
+wasm-bindgen = "=0.2.120"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+[lints.rust]
+unsafe_code = "forbid"

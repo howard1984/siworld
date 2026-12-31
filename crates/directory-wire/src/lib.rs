@@ -33,7 +33,9 @@ pub const MAX_RECORD_BYTES: usize = RECORD_HEADER_BYTES + MAX_REGISTRATION_BYTES
 pub const MAX_PAGE_BYTES: usize = 524_288;
 pub const MAX_EVIDENCE_BYTES: usize = 16 + 2 * MAX_RECORD_BYTES;
 pub const MAX_PAGE_RECORDS: usize = 128;
-pub const CAPACITY: u64 = 10_000;
+/// The longest list that readers accept. The service that signs new records
+/// keeps its own, lower limit until enough readers accept more.
+pub const CAPACITY: u64 = 100_000;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {

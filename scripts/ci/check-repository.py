@@ -70,7 +70,7 @@ CRATES = {
     "core", "crypto", "poseidon2", "state", "circuits", "consensus",
     "storage", "prover", "node", "native-node", "bench-stark", "native-proof", "bench-d8", "bench-multi-asset",
     "native-wallet-core", "native-wallet-engine", "randomx-pow", "miner-platform",
-    "miner-cli", "recipient-directory", "directory-wire", "update-policy",
+    "miner-cli", "recipient-directory", "directory-wire", "update-policy", "public-payment",
 }
 NON_ENGLISH = re.compile(
     "[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"

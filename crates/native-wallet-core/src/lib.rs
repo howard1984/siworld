@@ -8,6 +8,7 @@ pub mod metadata;
 #[allow(dead_code)]
 #[path = "../../bench-multi-asset/src/multi_asset.rs"]
 mod native_hash;
+pub mod public_payment;
 pub mod recipient;
 pub mod vault;
 

@@ -174,7 +174,7 @@ pub struct Eng2LightState {
     checkpoint_governance: Option<GovernanceState>,
     checkpoint_replay_required: bool,
     prover: Option<native::multi_asset_transaction::TransactionProver>,
-    prepared: Option<crate::wallet::PreparedTransfer>,
+    pub(crate) prepared: Option<crate::wallet::PreparedTransfer>,
     companions: Vec<companions::Companion>,
 }
 impl Eng2LightState {

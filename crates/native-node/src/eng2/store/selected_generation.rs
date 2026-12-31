@@ -100,6 +100,24 @@ impl Store {
         self.resolve_selection_result(result)
     }
 
+    /// Accept a certificate without the export that normally carries it.
+    #[cfg(test)]
+    pub(in crate::eng2) fn accept_checkpoint(
+        &mut self,
+        certificate: crate::eng2::certificate::Certificate,
+    ) {
+        let mut control = self.generation_control.take().unwrap();
+        let owner = &self.restart.as_ref().unwrap().identity;
+        let expected = control.current().unwrap().clone();
+        let view = StoreView::new(expected.generation(), self).unwrap();
+        assert!(
+            control
+                .advance_verified_floor(owner, &expected, &view, certificate)
+                .unwrap()
+        );
+        self.generation_control = Some(control);
+    }
+
     pub(super) fn resolve_selection_result<T>(
         &mut self,
         result: Result<T, Error>,

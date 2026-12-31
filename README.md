@@ -12,7 +12,7 @@ documentation. See [what is published](#what-is-published).
 Status: public testnet.
 
 The node, library, and Linux miner source here corresponds to SIWORLD Miner
-0.1.8 and the engine used by SIVault 0.1.10. Packages are distributed through
+0.1.9 and the engine used by SIVault 0.1.12. Packages are distributed through
 the official download page.
 
 [![CI](https://github.com/howard1984/siworld/actions/workflows/ci.yml/badge.svg)](https://github.com/howard1984/siworld/actions/workflows/ci.yml)
@@ -73,6 +73,7 @@ See [Contributing](CONTRIBUTING.md#validation) for test and lint commands.
 | Wallet core and engine | Yes |
 | Linux miner command-line program | Yes |
 | Public data API | Yes |
+| Public payment records and verifier | Yes |
 | SIVault desktop application for macOS and Windows | No |
 | Web wallet interface and website | No |
 
@@ -101,6 +102,7 @@ public.
 | [`crates/bench-multi-asset/`](crates/bench-multi-asset/) | Native transaction, issuance, and settlement proof relations |
 | [`crates/miner-cli/`](crates/miner-cli/) | Linux miner command-line program |
 | [`crates/native-wallet-engine/`](crates/native-wallet-engine/) | Wallet state, transaction construction, and light verification |
+| [`crates/public-payment/`](crates/public-payment/) | Records that make one chosen payment public, and their verifier |
 | [`explorer-api/`](explorer-api/README.md) | Read-only public data API |
 | [`docs/`](docs/README.md) | Whitepaper, specifications, operator guides, and parameter reference |
 | [`crates/native-proof/`](crates/native-proof/) | Native proof building blocks and recursive proof benchmarks |
@@ -114,7 +116,7 @@ network and genesis identifiers and [Run a node](docs/guides/run-a-node.md)
 for verification and synchronization.
 
 The public wallets support ordinary SIP transfers using full receiving
-addresses. SIVault also supports verified short addresses. Asset issuance is unavailable in the public wallets.
+addresses. SIVault also supports verified short addresses, and both can make one chosen payment public. Asset issuance is unavailable in the public wallets.
 
 ## Downloads
 
@@ -122,11 +124,11 @@ Download packages from the [official downloads page](https://siworld.io/sivault.
 
 | Package | SHA-256 |
 | --- | --- |
-| SIVault 0.1.10 for macOS arm64 | `cbdbe63c78f29fe13a206c31ecc0f47af1a4cbe695821fe7a6bd7208d7fa5a80` |
-| SIVault 0.1.10 for Windows | `18de7528401c9b046e58b7d73e4ee8e7347e3a44876d6671ff3f766d24f4eeb6` |
-| SIWORLD Miner 0.1.8 for Linux x86-64 baseline | `84165e054a9f0368f3de3c2e539fc3d3d222c947157d898f4928c62072df25bb` |
-| SIWORLD Miner 0.1.8 for Linux x86-64-v3 | `65ab076175d3348b084f07f2a1f482b658b2e7288ea397b02c54f871591d5f0e` |
-| SIWORLD Miner 0.1.8 for Linux AArch64 | `f0182d6b59a6a53ff433204988ebe4b0c0e03afee250ea30b347bb0218cf13cf` |
+| SIVault 0.1.12 for macOS arm64 | `5c14d12db0bded30ace4b289aa9977c3ef8a4e44395bd13645de9bce96ad3e0a` |
+| SIVault 0.1.12 for Windows | `14c66e15d6405116ba83a591362ff88daa803e828674570fc6843fe237bf92d9` |
+| SIWORLD Miner 0.1.9 for Linux x86-64 baseline | `5fe9fe84a27ff882fb258ffe81e4be4f1cabc2918cb87c9a1d8c839d15f41041` |
+| SIWORLD Miner 0.1.9 for Linux x86-64-v3 | `1b5323a4bffd8ffbace9967d91026a8dc2b7fc0ada07657f26152e03ab416e54` |
+| SIWORLD Miner 0.1.9 for Linux AArch64 | `20bbae840d3ffc5ec5eae1f787a62cfdc925cb4b5499bfb9655d00c509f953aa` |
 
 ## Security and license
 

@@ -36,8 +36,8 @@ impl Store {
             .as_ref()
             .ok_or("shadow prefix custody missing")?
             .identity;
-        let (through, lookup) = match selector.floor() {
-            None => (0, None),
+        let floor = match selector.floor() {
+            None => None,
             Some(certificate) => {
                 let statement = &certificate.statement;
                 let header = self.header(statement.checkpoint_height)?;
@@ -48,7 +48,7 @@ impl Store {
                 {
                     return Err("shadow checkpoint differs from selected prefix".into());
                 }
-                (header.height, Some(header))
+                Some(header)
             }
         };
         let source = self
@@ -57,9 +57,17 @@ impl Store {
             .map_err(|_| "shadow prefix capture failed")?;
         let body_floor = retention::read_floor(&source, self.engine.genesis().id(), identity)?
             .max(self.imported_prefix);
-        if body_floor > through {
+        if floor.as_ref().map_or(0, |header| header.height) < body_floor {
             return Err("shadow prefix lacks authenticated retained history".into());
         }
+        let lookup = match floor {
+            None => None,
+            Some(header) => match replay_start(&source, header.height, body_floor)? {
+                height if height == header.height => Some(header),
+                height => Some(self.header(height)?),
+            },
+        };
+        let through = lookup.as_ref().map_or(0, |header| header.height);
         Ok(ShadowPrefix {
             source,
             selector,
@@ -74,7 +82,8 @@ impl Store {
         })
     }
 
-    /// Seal the completed shadow only if the live selector still matches.
+    /// Seal the completed shadow only if the live selector still matches, or
+    /// has only accepted a newer checkpoint that the shadow also contains.
     /// The owner supplies the signing identity here, never to replay workers.
     pub(in crate::eng2) fn seal_shadow_prefix(
         &self,
@@ -82,13 +91,23 @@ impl Store {
         target: &mut Store,
         identity: crate::identity::NativeIdentity,
     ) -> Result<(), String> {
-        if self.generation_record()? != prefix.selector
+        let current = self.generation_record()?;
+        if !current.only_advances_floor(&prefix.selector, target.engine.state().height())
             || target.generation_control.is_some()
             || target.engine.genesis().id() != self.engine.genesis().id()
             || target.engine.state().height() < prefix.through
             || prefix.next <= prefix.through
         {
             return Err("shadow replay selector or acknowledged prefix changed".into());
+        }
+        if let Some(certificate) = current.floor() {
+            let statement = &certificate.statement;
+            if statement.checkpoint_height != 0
+                && target.header(statement.checkpoint_height)?.id().ok()
+                    != Some(statement.checkpoint_block)
+            {
+                return Err("shadow replay omits the accepted checkpoint".into());
+            }
         }
         let expected = self
             .restart
@@ -122,6 +141,32 @@ impl Store {
         }
         target.enable_authenticated_restart(identity)
     }
+}
+
+/// The height of the saved state from which a replay starts: at the accepted
+/// checkpoint, or below it when that state was never saved. An installation
+/// from a checkpoint saves only the state of that checkpoint, not those of the
+/// later boundaries among the blocks that came with it. When one of these is
+/// accepted next, the replay starts at an earlier state and verifies the
+/// blocks up to the accepted one again.
+fn replay_start(
+    source: &redb::ReadTransaction,
+    accepted: u64,
+    body_floor: u64,
+) -> Result<u64, String> {
+    if accepted == 0 {
+        return Ok(0);
+    }
+    source
+        .open_table(ANCHORS)
+        .map_err(|_| "shadow source snapshot unavailable")?
+        .range(body_floor.max(1)..=accepted)
+        .map_err(|_| "shadow source snapshot range unavailable")?
+        .next_back()
+        .transpose()
+        .map_err(|_| "shadow source snapshot lookup failed")?
+        .map(|(height, _)| height.value())
+        .ok_or("shadow source snapshot missing".into())
 }
 
 impl ShadowPrefix {
@@ -451,4 +496,70 @@ fn durable(txn: &mut redb::WriteTransaction) -> Result<(), String> {
         .map_err(|_| "shadow durability unavailable")?;
     txn.set_quick_repair(true);
     Ok(())
+}
+
+#[cfg(test)]
+impl Store {
+    /// The state of a boundary that came with an installation is not saved.
+    pub(in crate::eng2) fn forget_saved_state(&self, height: u64) {
+        let write = self.database.begin_write().unwrap();
+        let removed = write
+            .open_table(ANCHORS)
+            .unwrap()
+            .remove(height)
+            .unwrap()
+            .is_some();
+        assert!(removed);
+        write.commit().unwrap();
+    }
+
+    pub(in crate::eng2) fn has_saved_state(&self, height: u64) -> bool {
+        let read = self.database.begin_read().unwrap();
+        read.open_table(ANCHORS)
+            .unwrap()
+            .get(height)
+            .unwrap()
+            .is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replay_starts_at_the_newest_saved_state_that_still_has_its_blocks() {
+        let database = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let start = |accepted, body_floor| {
+            replay_start(&database.begin_read().unwrap(), accepted, body_floor)
+        };
+        assert!(start(7224, 7224).is_err());
+        // Installed from the checkpoint at 7224 with blocks up to 7249.
+        let save = |height: u64| {
+            let write = database.begin_write().unwrap();
+            write
+                .open_table(ANCHORS)
+                .unwrap()
+                .insert(height, [1].as_slice())
+                .unwrap();
+            write.commit().unwrap();
+        };
+        save(7224);
+        assert_eq!(start(0, 0), Ok(0));
+        assert_eq!(start(7224, 7224), Ok(7224));
+        // The boundaries at 7236 and 7248 were never saved.
+        assert_eq!(start(7236, 7224), Ok(7224));
+        assert_eq!(start(7248, 7224), Ok(7224));
+        // A later state is never used, and neither is one whose next blocks are gone.
+        save(7260);
+        assert_eq!(start(7248, 7224), Ok(7224));
+        assert_eq!(start(7260, 7224), Ok(7260));
+        assert_eq!(start(7272, 7230), Ok(7260));
+        assert_eq!(
+            start(7248, 7230),
+            Err("shadow source snapshot missing".to_owned())
+        );
+    }
 }

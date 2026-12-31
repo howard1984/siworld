@@ -2833,6 +2833,10 @@ pub fn bootstrap_linux_first_start(
     let _lease = service::Lease::acquire(directory)?;
     recover_pending_migration(directory)?;
     let genesis = load_genesis(directory, expected)?;
+    if legacy::recover_unclean(directory, &genesis)? {
+        // The store that the unfinished installation replaced may still exist.
+        recover_pending_migration(directory)?;
+    }
     let inspected = legacy::inspect(directory, &genesis)?;
     let migration = if inspected.is_none() {
         let store = resume_store(directory, Genesis::decode(&genesis.encode()?)?)?;
@@ -3057,11 +3061,21 @@ pub(super) fn recover_pending_migration(directory: &Path) -> Result<(), String> 
     if state != "archived" {
         return Err("checkpoint migration marker state rejected".into());
     }
-    let canonical_present = archive
-        .files
-        .iter()
-        .any(|name| directory.join(name).symlink_metadata().is_ok());
-    if !canonical_present && archive.directory.symlink_metadata().is_ok() {
+    // Only a name that is certainly absent counts as missing. A failed read of
+    // the installed chain must not put an older one in its place.
+    let exists = |path: PathBuf| match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("checkpoint migration file state unavailable"),
+    };
+    let present = |name: &str| exists(directory.join(name));
+    let kept = |name: &str| exists(archive.directory.join(name));
+    // Only a new installation puts a chain in place while all replaced files
+    // are archived. An earlier version could stop halfway through a rollback
+    // without recording it: the control file then waits in the archive alone.
+    let halfway =
+        kept("chain-control.redb")? && !kept("chain.redb")? && !present("chain-control.redb")?;
+    if exists(archive.directory.clone())? && (!present("chain.redb")? || halfway) {
         restore_existing_chain(&archive)?;
     }
     Ok(())
@@ -3159,24 +3173,30 @@ fn restore_existing_chain(archive: &ExistingChainArchive) -> Result<(), String> 
         .directory
         .parent()
         .ok_or("checkpoint migration parent unavailable")?;
-    for name in archive.moved.iter().rev() {
-        let target = parent.join(name);
-        if target.symlink_metadata().is_ok() {
-            fs::remove_file(&target)
-                .map_err(|_| "checkpoint migration rollback target removal failed")?;
-        }
-    }
-    for name in archive.moved.iter().rev() {
+    // Record the rollback first. A start that finds this state completes it.
+    write_migration_marker(
+        parent,
+        &archive.directory,
+        &archive.files,
+        &archive.moved,
+        "preparing",
+    )?;
+    // The marker may miss the last move, and an earlier rollback may have
+    // stopped halfway. A name without an archived copy is in place already.
+    for name in &archive.files {
         let source = archive.directory.join(name);
-        if source.try_exists().unwrap_or(false) {
-            let target = parent.join(name);
-            fs::rename(source, target)
-                .map_err(|_| "checkpoint migration rollback rename failed")?;
+        match source.symlink_metadata() {
+            Ok(_) => fs::rename(source, parent.join(name))
+                .map_err(|_| "checkpoint migration rollback rename failed")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("checkpoint migration rollback source unavailable".into()),
         }
     }
+    let marker = migration_marker_path(parent);
+    crate::store::sync_parent(&marker)?;
     let _ = fs::remove_dir(&archive.directory);
-    let _ = fs::remove_file(migration_marker_path(parent));
-    crate::store::sync_parent(parent)
+    fs::remove_file(&marker).map_err(|_| "checkpoint migration marker removal failed")?;
+    crate::store::sync_parent(&marker)
 }
 
 pub(super) fn finalize_migration_archive(directory: &Path, ready: bool) -> Result<bool, String> {
@@ -3195,9 +3215,14 @@ pub(super) fn finalize_migration_archive(directory: &Path, ready: bool) -> Resul
         return Ok(false);
     }
     let archive = directory.join(migration_archive_name(&value)?);
-    fs::remove_dir_all(&archive).map_err(|_| "checkpoint migration archive removal failed")?;
+    match fs::remove_dir_all(&archive) {
+        Ok(()) => {}
+        // An earlier cleanup removed it and stopped before the marker.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("checkpoint migration archive removal failed".into()),
+    }
     fs::remove_file(&marker).map_err(|_| "checkpoint migration marker removal failed")?;
-    crate::store::sync_parent(directory)?;
+    crate::store::sync_parent(&marker)?;
     Ok(true)
 }
 
@@ -3385,7 +3410,11 @@ fn bootstrap_with_policy(
                     if let Ok(mut archived) = rollback_state.lock()
                         && let Some(archive) = archived.take()
                     {
-                        let _ = restore_existing_chain(&archive);
+                        if let Err(error) = restore_existing_chain(&archive) {
+                            eprintln!(
+                                "{error}. The next start checks the stored chain files again."
+                            );
+                        }
                     }
                 },
                 |admission| {

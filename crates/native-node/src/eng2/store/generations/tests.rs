@@ -309,6 +309,11 @@ fn generation_publication_rechecks_current_work_and_floor() {
     );
     let expected = control.current().unwrap().clone();
     assert_eq!(expected.floor(), Some(&newer));
+    // A replay keeps going when only the checkpoint advances in shared history.
+    assert!(expected.only_advances_floor(&expected, 0));
+    assert!(expected.only_advances_floor(&stale, 24));
+    assert!(!expected.only_advances_floor(&stale, 23));
+    assert!(!stale.only_advances_floor(&expected, 24));
 
     assert!(
         !control
@@ -368,6 +373,7 @@ fn generation_publication_rechecks_current_work_and_floor() {
     assert_eq!(selected.generation(), candidate.generation);
     assert_eq!(selected.published_head(), candidate.head().unwrap());
     assert_eq!(selected.floor(), Some(&newer));
+    assert!(!selected.only_advances_floor(&expected, 24));
     drop(control);
     assert_eq!(
         reopen(dir.path(), &identity, &candidate)
