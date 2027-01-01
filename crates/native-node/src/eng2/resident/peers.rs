@@ -622,6 +622,7 @@ pub(crate) struct NetworkStatus {
     lane_identities: BTreeSet<Hash>,
     mesh_limits: Option<config::MeshLimits>,
     mesh_checkpoints: mesh_checkpoints::Relay,
+    checkpoints_sent: mesh_checkpoints::Sent,
     mesh_uploads: Arc<super::super::transport::mesh_upload::Uploads>,
     mesh_policy: Mutex<Option<super::super::mesh_policy::PersistentSchedule>>,
     pinned_routes: Option<BTreeMap<Hash, SocketAddr>>,
@@ -787,6 +788,7 @@ impl NetworkStatus {
             lane_identities,
             mesh_limits: None,
             mesh_checkpoints: mesh_checkpoints::Relay::default(),
+            checkpoints_sent: mesh_checkpoints::Sent::default(),
             mesh_uploads: Arc::default(),
             mesh_policy: Mutex::default(),
             pinned_routes: None,
@@ -2408,6 +2410,10 @@ fn checkpoint_phase(
         .reserve(3 * (maximum + 4096))
         .map_err(|_| "checkpoint control phase budget exhausted")?;
     let _legacy_checkpoints = shared.legacy_checkpoint_peers.contains(&peer.peer());
+    let recent = shared
+        .network
+        .checkpoints_sent
+        .recent(&peer.peer(), Instant::now())?;
     let (network, outgoing, checkpoint_fork_choice) = {
         let owner = owner_before(shared, &deadline, "checkpoint owner wait elapsed")?;
         let checkpoint_fork_choice = owner.engine().genesis().checkpoint_fork_choice();
@@ -2420,7 +2426,9 @@ fn checkpoint_phase(
                     .conflicted());
         #[cfg(unix)]
         let outgoing = if publish {
-            shared.mailbox.outgoing(_legacy_checkpoints)?
+            let mut packets = shared.mailbox.outgoing(_legacy_checkpoints)?;
+            packets.retain(|packet| !recent.contains(&mesh_checkpoints::digest(packet)));
+            packets
         } else {
             Vec::new()
         };
@@ -2437,7 +2445,7 @@ fn checkpoint_phase(
             shared
                 .network
                 .mesh_checkpoints
-                .merge(outgoing, roster, mesh_cursor)?
+                .merge(outgoing, roster, mesh_cursor, &recent)?
         } else {
             outgoing
         };
@@ -2453,6 +2461,10 @@ fn checkpoint_phase(
         p2p::Error::ResourceExhausted => "checkpoint peer phase capacity exhausted",
         _ => "checkpoint peer phase rejected",
     })?;
+    shared
+        .network
+        .checkpoints_sent
+        .record(peer.peer(), &outgoing, Instant::now())?;
     for item in incoming {
         let outcome = {
             // Canonical owner → observer order also protects producer commit:
@@ -2509,8 +2521,8 @@ fn checkpoint_phase(
             #[cfg(unix)]
             if peer.is_mesh_session() {
                 match shared.mailbox.enqueue_mesh(item.message, item.reservation) {
-                    // Every peer offers its current messages again in the next
-                    // round. A full local inbox is no reason to leave the peer.
+                    // Every peer offers its current messages again after a while.
+                    // A full local inbox is no reason to leave the peer.
                     Err(error) if mailbox::at_capacity(&error) => {
                         shared
                             .network

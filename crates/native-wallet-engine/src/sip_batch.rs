@@ -210,6 +210,20 @@ pub struct SipBatchPacket {
     statement_id: Hash,
     anchor: Snapshot,
     packet: Zeroizing<Vec<u8>>,
+    opening: Zeroizing<Hash>,
+}
+
+impl SipBatchPacket {
+    pub fn statement_id(&self) -> Hash {
+        self.statement_id
+    }
+
+    /// What the sender needs to make this payment public. It is not in the
+    /// packet and cannot be recovered later. Keep it only for a payment that
+    /// the user chose to publish, and before the packet is recorded.
+    pub fn opening(&self) -> &Hash {
+        &self.opening
+    }
 }
 
 /// A locally proved replacement. Only the wallet can stage it after checking
@@ -222,6 +236,10 @@ pub struct SipBatchReplacement {
 impl SipBatchReplacement {
     pub fn part(&self) -> (Hash, u32) {
         (self.packet.batch_id, self.packet.part)
+    }
+
+    pub fn packet(&self) -> &SipBatchPacket {
+        &self.packet
     }
 }
 
@@ -1221,6 +1239,14 @@ impl Eng2LightState {
             plan,
             &reserved_elsewhere,
         )?));
+        let opening = Zeroizing::new(
+            *self
+                .prepared
+                .as_ref()
+                .ok_or("eng2 payment was not prepared")?
+                .payment_opening()
+                .expose_encapsulation_coins(),
+        );
         let packet = Zeroizing::new(self.prove_sip_for_genesis()?);
         let (statement_id, anchor) = batch_packet_identity(&network, &packet, plan.fee_atoms)?;
         Ok(SipBatchPacket {
@@ -1232,6 +1258,7 @@ impl Eng2LightState {
             statement_id,
             anchor,
             packet,
+            opening,
         })
     }
 

@@ -23,7 +23,7 @@ and uses [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Updated the node, wallet core, and wallet engine source to the version used by
-  SIWORLD Miner 0.1.8 and SIVault 0.1.10.
+  SIWORLD Miner 0.1.9 and SIVault 0.1.12.
 - Replaced the whitepaper with the current SIWORLD protocol design.
 - Reorganized the README around the public protocol and its source layout.
 - Streamlined hosted checks to compilation, linting, and bounded offline tests.
@@ -32,6 +32,28 @@ and uses [Semantic Versioning](https://semver.org/).
 
 - Superseded specifications, duplicate documentation, and historical deployment notes.
 - Obsolete deployment, resource qualification, and reporting tools.
+
+## Client packages — 2027-01-01
+
+### SIVault 0.1.12 for macOS and Windows
+
+- Can make a single payment public, for a receiver who needs to check it in the
+  public record. Every other payment stays private.
+- Offers a short address when a wallet is created, and shows it first on the
+  Wallet page. This can be turned off before the wallet is created.
+- Shows a public form of the receiving address for payments that others need to
+  check.
+- On Windows, says on the Mining page why the miner stopped.
+- Uses the same synchronization and mining engine as Linux miner 0.1.9.
+- Requires mining to be stopped and SIVault to be closed before a manual upgrade.
+
+### SIWORLD Miner 0.1.9 for Linux
+
+- Starts again by itself after its computer was switched off suddenly.
+- Finishes a switch to the selected chain when a newer checkpoint arrives
+  meanwhile, also right after the first sync.
+- Sends a checkpoint to the same peer once a minute at most, which greatly lowers
+  the traffic between nodes.
 
 ## Client packages — 2026-12-29
 

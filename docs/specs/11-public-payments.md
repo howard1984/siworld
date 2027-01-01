@@ -6,7 +6,7 @@
 | Status | Active |
 | Version | 1.0.0 |
 | Applies to | SIWORLD public RandomX ruleset |
-| Last updated | 2026-12-31 |
+| Last updated | 2027-01-01 |
 
 ## Abstract
 
@@ -171,6 +171,7 @@ Amounts are decimal strings. `amount_atoms` is authoritative, and 1 SIP is
 | Wallet | Support |
 | --- | --- |
 | Web wallet at siworld.io | Publishes payments and pays `sivp1…` and `sipub1p…` addresses |
+| SIVault 0.1.12 | Publishes payments and pays `sivp1…` and `sipub1p…` addresses |
 | SIVault 0.1.10 and earlier | Refuse both public forms. Payments sent with these versions cannot be published by the sender |
 
 ## Rationale
@@ -190,6 +191,7 @@ The opening is the smallest piece of data that connects a payment to its receive
 
 ## References
 
+- [Verifier and command-line tool](../../crates/public-payment/)
 - [Notes and state](01-notes-and-state.md)
 - [Transactions](02-transactions.md)
 - [Consensus](05-consensus.md)

@@ -24,6 +24,9 @@ const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const LIVE_DISK_HEADROOM: u64 = 4 * 1024 * 1024 * 1024;
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 const PARKED_LIFETIME: Duration = Duration::from_secs(300);
+/// A finished replay that the selected chain caught up with is kept this long.
+/// The next block on its branch then costs one block instead of a new replay.
+const FINISHED_LIFETIME: Duration = Duration::from_secs(900);
 /// One replay step can take minutes on a machine with a small CPU share.
 /// Expiry discards the whole copy, so only a hung worker may reach it.
 const ACTIVE_IDLE_LIMIT: Duration = Duration::from_secs(900);
@@ -107,6 +110,8 @@ impl Scheduler {
 struct Job {
     candidate: Hash,
     expected: Record,
+    /// Height of the last block shared with the selected chain.
+    shared: u64,
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<ReplayOutcome, String>>>,
     progress: Arc<Mutex<Instant>>,
@@ -116,7 +121,8 @@ struct Job {
 struct Parked {
     replay: Box<Replay>,
     expected: Record,
-    retry_at: Instant,
+    /// None when the replay is complete and only waits for a heavier block.
+    retry_at: Option<Instant>,
     expires: Instant,
 }
 
@@ -133,6 +139,7 @@ impl Job {
     fn spawn(
         candidate: Hash,
         expected: Record,
+        shared: u64,
         cancel: Arc<AtomicBool>,
         progress: Arc<Mutex<Instant>>,
         park_expires: Option<Instant>,
@@ -145,6 +152,7 @@ impl Job {
         Ok(Self {
             candidate,
             expected,
+            shared,
             cancel,
             thread: Some(thread),
             progress,
@@ -197,14 +205,6 @@ impl Drop for Scratch {
     }
 }
 
-struct Ready {
-    scratch: Scratch,
-    prefix: ShadowPrefix,
-    generation: Generation,
-    candidate: Hash,
-    _memory: Vec<crate::p2p::Reservation>,
-}
-
 struct Inputs {
     prefix: ShadowPrefix,
     archive: ShadowBranch,
@@ -228,8 +228,15 @@ struct Replay {
     replacement_done: usize,
 }
 
+enum Installed {
+    Published,
+    /// The selected chain has at least the same work. Nothing was changed.
+    NeedsWork(Box<Replay>),
+    Stale,
+}
+
 enum ReplayOutcome {
-    Ready(Box<Ready>),
+    Ready(Box<Replay>),
     Deferred(Box<Replay>),
 }
 
@@ -264,6 +271,19 @@ impl Replay {
             initialized: false,
             replacement_done: 0,
         })
+    }
+
+    /// Whether `path` only adds blocks after those already replayed here.
+    fn continues(&self, path: &CandidatePath) -> bool {
+        self.initialized
+            && path.ancestor_height == self.inputs.path.ancestor_height
+            && path.ancestor_id == self.inputs.path.ancestor_id
+            && self
+                .inputs
+                .path
+                .replacement
+                .get(..self.replacement_done)
+                .is_some_and(|done| path.replacement.starts_with(done))
     }
 
     fn execute(&mut self, header: Header, body: Body) -> Result<(), String> {
@@ -357,13 +377,7 @@ impl Replay {
 
     fn run(mut self) -> Result<ReplayOutcome, String> {
         match self.advance() {
-            Ok(()) => Ok(ReplayOutcome::Ready(Box::new(Ready {
-                scratch: self.scratch,
-                prefix: self.inputs.prefix,
-                generation: self.inputs.generation,
-                candidate: self.inputs.candidate,
-                _memory: self.retained,
-            }))),
+            Ok(()) => Ok(ReplayOutcome::Ready(Box::new(self))),
             Err(error) if resumable_budget_error(&error) => {
                 Ok(ReplayOutcome::Deferred(Box::new(self)))
             }
@@ -493,7 +507,14 @@ impl Driver {
                 .lock()
                 .map(|progress| now.saturating_duration_since(*progress) >= ACTIVE_IDLE_LIMIT)
                 .unwrap_or(true);
-            if idle || self.store.generation_record()? != job.expected {
+            // A newer checkpoint below the fork is part of both branches. It does
+            // not invalidate the blocks replayed so far.
+            if idle
+                || !self
+                    .store
+                    .generation_record()?
+                    .only_advances_floor(&job.expected, job.shared)
+            {
                 job.cancel.store(true, Ordering::Release);
             }
             if !job.thread.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -503,10 +524,23 @@ impl Driver {
             let ready = job.thread.take().expect("active replay thread").join();
             match ready {
                 Ok(Ok(ReplayOutcome::Ready(ready))) if !job.cancel.load(Ordering::Acquire) => {
-                    if self.install_shadow(state, &job.expected, *ready, before_publish)? {
-                        state.shadow.parked = None;
-                        state.shadow.alarm = None;
-                        return Ok(());
+                    match self.install_shadow(state, &job.expected, ready, before_publish)? {
+                        Installed::Published => {
+                            state.shadow.parked = None;
+                            state.shadow.alarm = None;
+                            return Ok(());
+                        }
+                        Installed::NeedsWork(replay) => {
+                            state.shadow.last_failure =
+                                Some("shadow replay waits for a heavier block".into());
+                            state.shadow.parked = Some(Parked {
+                                replay,
+                                expected: job.expected.clone(),
+                                retry_at: None,
+                                expires: now + FINISHED_LIFETIME,
+                            });
+                        }
+                        Installed::Stale => {}
                     }
                 }
                 Ok(Ok(ReplayOutcome::Deferred(replay)))
@@ -514,13 +548,16 @@ impl Driver {
                         && job
                             .park_expires
                             .is_none_or(|expiry| now + RETRY_AFTER < expiry)
-                        && self.store.generation_record()? == job.expected =>
+                        && self
+                            .store
+                            .generation_record()?
+                            .only_advances_floor(&job.expected, job.shared) =>
                 {
                     state.shadow.last_failure = Some("shadow replay parked for resources".into());
                     state.shadow.parked = Some(Parked {
                         replay,
                         expected: job.expected.clone(),
-                        retry_at: now + RETRY_AFTER,
+                        retry_at: Some(now + RETRY_AFTER),
                         expires: job.park_expires.unwrap_or(now + PARKED_LIFETIME),
                     });
                 }
@@ -534,9 +571,15 @@ impl Driver {
             return Ok(());
         }
         if let Some(parked) = &state.shadow.parked {
-            if parked.expires <= now || self.store.generation_record()? != parked.expected {
+            let shared = parked.replay.inputs.path.ancestor_height;
+            if parked.expires <= now
+                || !self
+                    .store
+                    .generation_record()?
+                    .only_advances_floor(&parked.expected, shared)
+            {
                 state.shadow.parked = None;
-            } else if parked.retry_at <= now {
+            } else if parked.retry_at.is_some_and(|retry_at| retry_at <= now) {
                 let parked = state.shadow.parked.take().expect("parked replay");
                 let candidate = parked.replay.inputs.candidate;
                 let cancel = parked.replay.inputs.cancel.clone();
@@ -545,6 +588,7 @@ impl Driver {
                 state.shadow.active = Some(Job::spawn(
                     candidate,
                     parked.expected,
+                    shared,
                     cancel,
                     progress,
                     Some(parked.expires),
@@ -616,6 +660,46 @@ impl Driver {
         if let Some(warning) = ForkDepthWarning::from_path(&path, now) {
             state.depth_warning = Some(warning);
         }
+        if state
+            .shadow
+            .parked
+            .as_ref()
+            .is_some_and(|parked| parked.replay.continues(&path))
+        {
+            let archive = state.branches.capture_shadow_branch()?;
+            let Parked {
+                mut replay,
+                expected,
+                ..
+            } = state.shadow.parked.take().expect("parked replay");
+            let shared = path.ancestor_height;
+            let cancel = replay.inputs.cancel.clone();
+            let progress = replay.inputs.progress.clone();
+            *progress.lock().map_err(|_| "shadow progress unavailable")? = now;
+            replay.inputs.archive = archive;
+            replay.inputs.path = path;
+            replay.inputs.candidate = candidate;
+            state.shadow.active = Some(Job::spawn(
+                candidate,
+                expected,
+                shared,
+                cancel,
+                progress,
+                None,
+                move || (*replay).run(),
+            )?);
+            return Ok(());
+        }
+        // Another branch is heavier now, so a finished copy has no further use.
+        if state
+            .shadow
+            .parked
+            .as_ref()
+            .is_some_and(|parked| parked.retry_at.is_none())
+        {
+            state.shadow.parked = None;
+        }
+        let shared = path.ancestor_height;
         let prefix = match self
             .store
             .capture_shadow_prefix(expected.clone(), self.imports)
@@ -650,6 +734,7 @@ impl Driver {
         state.shadow.active = Some(Job::spawn(
             candidate,
             expected,
+            shared,
             cancel,
             progress,
             None,
@@ -662,28 +747,30 @@ impl Driver {
         &mut self,
         state: &mut Reorganization,
         expected: &Record,
-        mut ready: Ready,
+        mut ready: Box<Replay>,
         before_publish: impl FnOnce(u64) -> Result<(), String>,
-    ) -> Result<bool, String> {
+    ) -> Result<Installed, String> {
         let current = self.store.engine().state();
-        if &self.store.generation_record()? != expected
-            || ready
-                .scratch
-                .store()
-                .engine()
-                .state()
-                .chain()
-                .cumulative_work
-                <= current.chain().cumulative_work
-        {
-            return Ok(false);
-        }
         let tip = current.tip();
-        let Ok(path) = state.branches.candidate_path(tip, ready.candidate) else {
-            return Ok(false);
+        let record = self.store.generation_record()?;
+        let Ok(path) = state.branches.candidate_path(tip, ready.inputs.candidate) else {
+            return Ok(Installed::Stale);
         };
-        if path.ancestor_height < ready.prefix.height() {
-            return Ok(false);
+        if !record.only_advances_floor(expected, path.ancestor_height)
+            || path.ancestor_height < ready.inputs.prefix.height()
+        {
+            return Ok(Installed::Stale);
+        }
+        if ready
+            .scratch
+            .store()
+            .engine()
+            .state()
+            .chain()
+            .cumulative_work
+            <= current.chain().cumulative_work
+        {
+            return Ok(Installed::NeedsWork(ready));
         }
         let template = self
             .template_generation
@@ -693,11 +780,11 @@ impl Driver {
         let identity = owner_identity(self.store.generation_directory()?, &self.store)?;
         ready.scratch.disk_room(0)?;
         self.store
-            .seal_shadow_prefix(&ready.prefix, ready.scratch.store_mut(), identity)?;
+            .seal_shadow_prefix(&ready.inputs.prefix, ready.scratch.store_mut(), identity)?;
         before_publish(path.ancestor_height)?;
         if let Err(error) = self.store.publish_shadow_generation(
-            expected,
-            ready.generation,
+            &record,
+            ready.inputs.generation,
             &mut ready.scratch.store,
         ) {
             ready.scratch.preserve = self.store.ensure_exportable().is_err();
@@ -719,7 +806,7 @@ impl Driver {
             depth: path.removed.len(),
             ancestor_height: path.ancestor_height,
             old_tip: tip,
-            new_tip: ready.candidate,
+            new_tip: ready.inputs.candidate,
             frequent: state.recent.len() > 3,
         });
         self.bootstrap = crate::eng2::bootstrap::leases::Registry::default();
@@ -729,7 +816,7 @@ impl Driver {
         state.pending_restart = false;
         self.last_archive_error = None;
         self.store.remove_superseded_generations();
-        Ok(true)
+        Ok(Installed::Published)
     }
 }
 
@@ -1044,6 +1131,434 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// The selected chain catches up during the replay. The finished replay must
+    /// wait and take only the next block of its branch, not start again.
+    #[test]
+    #[ignore = "owner-local proving of six small native blocks"]
+    fn a_finished_replay_continues_when_its_branch_grows() {
+        use crate::{
+            eng2::{genesis::FeeMode, producer},
+            wire::SlotRule,
+        };
+        use std::os::unix::fs::DirBuilderExt;
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+        let network = [77; 32];
+        let config = crate::state::Config::development(network, 0)
+            .unwrap()
+            .with_one_hour_asert()
+            .unwrap();
+        let governance = crate::eng2::snapshot::tests::bootstrap_for(network).governance;
+        let bytes = Genesis::seal_with_rule(
+            config,
+            governance,
+            FeeMode::LegacyMiner,
+            SlotRule::PublicGenesis,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let genesis = || Genesis::decode(&bytes).unwrap();
+        assert!(genesis().checkpoint_fork_choice());
+        let limits = super::super::super::ImportLimits {
+            chain: crate::eng2::state_components::Limits {
+                max_leaves: 1_000_000,
+                max_nullifiers: 1_000_000,
+                max_component_bytes: 64 * 1024 * 1024,
+            },
+            max_snapshot_bytes: 256 * 1024 * 1024,
+        };
+        let mut entropy = [0; 16];
+        getrandom::fill(&mut entropy).unwrap();
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "eng2-shadow-continue-{}",
+            crate::local::hex(&entropy)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let prover = crate::proofs::NativeProver::for_genesis(&genesis()).unwrap();
+        let verifier = NativeVerifier::for_genesis(&genesis()).unwrap();
+        let settings = MiningSettings {
+            mode: siworld_core::v1_economics::RewardMode::Voyager,
+            recipient: crate::wallet::WalletKeys::from_seed(
+                network,
+                zeroize::Zeroizing::new([42; 32]),
+                0,
+            )
+            .unwrap()
+            .address(),
+        };
+        let started = Instant::now();
+        let mine = |engine: &Engine| {
+            let count = engine.genesis().slot_rule().minimum();
+            let positions = (0..count)
+                .map(|_| {
+                    crate::producer::prepare_padding_witness(engine.state().chain())
+                        .unwrap()
+                        .prove(&prover)
+                        .unwrap()
+                })
+                .collect();
+            let time = 1 + 300 * (engine.state().height() + 1);
+            let block = producer::prepare(engine, positions, time, &settings, None, Vec::new())
+                .unwrap()
+                .prove(&prover)
+                .unwrap()
+                .prepare_work(engine, &verifier)
+                .unwrap()
+                .mine(1)
+                .unwrap();
+            println!(
+                "{:.0}s mined {}",
+                started.elapsed().as_secs_f32(),
+                block.header.height
+            );
+            (block.header, block.body)
+        };
+        let mut chains: Vec<Vec<(Header, Body)>> = Vec::new();
+        for length in [3_usize, 4] {
+            let path = root.join(format!("source-{length}.redb"));
+            let mut source = Store::create(&path, genesis(), limits.chain).unwrap();
+            let mut blocks: Vec<(Header, Body)> = Vec::new();
+            for index in 0..length {
+                let block = match (index, chains.first()) {
+                    (0, Some(first)) => first[0].clone(),
+                    _ => mine(source.engine()),
+                };
+                source.append(&block.0, &block.1, &verifier).unwrap();
+                blocks.push(block);
+            }
+            chains.push(blocks);
+        }
+        let (old, new) = (&chains[0], &chains[1]);
+        assert_eq!(old[0].0, new[0].0);
+        assert_ne!(old[1].0, new[1].0);
+
+        let directory = root.join("node");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let owner =
+            crate::identity::NativeIdentity::initialize(&directory, genesis().peer_binding())
+                .unwrap();
+        let store = Store::initialize_selected(&directory, genesis(), limits.chain, owner).unwrap();
+        let parsed = genesis();
+        let config = parsed.config();
+        let rules = HeaderRules {
+            network,
+            genesis: parsed.id(),
+            genesis_timestamp: config.genesis_timestamp,
+            genesis_target: config.genesis_target,
+            target_interval: config.target_interval,
+            asert_half_life: config.asert_half_life(),
+            pow_algorithm: config.pow_algorithm(),
+            pow_iterations: config.pow_iterations,
+            max_headers: 100,
+        };
+        let branches = BranchStore::create(
+            &directory.join("branches.redb"),
+            rules.clone(),
+            crate::eng2::branches::Limits {
+                maximum_headers: 100,
+                maximum_body_bytes: 1024 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        let mut driver = Driver::new(store, verifier, limits).unwrap();
+        driver.enable_reorganization(branches).unwrap();
+        driver.accept(&old[0].0, &old[0].1).unwrap();
+        driver.accept(&old[1].0, &old[1].1).unwrap();
+        let retain = |driver: &mut Driver, take: usize| {
+            let headers = new[..take]
+                .iter()
+                .map(|(header, _)| header.clone())
+                .collect();
+            driver
+                .retain_competing_headers(&VerifiedHeaders::verify(rules.clone(), headers).unwrap())
+                .unwrap();
+            for (header, body) in &new[1..take] {
+                driver.retain_competing_body(header, body).unwrap();
+            }
+        };
+        let shadow = |driver: &Driver| {
+            let state = &driver.reorganization.as_ref().unwrap().shadow;
+            (
+                state.active.is_some(),
+                state
+                    .parked
+                    .as_ref()
+                    .map(|parked| (parked.retry_at.is_none(), parked.replay.replacement_done)),
+            )
+        };
+        let tick = |driver: &mut Driver| {
+            driver.reorganization_tick(|_| Ok(())).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(started.elapsed() < Duration::from_secs(5400));
+        };
+        retain(&mut driver, 3);
+        while !shadow(&driver).0 {
+            tick(&mut driver);
+        }
+        // The same height on both branches is not enough to switch.
+        driver.accept(&old[2].0, &old[2].1).unwrap();
+        while shadow(&driver).0 {
+            tick(&mut driver);
+        }
+        assert_eq!(shadow(&driver).1, Some((true, 2)));
+        assert_eq!(driver.head().unwrap().id, old[2].0.id().unwrap());
+        let files = || {
+            std::fs::read_dir(&directory)
+                .unwrap()
+                .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+                .filter(|name| name.starts_with("chain-generation-"))
+                .collect::<Vec<_>>()
+        };
+        let copy = files();
+        assert_eq!(copy.len(), 1);
+        retain(&mut driver, 4);
+        while !shadow(&driver).0 {
+            tick(&mut driver);
+        }
+        assert_eq!(files(), copy);
+        while driver.head().unwrap().id != new[3].0.id().unwrap() {
+            tick(&mut driver);
+        }
+        assert_eq!(files(), copy);
+        assert_eq!(driver.reorganization_status(), "ready");
+        assert_eq!(shadow(&driver), (false, None));
+        drop(driver);
+        let reopened = Store::resume_selected(&directory, genesis(), limits.chain).unwrap();
+        assert_eq!(reopened.engine().state().tip(), new[3].0.id().unwrap());
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A checkpoint whose state was never saved, as after an installation from
+    /// an earlier one, must not keep the miner on a branch that lost. Blocks
+    /// are kept in `SIWORLD_BLOCK_CACHE`, when set, for the next run.
+    #[test]
+    #[ignore = "owner-local proving of 51 small native blocks"]
+    fn a_checkpoint_without_its_saved_state_does_not_prevent_a_switch() {
+        use crate::{
+            eng2::{
+                certificate::{Certificate, Vote},
+                genesis::FeeMode,
+                producer,
+            },
+            wire::SlotRule,
+        };
+        use std::os::unix::fs::DirBuilderExt;
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+        const ACCEPTED: u64 = 24;
+        const SHARED: usize = 48;
+        let network = [78; 32];
+        let config = crate::state::Config::development(network, 0)
+            .unwrap()
+            .with_one_hour_asert()
+            .unwrap();
+        let governance = crate::eng2::snapshot::tests::bootstrap_for(network).governance;
+        let bytes = Genesis::seal_with_rule(
+            config,
+            governance,
+            FeeMode::LegacyMiner,
+            SlotRule::PublicGenesis,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let genesis = || Genesis::decode(&bytes).unwrap();
+        let limits = super::super::super::ImportLimits {
+            chain: crate::eng2::state_components::Limits {
+                max_leaves: 1_000_000,
+                max_nullifiers: 1_000_000,
+                max_component_bytes: 64 * 1024 * 1024,
+            },
+            max_snapshot_bytes: 256 * 1024 * 1024,
+        };
+        let mut entropy = [0; 16];
+        getrandom::fill(&mut entropy).unwrap();
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "eng2-shadow-unsaved-{}",
+            crate::local::hex(&entropy)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let prover = crate::proofs::NativeProver::for_genesis(&genesis()).unwrap();
+        let verifier = NativeVerifier::for_genesis(&genesis()).unwrap();
+        let settings = MiningSettings {
+            mode: siworld_core::v1_economics::RewardMode::Voyager,
+            recipient: crate::wallet::WalletKeys::from_seed(
+                network,
+                zeroize::Zeroizing::new([42; 32]),
+                0,
+            )
+            .unwrap()
+            .address(),
+        };
+        let started = Instant::now();
+        let cache = std::env::var_os("SIWORLD_BLOCK_CACHE").map(PathBuf::from);
+        let mine = |engine: &Engine, name: &str| {
+            let height = engine.state().height() + 1;
+            let saved = cache
+                .as_ref()
+                .map(|cache| cache.join(format!("{name}-{height}")));
+            if let Some(raw) = saved.as_ref().and_then(|saved| std::fs::read(saved).ok()) {
+                let body =
+                    Body::decode(&raw[HEADER_BYTES..], network, height, engine.body_policy());
+                let header = Header::decode(&raw[..HEADER_BYTES], &network);
+                return (header.unwrap(), body.unwrap());
+            }
+            let positions = (0..engine.genesis().slot_rule().minimum())
+                .map(|_| {
+                    crate::producer::prepare_padding_witness(engine.state().chain())
+                        .unwrap()
+                        .prove(&prover)
+                        .unwrap()
+                })
+                .collect();
+            let block = producer::prepare(
+                engine,
+                positions,
+                1 + 300 * height,
+                &settings,
+                None,
+                Vec::new(),
+            )
+            .unwrap()
+            .prove(&prover)
+            .unwrap()
+            .prepare_work(engine, &verifier)
+            .unwrap()
+            .mine(1)
+            .unwrap();
+            println!(
+                "{:.0}s mined {name} {height}",
+                started.elapsed().as_secs_f32()
+            );
+            if let Some(saved) = saved {
+                let mut raw = block.header.encode().unwrap().to_vec();
+                raw.extend(block.body.encode(engine.body_policy()).unwrap());
+                std::fs::write(saved, raw).unwrap();
+            }
+            (block.header, block.body)
+        };
+        let mut source = Store::create(&root.join("source.redb"), genesis(), limits.chain).unwrap();
+        let mut blocks: Vec<(Header, Body)> = Vec::new();
+        for _ in 0..SHARED {
+            let block = mine(source.engine(), "shared");
+            source.append(&block.0, &block.1, &verifier).unwrap();
+            blocks.push(block);
+        }
+        let lost = mine(source.engine(), "lost");
+        for _ in 0..2 {
+            let block = mine(source.engine(), "won");
+            source.append(&block.0, &block.1, &verifier).unwrap();
+            blocks.push(block);
+        }
+        assert_ne!(lost.0, blocks[SHARED].0);
+
+        let directory = root.join("node");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let owner =
+            crate::identity::NativeIdentity::initialize(&directory, genesis().peer_binding())
+                .unwrap();
+        let store = Store::initialize_selected(&directory, genesis(), limits.chain, owner).unwrap();
+        let parsed = genesis();
+        let config = parsed.config();
+        let rules = HeaderRules {
+            network,
+            genesis: parsed.id(),
+            genesis_timestamp: config.genesis_timestamp,
+            genesis_target: config.genesis_target,
+            target_interval: config.target_interval,
+            asert_half_life: config.asert_half_life(),
+            pow_algorithm: config.pow_algorithm(),
+            pow_iterations: config.pow_iterations,
+            max_headers: 100,
+        };
+        let branches = BranchStore::create(
+            &directory.join("branches.redb"),
+            rules.clone(),
+            crate::eng2::branches::Limits {
+                maximum_headers: 100,
+                maximum_body_bytes: 1024 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        let mut driver = Driver::new(store, verifier, limits).unwrap();
+        driver.enable_reorganization(branches).unwrap();
+        for (header, body) in blocks[..SHARED].iter().chain([&lost]) {
+            driver.accept(header, body).unwrap();
+        }
+
+        let statement = crate::eng2::certificate::Statement {
+            network,
+            checkpoint_height: ACCEPTED,
+            checkpoint_block: blocks[ACCEPTED as usize - 1].0.id().unwrap(),
+            authorization_height: ACCEPTED + 24,
+            authorization_block: blocks[ACCEPTED as usize + 23].0.id().unwrap(),
+            roster_sequence: 0,
+            roster_digest: driver
+                .engine()
+                .state()
+                .governance()
+                .active_roster()
+                .digest(network),
+        };
+        let encoded = statement.encode().unwrap();
+        let votes = [0_u8, 1].map(|slot| Vote {
+            slot,
+            signature: *libcrux_ml_dsa::ml_dsa_65::sign(
+                &libcrux_ml_dsa::ml_dsa_65::generate_key_pair([slot + 3; 32]).signing_key,
+                &encoded,
+                crate::eng2::certificate::Statement::signing_context(),
+                [42; 32],
+            )
+            .unwrap()
+            .as_ref(),
+        });
+        driver
+            .store
+            .accept_checkpoint(Certificate { statement, votes });
+        driver.store.forget_saved_state(ACCEPTED);
+
+        let headers = blocks.iter().map(|(header, _)| header.clone()).collect();
+        driver
+            .retain_competing_headers(&VerifiedHeaders::verify(rules, headers).unwrap())
+            .unwrap();
+        for (header, body) in &blocks[SHARED..] {
+            driver.retain_competing_body(header, body).unwrap();
+        }
+        let won = blocks.last().unwrap().0.id().unwrap();
+        while driver.head().unwrap().id != won {
+            driver.reorganization_tick(|_| Ok(())).unwrap();
+            let failure = driver
+                .reorganization
+                .as_ref()
+                .unwrap()
+                .shadow
+                .last_failure();
+            assert_eq!(failure, None);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The new copy has every state again, so the next switch starts at the checkpoint.
+        for height in [ACCEPTED - 12, ACCEPTED, ACCEPTED + 12] {
+            assert!(driver.store.has_saved_state(height));
+        }
+        drop(driver);
+        let reopened = Store::resume_selected(&directory, genesis(), limits.chain).unwrap();
+        assert_eq!(reopened.engine().state().tip(), won);
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     #[ignore = "owner-local qualification with an existing closed native RandomX block"]
     fn resumes_a_native_candidate_after_shared_memory_is_released() {
@@ -1152,6 +1667,7 @@ mod tests {
         let mut first = Job::spawn(
             candidate,
             expected.clone(),
+            0,
             cancel.clone(),
             progress.clone(),
             None,
@@ -1171,6 +1687,7 @@ mod tests {
         let mut resumed = Job::spawn(
             candidate,
             expected.clone(),
+            0,
             cancel,
             progress,
             Some(Instant::now() + PARKED_LIFETIME),
@@ -1184,7 +1701,7 @@ mod tests {
         };
         assert_eq!(std::fs::symlink_metadata(&target).unwrap().ino(), inode);
         canonical
-            .seal_shadow_prefix(&ready.prefix, ready.scratch.store_mut(), identity())
+            .seal_shadow_prefix(&ready.inputs.prefix, ready.scratch.store_mut(), identity())
             .unwrap();
         canonical
             .publish_shadow_generation(&expected, generation, &mut ready.scratch.store)
